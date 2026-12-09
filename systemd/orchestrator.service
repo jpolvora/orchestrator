@@ -1,0 +1,19 @@
+[Unit]
+Description=Orchestrator core (role=orchestrator) — REST+WS, SQLite, dispatch coordination
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orchestrator
+Group=orchestrator
+WorkingDirectory=/opt/orchestrator
+ExecStart=/usr/bin/node /opt/orchestrator/dist/index.js --role=orchestrator
+EnvironmentFile=/etc/orchestrator/orchestrator.env
+# Persists orchestrator.db across restarts. ORCH_DB_PATH in orchestrator.env must point here.
+StateDirectory=orchestrator
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
