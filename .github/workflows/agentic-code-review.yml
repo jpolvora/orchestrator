@@ -1,0 +1,258 @@
+name: Agentic Code Review
+
+# Agentic Code Review Workflow (powered by agentic-code-reviewers)
+#
+# Scope of this repository: every pull request targets `master` (or `main`
+# if the default branch is ever renamed). Any branch
+# (feature, fix, chore, fork) may open a PR against `master`; there is no
+# develop/release lane and no promotion guard.
+#
+# Repository Variables (Settings -> Secrets and variables -> Actions -> Variables):
+#   - ORCH_CODE_REVIEW_ENGINE: Review engine ('opencode-v2', 'opencode' or 'cursor-sdk', default: 'opencode-v2')
+#   - ORCH_CODE_REVIEW_MODEL: Model identifier (default: 'opencode-go/beam-contributor')
+#   - ORCH_CODE_REVIEW_VARIANT: Review variant/intensity (default: 'low')
+#   - ORCH_CODE_REVIEW_MAX_ROUNDS: PR review round budget before human handoff (default: '20')
+#   - ORCH_CODE_REVIEWERS_REF: Branch/tag of the reviewer repo that serves run.sh (default: 'release')
+#   - ORCH_CODE_REVIEWERS_SHA256: Optional pinned SHA-256 of run.sh
+#
+# Required Secrets (Settings -> Secrets and variables -> Actions -> Secrets):
+#   - OPENCODE_API_KEY: Required when using the 'opencode' or 'opencode-v2' engines
+#   - CURSOR_API_KEY: Required when using the 'cursor-sdk' engine
+#
+# Optional Secret:
+#   - AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: PAT with 'Pull requests: Read and write'.
+#     Required only for the reviewer to resolve its own threads; the default
+#     GITHUB_TOKEN publishes reviews but cannot call resolveReviewThread.
+#
+# Permissions:
+#   - contents: read
+#   - pull-requests: write
+#
+# Branch Protection Expectations (master):
+#   - Require the 'review' status check from this workflow.
+#   - Require the 'test' status check from ci.yml.
+#   - Enable "Require conversation resolution before merging" so the
+#     unresolved-thread gate below is meaningful.
+
+on:
+  pull_request:
+    branches: [master, main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to review (required for manual runs)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: agentic-review-${{ github.event.pull_request.number || github.event.inputs.pr_number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  REVIEW_ENGINE: ${{ vars.ORCH_CODE_REVIEW_ENGINE || 'opencode-v2' }}
+  REVIEW_MODEL: ${{ vars.ORCH_CODE_REVIEW_MODEL || 'opencode-go/beam-contributor' }}
+  REVIEW_VARIANT: ${{ vars.ORCH_CODE_REVIEW_VARIANT || 'low' }}
+
+jobs:
+  review:
+    # Draft PRs are skipped until they are marked ready for review.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Show reviewer configuration
+        run: |
+          echo "engine=${REVIEW_ENGINE} model=${REVIEW_MODEL} variant=${REVIEW_VARIANT}"
+
+      - name: Detect credentials & fork environment
+        id: creds
+        env:
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ "${REVIEW_ENGINE}" == "cursor-sdk" || "${REVIEW_ENGINE}" == "cursor" ]]; then
+            if [[ -z "${CURSOR_API_KEY:-}" ]]; then
+              echo "::notice::Review skipped: no CURSOR_API_KEY secret configured for the cursor-sdk engine"
+              echo "has_creds=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            if [[ -z "${OPENCODE_API_KEY:-}" ]]; then
+              echo "::notice::Review skipped: no OPENCODE_API_KEY secret configured for the opencode engine"
+              echo "has_creds=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "has_creds=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install OpenCode CLI
+        if: ${{ steps.creds.outputs.has_creds == 'true' && (env.REVIEW_ENGINE == 'opencode' || env.REVIEW_ENGINE == 'opencode-v2') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${REVIEW_ENGINE}" == "opencode-v2" ]]; then
+            echo "Installing OpenCode 2 CLI (@opencode/cli@latest)"
+            npm install -g @opencode/cli@latest
+            echo "$(npm prefix -g)/bin" >> "$GITHUB_PATH"
+            export PATH="$(npm prefix -g)/bin:${HOME}/.opencode/bin:${PATH}"
+            command -v opencode || command -v opencode2
+            opencode --version || opencode2 --version
+          else
+            VERSION="1.19.1"
+            echo "Installing opencode v${VERSION} (pinned)"
+            curl -fsSL https://opencode.ai/install -o /tmp/opencode-install.sh
+            bash /tmp/opencode-install.sh --version "$VERSION"
+            echo "${HOME}/.opencode/bin" >> "$GITHUB_PATH"
+            export PATH="${HOME}/.opencode/bin:${PATH}"
+            command -v opencode
+            opencode --version
+          fi
+
+      - name: Resolve PR context
+        id: pr
+        if: ${{ steps.creds.outputs.has_creds == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_HEAD_REF: ${{ github.head_ref }}
+          EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          INPUT_PR_NUMBER: ${{ github.event.inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            PR="$EVENT_PR_NUMBER"
+            HEAD_REF="$EVENT_HEAD_REF"
+            BASE_REF="$EVENT_BASE_REF"
+          else
+            PR="$INPUT_PR_NUMBER"
+            [[ -n "$PR" ]] || { echo "::error::workflow_dispatch requires pr_number"; exit 1; }
+            [[ "$PR" =~ ^[0-9]+$ ]] || { echo "::error::PR number must be numeric"; exit 1; }
+            HEAD_REF="$(gh pr view "$PR" --json headRefName --jq .headRefName)"
+            BASE_REF="$(gh pr view "$PR" --json baseRefName --jq .baseRefName)"
+          fi
+          [[ "$PR" =~ ^[0-9]+$ ]] || { echo "::error::PR number must be numeric"; exit 1; }
+          [[ -n "$HEAD_REF" ]] || { echo "::error::head ref is empty"; exit 1; }
+          [[ -n "$BASE_REF" ]] || { echo "::error::base ref is empty"; exit 1; }
+          printf 'number=%s\n' "$PR" >> "$GITHUB_OUTPUT"
+          printf 'head_ref=%s\n' "$HEAD_REF" >> "$GITHUB_OUTPUT"
+          printf 'base_ref=%s\n' "$BASE_REF" >> "$GITHUB_OUTPUT"
+          echo "Reviewing PR #$PR ($HEAD_REF -> $BASE_REF)"
+
+      - name: Execute agentic code reviewer
+        if: ${{ steps.creds.outputs.has_creds == 'true' }}
+        env:
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN || github.token }}
+          AGENTIC_CODE_REVIEWERS_TIMEOUT_MS: "1200000"
+          AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS: "600000"
+          AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS: "300000"
+          AGENTIC_CODE_REVIEWERS_MAX_ROUNDS: ${{ vars.ORCH_CODE_REVIEW_MAX_ROUNDS || '20' }}
+          AGENTIC_CODE_REVIEWERS_EXTRA_EXCLUDE_PATTERNS: "node_modules/**,.tmp-agentic-code-reviewers/**,.sdw/state/**,.sdw/sandbox/**,.sdw/worktrees/**"
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_REF: ${{ steps.pr.outputs.head_ref }}
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+          AGENTIC_CODE_REVIEWERS_REF: ${{ vars.ORCH_CODE_REVIEWERS_REF || 'release' }}
+          AGENTIC_CODE_REVIEWERS_SHA256: ${{ vars.ORCH_CODE_REVIEWERS_SHA256 || '' }}
+        run: |
+          set -euo pipefail
+          if [[ "${REVIEW_ENGINE}" == "cursor-sdk" || "${REVIEW_ENGINE}" == "cursor" ]]; then
+            ENGINE_ARG="cursor-sdk"
+          elif [[ "${REVIEW_ENGINE}" == "opencode-v2" ]]; then
+            ENGINE_ARG="opencode-v2"
+          else
+            ENGINE_ARG="opencode"
+            export PATH="${HOME}/.opencode/bin:${PATH}"
+          fi
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "::error::PR number must be numeric"; exit 1; }
+
+          # Run the pinned release build directly instead of run.sh. Since
+          # upstream v0.6.0 the opencode stream guards live in the shared
+          # dist/engine/stream-watchdog.js with raised defaults (600s
+          # inactivity / 300s health probe); the old per-engine
+          # event-stream.js sed targets no longer exist, so nothing is
+          # patched here. The values are pinned via
+          # AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_* below so a future
+          # upstream default change cannot reintroduce the 30s aborts.
+          # Everything else (flags, prompt, publication) is byte-identical
+          # to run.sh.
+          REVIEWER_DIR="${GITHUB_WORKSPACE}/.tmp-agentic-code-reviewers"
+          rm -rf "$REVIEWER_DIR"
+          git clone --depth 1 --branch "$AGENTIC_CODE_REVIEWERS_REF" \
+            https://github.com/jpolvora/agentic-code-reviewers.git "$REVIEWER_DIR"
+          if [[ -n "$AGENTIC_CODE_REVIEWERS_SHA256" ]]; then
+            echo "${AGENTIC_CODE_REVIEWERS_SHA256}  ${REVIEWER_DIR}/run.sh" | sha256sum -c -
+          fi
+          echo "reviewer commit: $(git -C "$REVIEWER_DIR" rev-parse HEAD)"
+          ( cd "$REVIEWER_DIR" && npm ci --omit=dev --no-audit --no-fund )
+
+          # run.sh normally seeds the OpenCode auth store; do the same here.
+          mkdir -p "${HOME}/.local/share/opencode"
+          node -e 'const fs=require("node:fs"),p=require("node:path").join(process.env.HOME,".local/share/opencode/auth.json");fs.writeFileSync(p,JSON.stringify({"opencode-go":{type:"api",key:process.env.OPENCODE_API_KEY||""}},null,2))'
+          export PATH="${HOME}/.opencode/bin:${PATH}"
+
+          node "$REVIEWER_DIR/dist/index.js" \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --engine "$ENGINE_ARG" \
+            --model "$REVIEW_MODEL" \
+            --variant "$REVIEW_VARIANT" \
+            --gh \
+            --pr-id "$PR_NUMBER" \
+            --stack Custom \
+            --custom-prompt .github/agentic-code-reviewers-prompt.md \
+            --score-min 5 \
+            --include-patterns "**/*.ts,**/*.js,**/*.mjs,**/*.cjs,**/*.json,**/*.md,**/*.yml,**/*.yaml" \
+            --source-branch "refs/heads/${HEAD_REF}" \
+            --target-branch "refs/heads/${BASE_REF}"
+
+      - name: Check for unresolved threads
+        id: check-threads
+        if: ${{ steps.creds.outputs.has_creds == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "::error::PR number must be numeric"; exit 1; }
+          ACTIVE="$(gh api graphql \
+            -f query='query($o:String!,$n:String!,$p:Int!){
+              repository(owner:$o,name:$n){
+                pullRequest(number:$p){
+                  reviewThreads(first:100){ nodes { isResolved isOutdated } }
+                }
+              }
+            }' \
+            -f o="$REPO_OWNER" \
+            -f n="$REPO_NAME" \
+            -F p="$PR_NUMBER" \
+            --jq '[.data.repository.pullRequest.reviewThreads.nodes[]
+              | select(.isResolved == false and .isOutdated == false)] | length')"
+          echo "active_threads=${ACTIVE}" >> "$GITHUB_OUTPUT"
+          echo "Unresolved review threads: ${ACTIVE}"
+
+      - name: Block merge on unresolved threads
+        if: ${{ steps.creds.outputs.has_creds == 'true' && steps.check-threads.outputs.active_threads != '0' }}
+        run: |
+          echo "::error::PR has ${{ steps.check-threads.outputs.active_threads }} unresolved review thread(s). Resolve them before merging."
+          exit 1

@@ -1,0 +1,48 @@
+name: CI
+
+# Lightweight gate for pull requests into `master`/`main`.
+#
+# The orchestrator has no runtime source yet (specs phase). CI validates the
+# SDW workspace: every `.sdw/specs/*.md` must pass authoring validation and
+# the workspace health check must pass. When runtime source lands, extend the
+# `test` job with `npm ci`, `npm run build`, and `npm test` — keep this spec
+# gate as the first step.
+
+on:
+  pull_request:
+    branches: [master, main]
+  push:
+    branches: [master, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Validate SDW specs
+        run: |
+          set -euo pipefail
+          fail=0
+          for spec in .sdw/specs/0*.md; do
+            echo "Validating ${spec}"
+            node .agents/skills/sdw-spec/scripts/validate_spec.cjs --mode=authoring "${spec}" || fail=1
+          done
+          exit "${fail}"
+
+      - name: Workspace health check
+        run: node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check
