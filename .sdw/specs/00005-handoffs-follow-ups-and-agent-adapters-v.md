@@ -4,10 +4,9 @@ slug: 00005-handoffs-follow-ups-and-agent-adapters-v
 title: "Handoffs, follow-ups and agent adapters v0.0.1: structured handoff, linked follow-up tasks, orchestrator coordinator agent, configurable AgentRunner adapters opencode agy cursor custom"
 source: local
 type: feature
-status: draft
+status: implemented
 specDate: 2026-12-09
 ---
-
 # Specification — Handoffs, Follow-ups and Agent Adapters v0.0.1
 
 ## Description
