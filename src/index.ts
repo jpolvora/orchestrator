@@ -1,6 +1,7 @@
 import { resolveRole } from './config.js';
 import { openDatabase } from './db.js';
 import { createOrchestratorServer } from './server.js';
+import { startWorker } from './worker/index.js';
 
 const role = resolveRole();
 
@@ -101,12 +102,15 @@ function startWorkerMode(): void {
   );
 
   // The poll/claim/AgentRunner loop is delivered by the 00002 worker spec.
-  // Keep the shared binary alive in worker mode until that runtime lands.
-  const keepAlive = setInterval(() => {}, 60 * 60 * 1000);
-  const shutdown = (): void => {
-    clearInterval(keepAlive);
-    process.exit(0);
-  };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  void startWorker().catch((error: unknown) => {
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'worker_start_failed',
+        role,
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    process.exit(1);
+  });
 }
