@@ -26,7 +26,7 @@ worker protocol.
    bypassed; spec → implement → ship ownership inverted; role config ignored.
 3. **Pairing/auth regression:** subscription without pending state, approval without
    one-time key issuance, key stored in plaintext instead of hash-only, denied worker
-   still able to poll/claim (not 403), static shared token reintroduced, or an
+   still able to poll/claim (not 401), static shared token reintroduced, or an
    unauthenticated route that mutates projects, tasks, dispatches, or worker approvals.
 4. **Secret exposure:** a credential, token, API key, private key, issued worker key,
    committed `.env`, or a committed `*.db`/`*.sqlite` database is added.

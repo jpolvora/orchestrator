@@ -63,7 +63,7 @@ authenticate for.
 
 1. Runtime defects (dispatch queueing, single-flight claim, poll loop, `AgentRunner`, heartbeat, WS logs, evidence).
 2. Violations of `PRODUCT.PRD.md` / `AGENTS.md` / approved specs (ownership, `agentType`, role config).
-3. Pairing/auth regressions (pending/approve/deny, key hash-only, 403 for denied).
+3. Pairing/auth regressions (pending/approve/deny, key hash-only, 401 for denied).
 4. Secret exposure (keys, `.env`, committed databases).
 5. Unguarded destructive operations or restart state loss.
 6. Unjustified dependencies or harness coupling outside `AgentRunner`.
