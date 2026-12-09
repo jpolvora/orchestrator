@@ -1,0 +1,196 @@
+import type { Dispatch, Evidence, Run, Task } from '../types.js';
+
+/** HTTP failures with the status code preserved for retry/approval decisions. */
+export class WorkerApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string | null,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'WorkerApiError';
+  }
+}
+
+export interface ClaimedJob {
+  dispatch: Dispatch;
+  run: Run;
+  task: Task;
+}
+
+type PollNextResult = { dispatch: Dispatch; task: Task } | null;
+
+async function request(
+  baseUrl: string,
+  key: string | null,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<{ status: number; body: unknown }> {
+  const headers: Record<string, string> = {};
+  if (key) {
+    headers.authorization = `Bearer ${key}`;
+  }
+  if (body !== undefined) {
+    headers['content-type'] = 'application/json';
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    return { status: response.status, body: parsed };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function responseMessage(body: unknown, fallback: string): string {
+  if (typeof body === 'object' && body !== null) {
+    const message = (body as Record<string, unknown>).message;
+    if (typeof message === 'string' && message) {
+      return message;
+    }
+  }
+  return fallback;
+}
+
+function responseCode(body: unknown): string | null {
+  if (typeof body === 'object' && body !== null) {
+    const code = (body as Record<string, unknown>).error;
+    if (typeof code === 'string' && code) {
+      return code;
+    }
+  }
+  return null;
+}
+
+function throwIfError(status: number, body: unknown, what: string): void {
+  if (status >= 200 && status < 300) {
+    return;
+  }
+  throw new WorkerApiError(
+    status,
+    responseCode(body),
+    `${what}: ${responseMessage(body, `request failed with status ${status}`)}`,
+  );
+}
+
+/** Minimal REST client for the worker pull protocol (no sqlite on workers). */
+export interface WorkerClient {
+  subscribeWorker(
+    baseUrl: string,
+    name: string,
+    capabilities: string[],
+  ): Promise<{ id: string }>;
+  pollNext(
+    baseUrl: string,
+    key: string | null,
+    capabilities: string[],
+  ): Promise<PollNextResult>;
+  claimDispatch(
+    baseUrl: string,
+    key: string | null,
+    dispatchId: string,
+    workerId: string | null,
+  ): Promise<ClaimedJob>;
+  postHeartbeat(baseUrl: string, key: string | null): Promise<void>;
+  postRunLog(
+    baseUrl: string,
+    key: string | null,
+    runId: string,
+    chunk: string,
+  ): Promise<void>;
+  finishDispatch(
+    baseUrl: string,
+    key: string | null,
+    dispatchId: string,
+    evidence: Evidence,
+  ): Promise<void>;
+}
+
+export const realWorkerClient: WorkerClient = {
+  async subscribeWorker(baseUrl, name, capabilities) {
+    const { status, body } = await request(baseUrl, null, 'POST', '/api/v1/workers/subscribe', {
+      name,
+      capabilities,
+    });
+    throwIfError(status, body, 'subscribe worker');
+    return body as { id: string };
+  },
+
+  async pollNext(baseUrl, key, capabilities) {
+    const query = encodeURIComponent(capabilities.join(','));
+    const { status, body } = await request(
+      baseUrl,
+      key,
+      'GET',
+      `/api/v1/dispatches/next?capabilities=${query}`,
+    );
+    if (status === 204) {
+      return null;
+    }
+    throwIfError(status, body, 'poll next dispatch');
+    const record = body as Dispatch & { task: Task };
+    const { task, ...dispatch } = record;
+    return { dispatch, task };
+  },
+
+  async claimDispatch(baseUrl, key, dispatchId, workerId) {
+    const { status, body } = await request(
+      baseUrl,
+      key,
+      'POST',
+      `/api/v1/dispatches/${encodeURIComponent(dispatchId)}/claim`,
+      workerId ? { workerId } : {},
+    );
+    throwIfError(status, body, `claim dispatch ${dispatchId}`);
+    return body as ClaimedJob;
+  },
+
+  async postHeartbeat(baseUrl, key) {
+    const { status, body } = await request(
+      baseUrl,
+      key,
+      'POST',
+      '/api/v1/workers/heartbeat',
+      {},
+    );
+    throwIfError(status, body, 'worker heartbeat');
+  },
+
+  async postRunLog(baseUrl, key, runId, chunk) {
+    const { status, body } = await request(
+      baseUrl,
+      key,
+      'POST',
+      `/api/v1/runs/${encodeURIComponent(runId)}/logs`,
+      { chunk },
+    );
+    throwIfError(status, body, `run log for ${runId}`);
+  },
+
+  async finishDispatch(baseUrl, key, dispatchId, evidence) {
+    const { status, body } = await request(
+      baseUrl,
+      key,
+      'POST',
+      `/api/v1/dispatches/${encodeURIComponent(dispatchId)}/finish`,
+      evidence,
+    );
+    throwIfError(status, body, `finish dispatch ${dispatchId}`);
+  },
+};

@@ -1,0 +1,20 @@
+[Unit]
+Description=Orchestrator worker/agent (role=worker) — poll, claim, run AgentRunner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orchestrator
+Group=orchestrator
+WorkingDirectory=/opt/orchestrator
+ExecStart=/usr/bin/node /opt/orchestrator/dist/index.js --role=worker
+EnvironmentFile=/etc/orchestrator/worker.env
+# Persists worker identity (identity.json) plus per-run workdirs across
+# restarts. WORKER_DATA_DIR in worker.env must point here.
+StateDirectory=orchestrator-worker
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

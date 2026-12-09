@@ -1,0 +1,59 @@
+import { hostname } from 'node:os';
+import { join } from 'node:path';
+
+export interface WorkerConfig {
+  orchestratorUrl: string;
+  workerName: string;
+  dataDir: string;
+  runsDir: string;
+  pollIntervalMs: number;
+  heartbeatIntervalMs: number;
+  capabilities: string[];
+  workerKey: string | null;
+}
+
+export const DEFAULT_POLL_INTERVAL_MS = 5000;
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15000;
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  if (!raw || !raw.trim()) {
+    return fallback;
+  }
+  const value = Number(raw.trim());
+  if (!Number.isInteger(value) || value <= 0) {
+    return fallback;
+  }
+  return value;
+}
+
+/**
+ * Resolve worker runtime config. ORCHESTRATOR_URL is required (same rule as
+ * the role entrypoint); intervals are overridable for tests but default to
+ * the spec values (poll 5s, heartbeat 15s).
+ */
+export function resolveWorkerConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): WorkerConfig {
+  const orchestratorUrl = (env.ORCHESTRATOR_URL ?? '').trim().replace(/\/+$/, '');
+  if (!orchestratorUrl) {
+    throw new Error('ORCHESTRATOR_URL is required when role=worker');
+  }
+  const dataDir =
+    (env.WORKER_DATA_DIR ?? '').trim() || '/var/lib/orchestrator-worker';
+  return {
+    orchestratorUrl,
+    workerName: (env.WORKER_NAME ?? '').trim() || hostname(),
+    dataDir,
+    runsDir: join(dataDir, 'runs'),
+    pollIntervalMs: parsePositiveInt(
+      env.WORKER_POLL_INTERVAL_MS,
+      DEFAULT_POLL_INTERVAL_MS,
+    ),
+    heartbeatIntervalMs: parsePositiveInt(
+      env.WORKER_HEARTBEAT_INTERVAL_MS,
+      DEFAULT_HEARTBEAT_INTERVAL_MS,
+    ),
+    capabilities: ['opencode'],
+    workerKey: (env.WORKER_KEY ?? '').trim() || null,
+  };
+}
