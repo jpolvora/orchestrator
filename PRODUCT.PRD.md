@@ -140,7 +140,7 @@ Evidence minimal v0.0.1: `{ summary, filesChanged[], exitCode }`. Full `sdw-run`
 
 - `npm run build`, `npm test` pass (repo root).
 - Manual E2E on homelab: install same package twice with `role=orchestrator` plus `role=worker ORCHESTRATOR_URL=...` → subscribe → approve in web → key stored → create project → task → dispatch → worker claims → `opencode --version` smoke template → logs stream in web → finish marks done.
-- Pairing denial: denied worker receives 403 on poll with clear message.
+- Pairing denial: denied worker receives 401 on poll until approved, with a clear message.
 - Parallel: 2 workers, 2 dispatches run concurrently; same dispatch cannot be double-claimed.
 - Slots: one worker with `WORKER_SLOTS=2` runs 2 dispatches concurrently; a 3rd matching dispatch stays queued and starts when a slot frees; logs stay isolated per run.
 - Cancel: queued cancel never runs; running cancel stops the agent, frees the slot, and the next queued dispatch starts; both surface `cancelled` over REST/WS.

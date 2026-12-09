@@ -62,7 +62,7 @@ Runtime commands (00001 core API landed; `worker/` + `web/` land via 00002–000
 
 ```bash
 npm ci && npm run build && npm test
-# orchestrator:  ORCH_ROLE=orchestrator npm start
+# orchestrator:  ORCHESTRATOR_ADMIN_PASSWORD=$ORCH_ADMIN_PASSWORD ORCH_ROLE=orchestrator npm start
 # worker/agent:  ORCH_ROLE=worker ORCHESTRATOR_URL=$ORCH_URL WORKER_SLOTS=2 npm start
 ```
 
@@ -96,7 +96,7 @@ npm ci && npm run build && npm test
 - Coordinator agent: optional orchestrator-side agent using the same adapters to
   summarize handoffs + author follow-ups; never executes project tasks.
 - Pairing: worker subscribes → pending → maintainer approves/denies → issued key
-  (hash-only server-side). Denied workers get 403 on poll.
+  (hash-only server-side). Denied workers get 401 on poll until approved.
 - SQLite (`better-sqlite3`, WAL), REST `/api/v1/*` + WS `/ws` (`dispatch:cancel`),
   systemd units.
 - Surgical diffs, portable relative paths, no secrets/DBs in repo, tokens per §6.
@@ -112,6 +112,7 @@ Docs and specs never hardcode LAN addresses, ports, URLs, or credentials:
 | `$WORKER_NAME` | Worker/agent display name for subscribe |
 | `$WORKER_KEY` | Issued key from one-time approval (worker-side only, never committed) |
 | `$WORKER_SLOTS` | Worker concurrent-job slots (default 2, operator-tuned) |
+| `$ORCH_ADMIN_PASSWORD` | Maintainer admin password for orchestrator mode (via `ORCHESTRATOR_ADMIN_PASSWORD`, never committed) |
 
 Real values live in local `.env` / systemd environment only (see `.env.example` when it lands).
 
@@ -125,7 +126,7 @@ Real values live in local `.env` / systemd environment only (see `.env.example` 
   `.github/agentic-code-reviewers-prompt.md`), publishes threads, fails while any
   thread is unresolved. Draft PRs skipped. Based on `wzp`.
 - `.github/workflows/ci.yml` (job `test`): validates every `.sdw/specs/0*.md` +
-  `sdw-doctor`; extended with `npm ci`/`build`/`test` once runtime source lands.
+  `sdw-doctor`, then runs `npm ci`, `npm run build`, and `npm test` (runtime source landed in `src/` + `test/`).
 - Config: `ORCH_CODE_REVIEW_*` variables; `OPENCODE_API_KEY` / `CURSOR_API_KEY`
   secrets (fork-safe skip when missing). Full details: `.github/README.md`.
 - When conventions change, update `.github/agentic-code-reviewers-prompt.md` in the same PR.

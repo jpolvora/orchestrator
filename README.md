@@ -70,7 +70,7 @@ Runtime quickstart:
 
 ```bash
 npm ci && npm run build && npm test
-# orchestrator:  ORCH_ROLE=orchestrator npm start
+# orchestrator:  ORCHESTRATOR_ADMIN_PASSWORD=$ORCH_ADMIN_PASSWORD ORCH_ROLE=orchestrator npm start
 # worker/agent:  ORCH_ROLE=worker ORCHESTRATOR_URL=$ORCH_URL WORKER_SLOTS=2 npm start
 ```
 
@@ -94,6 +94,7 @@ Docs and specs never hardcode LAN addresses, ports, URLs, or credentials. Tokens
 | `$WORKER_NAME` | Worker/agent display name for subscribe |
 | `$WORKER_KEY` | Issued key from one-time approval (stored on worker, never committed) |
 | `$WORKER_SLOTS` | Concurrent jobs per worker (default 2, manually sized) |
+| `$ORCH_ADMIN_PASSWORD` | Maintainer admin password for orchestrator mode (via `ORCHESTRATOR_ADMIN_PASSWORD`, never committed) |
 
 Real values live in the local `.env` / systemd environment only.
 

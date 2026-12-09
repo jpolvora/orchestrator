@@ -222,6 +222,41 @@ async function route(
     return;
   }
 
+  if (method === 'GET' && path === '/api/v1/projects') {
+    requireMaintainer(auth, req);
+    json(
+      res,
+      200,
+      db
+        .prepare('SELECT * FROM projects ORDER BY createdAt ASC, rowid ASC')
+        .all(),
+    );
+    return;
+  }
+  if (method === 'GET' && path === '/api/v1/workers') {
+    requireMaintainer(auth, req);
+    const workers = db
+      .prepare('SELECT * FROM workers ORDER BY createdAt ASC, rowid ASC')
+      .all() as WorkerRecord[];
+    json(
+      res,
+      200,
+      workers.map((worker) => workerView(worker)),
+    );
+    return;
+  }
+  if (method === 'GET' && path === '/api/v1/dispatches') {
+    requireMaintainer(auth, req);
+    json(
+      res,
+      200,
+      db
+        .prepare('SELECT * FROM dispatches ORDER BY createdAt ASC, rowid ASC')
+        .all(),
+    );
+    return;
+  }
+
   json(res, 404, { error: 'not_found', message: 'Route not found' });
 }
 
@@ -506,7 +541,7 @@ async function dispatchTask(
     throw new HttpError(404, 'task_not_found', `Task ${taskId} not found`);
   }
   const body = await readJsonBody(req);
-  const agentType = optionalString(body, 'agentType') ?? 'opencode';
+  const agentType = optionalString(body, 'agentType')?.trim() || 'opencode';
   const agentTemplate = optionalString(body, 'agentTemplate');
   const id = randomUUID();
   const ts = now();
@@ -838,10 +873,10 @@ function cancelDispatch(
     }
 
     let run: Run | null = null;
+    db.prepare(
+      "UPDATE tasks SET status = 'cancelled', updatedAt = ? WHERE id = ?",
+    ).run(ts, existing.taskId);
     if (existing.status !== 'queued') {
-      db.prepare(
-        "UPDATE tasks SET status = 'cancelled', updatedAt = ? WHERE id = ?",
-      ).run(ts, existing.taskId);
       const current = db
         .prepare(
           `SELECT * FROM runs WHERE dispatchId = ?

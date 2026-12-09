@@ -15,7 +15,7 @@ lightweight CI check.
 | Workflow | Triggers | What it does | Permissions |
 |---|---|---|---|
 | [`workflows/agentic-code-review.yml`](workflows/agentic-code-review.yml) | `pull_request` into `master`/`main` (`opened`, `synchronize`, `reopened`, `ready_for_review`)<br>`workflow_dispatch` with `pr_number` | Runs [`agentic-code-reviewers`](https://github.com/jpolvora/agentic-code-reviewers) over the PR diff, applies the orchestrator policy in [`agentic-code-reviewers-prompt.md`](agentic-code-reviewers-prompt.md), publishes review threads, and fails the job while any thread is unresolved | `contents: read`<br>`pull-requests: write` |
-| [`workflows/ci.yml`](workflows/ci.yml) | `pull_request` into `master`/`main`<br>`push` to `master`/`main` | Validates every `.sdw/specs/*.md` in authoring mode and runs the SDW workspace health check (`sdw-doctor`). Extended with `npm ci` / `build` / `test` once runtime source lands | `contents: read` |
+| [`workflows/ci.yml`](workflows/ci.yml) | `pull_request` into `master`/`main`<br>`push` to `master`/`main` | Validates every `.sdw/specs/*.md` in authoring mode, runs the SDW workspace health check (`sdw-doctor`), then runs `npm ci` / `build` / `test` (runtime source landed in `src/` + `test/`) | `contents: read` |
 
 Draft pull requests are skipped by the reviewer until they are marked ready for review.
 
