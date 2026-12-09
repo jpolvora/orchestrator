@@ -4,10 +4,9 @@ slug: 00002-worker-pull-agent-v0-0-1-poll-get-dispat
 title: "Worker pull agent v0.0.1: poll GET dispatches next every 5s, claim, run generic opencode command template, heartbeat 15s, stream logs via WS run:log, finish with evidence summary filesChanged exitCode, systemd unit"
 source: local
 type: feature
-status: draft
+status: implemented
 specDate: 2026-12-09
 ---
-
 # Specification — Worker = Agent v0.0.1
 
 ## Description
