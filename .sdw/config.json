@@ -30,6 +30,7 @@
   "changelogFile": "{projectRoot}/CHANGELOG.md",
   "stateDir": "{projectRoot}/.sdw/state",
   "sandboxDir": "{projectRoot}/.sdw/sandbox",
+  "skillsRoot": "{projectRoot}/.agents/skills",
   "autoResolveGaps": true,
   "securityChecksEnabled": true,
   "useWorktrees": false,
@@ -37,6 +38,7 @@
   "branching": {
     "strategy": "github",
     "featurePrefix": "feature/",
+    "workBranch": null,
     "integrationBranch": "master",
     "updateWorkBranch": false,
     "syncWorkBranchAfterMerge": false,
@@ -73,8 +75,17 @@
   "runAllTests": true,
   "prePrCommand": "",
   "prePrInstructions": "Ensure PRODUCT.PRD.md and .sdw specs are updated and synced; CI test and review checks green.",
+  "prePrDiscovery": "block",
   "reviewFixCommand": "",
   "maxPreemptions": 3,
+  "retro": {
+    "enabled": false,
+    "followUp": "none",
+    "candidateMode": "none",
+    "candidateModel": null,
+    "candidateEffort": null,
+    "transcripts": []
+  },
   "memory": {
     "backends": {
       "wsMemo": true,
@@ -88,5 +99,17 @@
       "defaultModel": "flash",
       "defaultEffort": "low"
     }
-  }
+  },
+  "llmConfig": {
+    "orch": "current",
+    "implement": "current",
+    "test": "current",
+    "judge": "current",
+    "reviewer": "current",
+    "fixer": "current",
+    "ship": "current",
+    "retro": "current",
+    "refine": "current"
+  },
+  "availableModels": []
 }
