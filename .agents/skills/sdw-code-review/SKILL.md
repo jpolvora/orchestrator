@@ -46,6 +46,10 @@ uncommitted working-tree changes against an auto-detected base branch, applying
    `warningCount`, `suggestionCount`, `findings`) to advance, fix, or pause.
    - Done when: Blocking findings are `0` or fix ceiling reached with residual recorded.
 
+## LLM Model Selection
+
+Honor the resolved model passed in the dispatch envelope, or default to `current`; this instruction is harness-agnostic and applies to every harness adapter without hardcoding model names.
+
 ## References
 
 - Rule catalog, hygiene invariants, and report schema: [`references/code_review_rules.md`](references/code_review_rules.md)

@@ -69,17 +69,64 @@ function resolveJudgeConfig(config) {
 
   const timeoutMs = Number(scoring.judgeTimeoutMs || scoring.timeoutMs) || JUDGE_TIMEOUT_MS;
 
+  // Spec 00080 AC2/AC4: explicit llmConfig.judge > legacy scoring knobs > "current".
+  // Legacy knobs remain supported overrides. Command/host modes record the key
+  // without changing dispatch behaviour.
+  let llmModel = null;
+  let llmEffort = null;
+  let llmSource = null;
+  try {
+    const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+    if (llmMod && typeof llmMod.resolveLlmConfig === 'function') {
+      const resolved = llmMod.resolveLlmConfig(config || {}, 'judge');
+      if (resolved && typeof resolved === 'object') {
+        llmModel = resolved.model;
+        llmEffort = resolved.effort;
+        llmSource = resolved.source;
+      }
+    }
+  } catch (_) {
+    // fall through to legacy
+  }
+
+  const baseModel = llmModel || normOpt(scoring.judgeModel);
+  const baseEffort = llmEffort || normOpt(scoring.judgeEffort);
+  const fb = applyJudgeFallback(baseModel, baseEffort, config);
+
   return {
     mode: command ? 'command' : 'agent',
     judgeMode,
     command,
-    model: normOpt(scoring.judgeModel),
+    model: fb.model,
     provider: normOpt(scoring.judgeProvider),
-    effort: normOpt(scoring.judgeEffort),
+    effort: fb.effort,
     apiEndpoint: normOpt(scoring.judgeApiEndpoint),
     criticity,
-    timeoutMs
+    timeoutMs,
+    llmSource: llmSource || null
   };
+}
+
+function applyJudgeFallback(model, effort, config) {
+  const requested = model || null;
+  const available = config && Array.isArray(config.availableModels) ? config.availableModels : null;
+  if (!requested || requested === 'current' || !available || available.length === 0) {
+    return { model: requested, effort: effort || null };
+  }
+  if (available.includes(requested)) return { model: requested, effort: effort || null };
+  try {
+    const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+    if (llmMod && typeof llmMod.applyModelFallback === 'function') {
+      const fb = llmMod.applyModelFallback('judge', { model: requested, effort: effort || null, source: null }, available);
+      return { model: fb.model, effort: fb.effort };
+    }
+  } catch (_) {
+    // fall through
+  }
+  console.warn(
+    `[sdw-llm] Fallback: role "judge" requested model "${requested}" unavailable in active harness; using fallback source "current".`
+  );
+  return { model: 'current', effort: effort || null };
 }
 
 function normOpt(value) {
@@ -113,19 +160,72 @@ function resolveJudgePaths(options) {
 }
 
 /**
- * Builds the dispatch envelope for a fresh-context judge subagent (Spec 00075 AC2-AC4, AC7).
+ * Builds the dispatch envelope for a fresh-context judge subagent (Spec 00075 AC2-AC7, Spec 00080 AC3).
+ * Carries the resolved llmConfig.judge model and effort.
  */
 function buildJudgeEnvelope(options) {
   const { slug, runId, targetRoot, stateDir, acs, diff, judge, skillsRoot } = options;
   const paths = resolveJudgePaths({ slug, runId, targetRoot, stateDir });
   const resolvedSkillsRoot = skillsRoot || 'skills';
+  let resolvedModel = (judge && judge.model) || null;
+  let resolvedEffort = (judge && judge.effort) || null;
+  try {
+    const effectiveConfig = (options && options.config && typeof options.config === 'object')
+      ? options.config
+      : {};
+    const merged = { ...effectiveConfig };
+    if (options && options.llmConfig && typeof options.llmConfig === 'object') {
+      merged.llmConfig = options.llmConfig;
+    }
+    if (merged.llmConfig || effectiveConfig.scoring || effectiveConfig.harness) {
+      const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+      if (llmMod && typeof llmMod.resolveLlmConfig === 'function') {
+        const res = llmMod.resolveLlmConfig(merged, 'judge');
+        if (res) {
+          if (!resolvedModel && res.model) resolvedModel = res.model;
+          else if (!resolvedModel) resolvedModel = res.model;
+          else if (merged.llmConfig) resolvedModel = res.model;
+          if (!resolvedEffort && res.effort) resolvedEffort = res.effort;
+          else if (merged.llmConfig && res.effort) resolvedEffort = res.effort;
+          // When an explicit llmConfig is present it wins over a stale judge param.
+          if (merged.llmConfig) {
+            resolvedModel = res.model;
+            if (res.effort) resolvedEffort = res.effort;
+          }
+        }
+      }
+    }
+  } catch (_) {
+    // keep judge-provided values
+  }
+  // Spec 00080 AC8: unavailable configured model falls back to "current".
+  try {
+    const available = (options && Array.isArray(options.availableModels) && options.availableModels)
+      || (options && options.config && Array.isArray(options.config.availableModels) && options.config.availableModels)
+      || null;
+    if (available && available.length > 0 && resolvedModel && resolvedModel !== 'current' && !available.includes(resolvedModel)) {
+      const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+      if (llmMod && typeof llmMod.applyModelFallback === 'function') {
+        const fb = llmMod.applyModelFallback('judge', { model: resolvedModel, effort: resolvedEffort, source: null }, available);
+        resolvedModel = fb.model;
+        resolvedEffort = fb.effort;
+      } else {
+        console.warn(
+          `[sdw-llm] Fallback: role "judge" requested model "${resolvedModel}" unavailable in active harness; using fallback source "current".`
+        );
+        resolvedModel = 'current';
+      }
+    }
+  } catch (_) {
+    // fallback must never fail the run
+  }
   return {
     type: 'judge',
     role: 'conformance_judge',
     slug,
     runId,
-    model: (judge && judge.model) || null,
-    effort: (judge && judge.effort) || null,
+    model: resolvedModel,
+    effort: resolvedEffort,
     skillsRoot: resolvedSkillsRoot,
     promptFile: paths.promptFileRel,
     verdictFile: paths.verdictFileRel,
@@ -466,7 +566,11 @@ function runJudgeCommand(options) {
   filteredEnv.SDW_JUDGE_CRITERIA = options.criteriaFileAbs;
   filteredEnv.SDW_SPEC_SLUG = options.slug;
   filteredEnv.SDW_TARGET_ROOT = options.targetRoot;
-  if (judge.model) filteredEnv.SDW_JUDGE_MODEL = judge.model;
+  // AC4: command mode records the model key without changing dispatch. The
+  // "current" sentinel is not a concrete harness model id, so it must never
+  // leak into the external command environment (before llmConfig, model was
+  // null here and the variable stayed unset).
+  if (judge.model && judge.model !== 'current') filteredEnv.SDW_JUDGE_MODEL = judge.model;
   if (judge.provider) filteredEnv.SDW_JUDGE_PROVIDER = judge.provider;
   if (judge.effort) filteredEnv.SDW_JUDGE_EFFORT = judge.effort;
   if (judge.apiEndpoint) filteredEnv.SDW_JUDGE_API_ENDPOINT = judge.apiEndpoint;

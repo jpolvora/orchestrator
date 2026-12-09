@@ -1940,7 +1940,7 @@ function cmdRun(options) {
     state = stateManager.updateStepState(targetRoot, state.runId, 5, 'in_progress');
 
     const specAcs = dagPlanner.parseAcceptanceCriteria(effectiveSpecContent);
-    const judgeConfig = scoreEvaluator.resolveJudgeConfig({ scoring: options.scoring || config.scoring });
+    const judgeConfig = scoreEvaluator.resolveJudgeConfig({ ...(config || {}), scoring: options.scoring || config.scoring, availableModels: options.availableModels || config.availableModels });
     const judgePaths = scoreEvaluator.resolveJudgePaths({
       targetRoot,
       stateDir: stateManager.resolveStateDir(targetRoot),
@@ -2117,7 +2117,10 @@ function cmdRun(options) {
             acs: specAcs,
             diff: judgeDiff,
             judge: judgeConfig,
-            skillsRoot: resolvedSkillsRoot
+            skillsRoot: resolvedSkillsRoot,
+            config,
+            llmConfig: config.llmConfig,
+            availableModels: options.availableModels || config.availableModels
           });
         }
         const continuingSubagentWait = isSubagent
@@ -2593,7 +2596,10 @@ function cmdRun(options) {
         stateDir: stateManager.resolveStateDir(targetRoot),
         skillsRoot: resolvedSkillsRoot,
         reviewConfig,
-        iteration: currentRound
+        iteration: currentRound,
+        config,
+        llmConfig: config.llmConfig,
+        availableModels: options.availableModels || config.availableModels
       });
 
       codeReviewState.mode = 'subagent';
@@ -3288,7 +3294,7 @@ function dispatchNextTask(context) {
     promptContent: rendered.promptContent,
     model: taskModel,
     effort: taskEffort
-  }, { config, env: options && options.env ? options.env : process.env });
+  }, { config, env: options && options.env ? options.env : process.env, availableModels: (options && options.availableModels) || config.availableModels });
 
   const envelope = {
     runId: state.runId,
@@ -3870,7 +3876,7 @@ function cmdResume(options) {
             promptFile: activeRecord.promptPath || null,
             model: resumeModel,
             effort: resumeEffort
-          }, { config: resumeConfig, env: options && options.env ? options.env : process.env });
+          }, { config: resumeConfig, env: options && options.env ? options.env : process.env, availableModels: (options && options.availableModels) || resumeConfig.availableModels });
 
           const envelope = {
             runId: state.runId,
@@ -4075,7 +4081,7 @@ function cmdScoreSubmit(options) {
     return 2;
   }
   const config = loadProjectConfig(targetRoot, options);
-  const judgeConfig = scoreEvaluator.resolveJudgeConfig({ scoring: options.scoring || config.scoring });
+  const judgeConfig = scoreEvaluator.resolveJudgeConfig({ ...(config || {}), scoring: options.scoring || config.scoring, availableModels: options.availableModels || config.availableModels });
 
   const isSubagentDispatch = priorOutput && priorOutput.judgeResolution === 'subagent';
   if (isSubagentDispatch && priorOutput.dispatchedAt) {
@@ -4285,7 +4291,10 @@ function cmdReviewSubmit(options) {
     stateDir: stateManager.resolveStateDir(targetRoot),
     iteration: currentRound,
     findings: validation.data.findings,
-    skillsRoot: activeSkillsRoot
+    skillsRoot: activeSkillsRoot,
+    config,
+    llmConfig: config.llmConfig,
+    availableModels: options.availableModels || config.availableModels
   });
 
   let instructions = '';
@@ -4452,7 +4461,10 @@ function cmdReviewFixFinish(options) {
     stateDir: stateManager.resolveStateDir(targetRoot),
     skillsRoot: activeSkillsRoot,
     reviewConfig,
-    iteration: nextRound
+    iteration: nextRound,
+    config,
+    llmConfig: config.llmConfig,
+    availableModels: options.availableModels || config.availableModels
   });
 
   const reviewDiff = scoreEvaluator.collectDiff(targetRoot, state.baseCommit);

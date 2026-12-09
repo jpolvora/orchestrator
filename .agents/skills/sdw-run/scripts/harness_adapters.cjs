@@ -61,6 +61,56 @@ function resolveRoleName(role) {
   return role || 'Task Worker';
 }
 
+// Spec 00080 AC3: map dispatch task roles to llmConfig roles.
+function taskRoleToLlmRole(role) {
+  if (!role || typeof role !== 'string') return null;
+  const normalized = role.trim().toLowerCase();
+  if (normalized === 'implementation' || normalized === 'implement' || normalized === 'implementation worker' || normalized === 'implementation_worker') return 'implement';
+  if (normalized === 'test_author' || normalized === 'test' || normalized === 'test author') return 'test';
+  if (normalized === 'conformance_judge' || normalized === 'judge' || normalized === 'conformance judge') return 'judge';
+  if (normalized === 'code_reviewer' || normalized === 'reviewer' || normalized === 'code reviewer') return 'reviewer';
+  if (normalized === 'review_fixer' || normalized === 'fixer' || normalized === 'fix' || normalized === 'review fixer') return 'fixer';
+  const known = ['orch', 'implement', 'test', 'judge', 'reviewer', 'fixer', 'ship', 'retro', 'refine'];
+  if (known.includes(normalized)) return normalized;
+  return null;
+}
+
+function resolveDispatchModel(taskContext = {}, options = {}) {
+  const subagentDefaults = (options.config && options.config.harness && options.config.harness.subagent) || {};
+  const llmRole = taskRoleToLlmRole(taskContext.role);
+  let resolvedModel = null;
+  let resolvedEffort = null;
+  if (llmRole) {
+    try {
+      const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+      if (llmMod && typeof llmMod.resolveLlmConfig === 'function') {
+        const res = llmMod.resolveLlmConfig(options.config || {}, llmRole);
+        if (res) {
+          resolvedModel = res.model;
+          resolvedEffort = res.effort;
+          // Spec 00080 AC8: unavailable configured model falls back to "current".
+          const available = options.availableModels
+            || (options.config && options.config.availableModels);
+          if (llmMod && typeof llmMod.applyModelFallback === 'function' && Array.isArray(available) && available.length > 0) {
+            const fb = llmMod.applyModelFallback(llmRole, { model: resolvedModel, effort: resolvedEffort, source: res.source }, available);
+            if (fb) {
+              resolvedModel = fb.model;
+              resolvedEffort = fb.effort;
+            }
+          }
+        }
+      }
+    } catch (_) {
+      // fall through to defaults
+    }
+  }
+  // Precedence: explicit taskContext value > resolved llmConfig/legacy/current > harness defaults > built-in.
+  // Legacy knobs remain supported overrides below an explicit llmConfig value.
+  const model = taskContext.model || resolvedModel || subagentDefaults.defaultModel || 'flash';
+  const effort = taskContext.effort || resolvedEffort || subagentDefaults.defaultEffort || 'low';
+  return { model, effort, llmRole };
+}
+
 /**
  * Formats a task dispatch envelope or command tailored to the targeted harness adapter (AC3, AC4, AC5).
  *
@@ -85,9 +135,7 @@ function formatDispatch(adapterName, taskContext = {}, options = {}) {
   const promptText = promptFile
     ? `Read ${promptFile} and execute it exactly as written, then report back per its report contract.`
     : (taskContext.promptContent || '');
-  const subagentDefaults = (options.config && options.config.harness && options.config.harness.subagent) || {};
-  const model = taskContext.model || subagentDefaults.defaultModel || 'flash';
-  const effort = taskContext.effort || subagentDefaults.defaultEffort || 'low';
+  const { model, effort } = resolveDispatchModel(taskContext, options);
 
   switch (target) {
     case 'antigravity':
@@ -98,13 +146,15 @@ function formatDispatch(adapterName, taskContext = {}, options = {}) {
           TypeName: taskContext.typeName || 'self',
           Role: roleName,
           Prompt: promptText,
-          Model: model,
+          // "current" is an inherit marker, not a harness model id: omit it
+          // so the harness keeps its own model (mirrors the opencode branch).
+          ...(model && model !== 'current' ? { Model: model } : {}),
           Effort: effort
         }
       };
 
     case 'opencode': {
-      const modelFlag = model ? `-m ${model}` : '';
+      const modelFlag = model && model !== 'current' ? `-m ${model}` : '';
       const command = `opencode run ${modelFlag} "${promptFile || promptText}"`.trim();
       return {
         harness: 'opencode',
@@ -133,7 +183,9 @@ function formatDispatch(adapterName, taskContext = {}, options = {}) {
         harness: 'cursor',
         mode: 'instruction',
         instruction,
-        promptFile
+        promptFile,
+        model,
+        effort
       };
     }
 

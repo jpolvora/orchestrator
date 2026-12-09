@@ -48,7 +48,7 @@ Parameters:
 - `--dry-run`: Simulate pre-PR checks, branch push, PR creation, and review polling without remote mutations or run-state writes.
 - `--json`: Output structured JSON execution report.
 
-Detailed protocol: [`references/ship_protocol.md`](references/ship_protocol.md).
+Detailed protocol: [`references/ship_protocol.md`](references/ship_protocol.md). Honor the resolved model passed in the dispatch envelope, or default to `current`; this instruction is harness-agnostic and applies to every harness adapter without hardcoding model names.
 
 ## State Machine Steps
 

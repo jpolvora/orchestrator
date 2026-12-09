@@ -59,3 +59,4 @@ The active skills directory is resolved from `--skills-root`, then `SDW_SKILLS_R
 ## Reference
 
 - Schema specifications and path token definitions: [`references/config_spec.md`](references/config_spec.md)
+- `llmConfig` migration note (before → after, strong/cheap recipes): [`references/llm_config_migration.md`](references/llm_config_migration.md)

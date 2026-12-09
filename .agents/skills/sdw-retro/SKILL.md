@@ -48,6 +48,7 @@ every improvement judgment to an explicit operator decision.
    - Done when: the command prints the selected run identifier and artifact directory.
 
 2. **Locate the session transcript**
+   Inspect active environment and host facts: whether operating in Antigravity, Claude Code, OpenCode, Cursor, Codex, or headless CI, introspect session logs and conversation transcripts and supply the path via `--transcript <path>`.
    Use a transcript named by `retro.transcripts` or `--transcript` first. When none is configured, run the finder before any capture fallback:
    ```bash
    node skills/sdw-retro/scripts/find_session_transcript.cjs [--root <projectRoot>] [--json]
@@ -78,6 +79,10 @@ every improvement judgment to an explicit operator decision.
 6. **Decide the follow-up**
    Route an accepted candidate to a specification, an `sdw-memory` record, or an operator edit. A retro never applies changes; a direct `skills/` edit is rejected with `skills-requires-spec` and the specification route.
    - Done when: the operator knows the route for each candidate or accepts an empty candidate list.
+
+## LLM Model Selection
+
+Honor the resolved model passed in the dispatch envelope, or default to `current`; this instruction is harness-agnostic and applies to every harness adapter without hardcoding model names.
 
 ## Reference
 

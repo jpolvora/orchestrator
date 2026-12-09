@@ -8,6 +8,12 @@ const DEFAULT_MODE = 'subagent';
 const DEFAULT_MAX_ITERATIONS = 5;
 const ALLOWED_MODES = ['subagent', 'cli', 'command'];
 const SEVERITIES = ['critical', 'warning', 'info'];
+const SEVERITY_ALIASES = { nitpick: 'info' };
+
+function normalizeSeverity(value) {
+  const key = value === undefined || value === null ? '' : String(value).trim().toLowerCase();
+  return SEVERITY_ALIASES[key] || key;
+}
 
 function normalizePath(p) {
   return p ? p.replace(/\\/g, '/') : '';
@@ -20,7 +26,10 @@ function normOpt(val) {
 }
 
 /**
- * Resolves codeReview configuration settings (Spec 00076 AC1, AC2, AC16).
+ * Resolves codeReview configuration settings (Spec 00076 AC1, AC2, AC16, Spec 00080 AC2/AC4).
+ * Explicit llmConfig.reviewer wins over the legacy codeReview knobs, then "current".
+ * Legacy knobs remain supported overrides. Command mode records the key without
+ * changing dispatch behaviour.
  */
 function resolveReviewConfig(config = {}, cliOverrides = {}) {
   const codeReview = (cliOverrides && typeof cliOverrides.codeReview === 'object' && cliOverrides.codeReview)
@@ -38,12 +47,34 @@ function resolveReviewConfig(config = {}, cliOverrides = {}) {
     if (!isNaN(parsed) && parsed >= 1) maxIterations = Math.floor(parsed);
   }
 
+  let llmModel = null;
+  let llmEffort = null;
+  let llmSource = null;
+  try {
+    const effective = { ...(config || {}) };
+    if (cliOverrides && cliOverrides.llmConfig && !effective.llmConfig) {
+      effective.llmConfig = cliOverrides.llmConfig;
+    }
+    const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+    if (llmMod && typeof llmMod.resolveLlmConfig === 'function') {
+      const resolved = llmMod.resolveLlmConfig(effective, 'reviewer');
+      if (resolved && typeof resolved === 'object') {
+        llmModel = resolved.model;
+        llmEffort = resolved.effort;
+        llmSource = resolved.source;
+      }
+    }
+  } catch (_) {
+    // fall through to legacy
+  }
+
   return {
     mode,
     maxIterations,
     command: normOpt(codeReview.command),
-    model: normOpt(codeReview.model),
-    effort: normOpt(codeReview.effort)
+    model: llmModel || normOpt(codeReview.model),
+    effort: llmEffort || normOpt(codeReview.effort),
+    llmSource: llmSource || null
   };
 }
 
@@ -76,12 +107,60 @@ function resolveReviewPaths(options = {}) {
 }
 
 /**
- * Builds the dispatch envelope for the fresh-context reviewer subagent (Spec 00076 AC3-AC5).
+ * Builds the dispatch envelope for the fresh-context reviewer subagent (Spec 00076 AC3-AC5, Spec 00080 AC3).
+ * Carries the resolved llmConfig.reviewer model and effort.
  */
 function buildReviewerEnvelope(options = {}) {
   const { slug, runId, targetRoot, stateDir, skillsRoot, reviewConfig = {}, iteration = 1 } = options;
   const paths = resolveReviewPaths({ slug, runId, targetRoot, stateDir, iteration });
   const resolvedSkillsRoot = skillsRoot || 'skills';
+
+  let llmRes = null;
+  try {
+    const effective = (options.config && typeof options.config === 'object') ? options.config : {};
+    const merged = { ...effective };
+    if (options.llmConfig && typeof options.llmConfig === 'object') {
+      merged.llmConfig = options.llmConfig;
+    }
+    if (merged.llmConfig || merged.codeReview || merged.harness) {
+      const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+      if (llmMod && typeof llmMod.resolveLlmConfig === 'function') {
+        llmRes = llmMod.resolveLlmConfig(merged, 'reviewer');
+      }
+    }
+  } catch (_) {
+    llmRes = null;
+  }
+  const hasExplicit = Boolean(
+    (options.llmConfig && options.llmConfig.reviewer !== undefined) ||
+    (options.config && options.config.llmConfig && options.config.llmConfig.reviewer !== undefined)
+  );
+  const model = hasExplicit && llmRes ? llmRes.model : (reviewConfig.model || (llmRes && llmRes.model) || null);
+  const effort = hasExplicit && llmRes ? (llmRes.effort || reviewConfig.effort || null) : (reviewConfig.effort || (llmRes && llmRes.effort) || null);
+
+  // Spec 00080 AC8: unavailable configured model falls back to "current".
+  let finalModel = model;
+  let finalEffort = effort;
+  try {
+    const available = (options && Array.isArray(options.availableModels) && options.availableModels)
+      || (options && options.config && Array.isArray(options.config.availableModels) && options.config.availableModels)
+      || null;
+    if (available && available.length > 0 && finalModel && finalModel !== 'current' && !available.includes(finalModel)) {
+      const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+      if (llmMod && typeof llmMod.applyModelFallback === 'function') {
+        const fb = llmMod.applyModelFallback('reviewer', { model: finalModel, effort: finalEffort, source: null }, available);
+        finalModel = fb.model;
+        finalEffort = fb.effort;
+      } else {
+        console.warn(
+          `[sdw-llm] Fallback: role "reviewer" requested model "${finalModel}" unavailable in active harness; using fallback source "current".`
+        );
+        finalModel = 'current';
+      }
+    }
+  } catch (_) {
+    // fallback must never fail the run
+  }
 
   return {
     type: 'review',
@@ -90,8 +169,8 @@ function buildReviewerEnvelope(options = {}) {
     slug,
     runId,
     iteration,
-    model: reviewConfig.model || null,
-    effort: reviewConfig.effort || null,
+    model: finalModel,
+    effort: finalEffort,
     skillsRoot: resolvedSkillsRoot,
     promptFile: paths.promptFileRel,
     reportFile: paths.reportFileRel,
@@ -175,6 +254,8 @@ function buildReviewerPrompt(options = {}) {
   lines.push('- Aggregate all occurrences of the same underlying defect class into a single finding thread (do not duplicate issues across files).');
   lines.push('- Maximum 6 findings per review round.');
   lines.push('- Each finding must provide: primary file:line coordinate, concrete evidence, minimal suggested fix diff, severity, and otherLocations list.');
+  lines.push('- Allowed severities: critical, warning, info ("nitpick" is accepted and normalized to info).');
+  lines.push('- Blocking semantics: critical and warning are blocking; info is non-blocking (informational only).');
   lines.push('');
   lines.push('## Output Contract');
   lines.push('Write your review verdict JSON to the designated report file. Output JSON only, no surrounding markdown:');
@@ -257,7 +338,7 @@ function validateReviewReport(raw) {
       if (!Array.isArray(finding.otherLocations)) {
         errors.push(`Finding at index ${idx} must contain an "otherLocations" array.`);
       }
-      if (!finding.severity || !SEVERITIES.includes(String(finding.severity).trim().toLowerCase())) {
+      if (!finding.severity || !SEVERITIES.includes(normalizeSeverity(finding.severity))) {
         errors.push(`Finding at index ${idx} severity must be one of: ${SEVERITIES.join(', ')}.`);
       }
     });
@@ -278,7 +359,7 @@ function validateReviewReport(raw) {
         evidence: String(f.evidence).trim(),
         suggestedFix: f.suggestedFix ? String(f.suggestedFix) : null,
         otherLocations: (f.otherLocations || []).map(loc => normalizePath(String(loc).trim())),
-        severity: String(f.severity).trim().toLowerCase()
+        severity: normalizeSeverity(f.severity)
       })),
       summary: raw.summary ? String(raw.summary).trim() : null
     } : null
@@ -286,12 +367,57 @@ function validateReviewReport(raw) {
 }
 
 /**
- * Builds the dispatch envelope for the fresh-context fixer subagent (Spec 00076 AC10, AC11).
+ * Builds the dispatch envelope for the fresh-context fixer subagent (Spec 00076 AC10, AC11, Spec 00080 AC3).
+ * Carries the resolved llmConfig.fixer model and effort.
  */
 function buildFixerEnvelope(options = {}) {
   const { slug, runId, targetRoot, stateDir, iteration = 1, findings = [], skillsRoot } = options;
   const paths = resolveReviewPaths({ slug, runId, targetRoot, stateDir, iteration });
   const resolvedSkillsRoot = skillsRoot || 'skills';
+
+  let model = null;
+  let effort = null;
+  try {
+    const effective = (options.config && typeof options.config === 'object') ? options.config : {};
+    const merged = { ...effective };
+    if (options.llmConfig && typeof options.llmConfig === 'object') {
+      merged.llmConfig = options.llmConfig;
+    }
+    if (merged.llmConfig || merged.harness) {
+      const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+      if (llmMod && typeof llmMod.resolveLlmConfig === 'function') {
+        const res = llmMod.resolveLlmConfig(merged, 'fixer');
+        if (res) {
+          model = res.model;
+          effort = res.effort;
+        }
+      }
+    }
+  } catch (_) {
+    // keep nulls
+  }
+
+  // Spec 00080 AC8: unavailable configured model falls back to "current".
+  try {
+    const available = (options && Array.isArray(options.availableModels) && options.availableModels)
+      || (options && options.config && Array.isArray(options.config.availableModels) && options.config.availableModels)
+      || null;
+    if (available && available.length > 0 && model && model !== 'current' && !available.includes(model)) {
+      const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+      if (llmMod && typeof llmMod.applyModelFallback === 'function') {
+        const fb = llmMod.applyModelFallback('fixer', { model, effort, source: null }, available);
+        model = fb.model;
+        effort = fb.effort;
+      } else {
+        console.warn(
+          `[sdw-llm] Fallback: role "fixer" requested model "${model}" unavailable in active harness; using fallback source "current".`
+        );
+        model = 'current';
+      }
+    }
+  } catch (_) {
+    // fallback must never fail the run
+  }
 
   // Derive target files from findings primary files and otherLocations
   const targetFilesSet = new Set();
@@ -313,6 +439,8 @@ function buildFixerEnvelope(options = {}) {
     runId,
     iteration,
     targetFiles,
+    model,
+    effort,
     skillsRoot: resolvedSkillsRoot,
     promptFile: paths.fixPromptFileRel,
     evidenceFile: paths.fixEvidenceFileRel,
