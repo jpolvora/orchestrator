@@ -1,4 +1,11 @@
-import type { Dispatch, Evidence, Run, Task } from '../types.js';
+import type {
+  AgentDescriptor,
+  Dispatch,
+  Evidence,
+  FollowUpContext,
+  Run,
+  Task,
+} from '../types.js';
 
 /** HTTP failures with the status code preserved for retry/approval decisions. */
 export class WorkerApiError extends Error {
@@ -16,9 +23,18 @@ export interface ClaimedJob {
   dispatch: Dispatch;
   run: Run;
   task: Task;
+  /** Adapter descriptor (00005 AC7) so the worker selects the matching adapter. */
+  agent?: AgentDescriptor;
+  /** Follow-up context (00005 AC5) when the task continues an origin handoff. */
+  followUpContext?: FollowUpContext;
 }
 
-type PollNextResult = { dispatch: Dispatch; task: Task } | null;
+type PollNextResult = {
+  dispatch: Dispatch;
+  task: Task;
+  agent?: AgentDescriptor;
+  followUpContext?: FollowUpContext;
+} | null;
 
 async function request(
   baseUrl: string,
@@ -163,9 +179,18 @@ export const realWorkerClient: WorkerClient = {
       return null;
     }
     throwIfError(status, body, 'poll next dispatch');
-    const record = body as Dispatch & { task: Task };
-    const { task, ...dispatch } = record;
-    return { dispatch, task };
+    const record = body as Dispatch & {
+      task: Task;
+      agent?: AgentDescriptor;
+      followUpContext?: FollowUpContext;
+    };
+    const { task, agent, followUpContext, ...dispatch } = record;
+    return {
+      dispatch,
+      task,
+      ...(agent !== undefined ? { agent } : {}),
+      ...(followUpContext !== undefined ? { followUpContext } : {}),
+    };
   },
 
   async claimDispatch(baseUrl, key, dispatchId, workerId) {
