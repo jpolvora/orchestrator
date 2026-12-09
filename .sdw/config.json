@@ -1,0 +1,83 @@
+{
+  "$schema": "./config.schema.json",
+  "specsDir": "{projectRoot}/.sdw/specs",
+  "enableTestingFeatures": false,
+  "scoreMin": 8,
+  "scoring": {
+    "judgeMode": "subagent",
+    "judgeTimeoutMs": 600000,
+    "judgeCommand": null,
+    "judgeModel": null,
+    "judgeProvider": null,
+    "judgeEffort": null,
+    "judgeApiEndpoint": null,
+    "judgeCriticity": "strict"
+  },
+  "codeReview": {
+    "mode": "subagent",
+    "maxIterations": 5,
+    "command": null,
+    "model": null,
+    "effort": null
+  },
+  "scmCodeReviewEnabled": false,
+  "pushDelivery": false,
+  "automation": {
+    "autoShip": false,
+    "autoMerge": false
+  },
+  "changelogEnabled": true,
+  "changelogFile": "{projectRoot}/CHANGELOG.md",
+  "stateDir": "{projectRoot}/.sdw/state",
+  "sandboxDir": "{projectRoot}/.sdw/sandbox",
+  "autoResolveGaps": true,
+  "securityChecksEnabled": false,
+  "useWorktrees": false,
+  "useFeatureBranches": false,
+  "scmProvider": "none",
+  "implementation": {
+    "mode": "subagent",
+    "command": null,
+    "timeoutMs": 1800000,
+    "segregateTests": true,
+    "testPatterns": [
+      "tests/**",
+      "**/*.test.*",
+      "**/*.spec.*"
+    ],
+    "envAllowlist": [
+      "PATH",
+      "HOME",
+      "USERPROFILE",
+      "TEMP",
+      "TMP",
+      "LANG",
+      "LC_ALL"
+    ]
+  },
+  "verification": {
+    "buildCommand": null,
+    "testCommand": null,
+    "timeoutMs": 600000
+  },
+  "requiredBuild": false,
+  "runAllTests": false,
+  "prePrCommand": "",
+  "prePrInstructions": "",
+  "reviewFixCommand": "",
+  "maxPreemptions": 3,
+  "memory": {
+    "backends": {
+      "wsMemo": true,
+      "traps": true,
+      "files": true
+    }
+  },
+  "harness": {
+    "adapter": "auto",
+    "subagent": {
+      "defaultModel": "flash",
+      "defaultEffort": "low"
+    }
+  }
+}

@@ -1,0 +1,18 @@
+# Specification Index
+
+Central repository index tracking specification lifecycle states, metadata, and validation health.
+
+## Status Definitions
+
+- `pending`: Specification is authored and awaiting execution or currently in progress.
+- `completed`: Implementation, verification, and pull request preparation are complete.
+- `archived`: Specification lifecycle is finished and retired from active development.
+
+## Specifications
+
+| Prefix | Slug | Title | Status | Priority | Source | Spec Date | Validation | Archival Date |
+|---|---|---|---|---|---|---|---|---|
+| 00001 | 00001-orchestrator-core-api-v0-0-1-node-js-typ | Orchestrator core API v0.0.1: Node.js TypeScript REST /api/v1 plus WebSocket /ws, SQLite schema Project Task Dispatch Run Worker, login session for web plus bearer token for workers, single-flight claim reject second claim, WS events run:status run:log worker:heartbeat dispatch:created | pending | medium | local | 2026-12-09 | PASS | - |
+| 00002 | 00002-worker-pull-agent-v0-0-1-poll-get-dispat | Worker pull agent v0.0.1: poll GET dispatches next every 5s, claim, run generic opencode command template, heartbeat 15s, stream logs via WS run:log, finish with evidence summary filesChanged exitCode, systemd unit | pending | medium | local | 2026-12-09 | PASS | - |
+| 00003 | 00003-web-dashboard-v0-0-1-projects-list-creat | Web dashboard v0.0.1: projects list create, backlog CRUD with spec markdown preview, dispatch button, run view with live WS log tail and evidence summary and retry | pending | medium | local | 2026-12-09 | PASS | - |
+| 00004 | 00004-parallel-coordination-and-systemd-deploy | Parallel coordination and systemd deploy v0.0.1: multiple workers concurrent runs, single-flight per run reject double claim, systemd units orchestrator and worker, SQLite persistence across restart, E2E verify build test dispatch claim logs finish | pending | medium | local | 2026-12-09 | PASS | - |
