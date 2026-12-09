@@ -10,10 +10,10 @@ evidence. All agents carry SDW skills so every runner follows identical principl
 client (web / MCP / TUI) <—REST+WS—> orchestrator (homelab core) <—REST+WS poll—> worker/agent -> AgentRunner -> result handoff
 ```
 
-> Status: specs phase (v0.0.1). Source of truth: `DRAFT-SPEC.MD` (frozen) →
+> Status: v0.0.1 implementation. Source of truth: `DRAFT-SPEC.MD` (frozen) →
 > `PRODUCT.PRD.md` (authoritative) → `.sdw/specs/*.md` (implementable slices).
-> No runtime source yet; `orchestrator/`, `worker/`, `web/` land via specs
-> 00001–00004.
+> 00001 core API is implemented in `src/`; the worker agent loop and `web/`
+> dashboard land via specs 00002–00003.
 
 ## Architecture & layout
 
@@ -24,8 +24,11 @@ orchestrator/
 ├── .sdw/
 │   ├── config.json           # SDW workspace config (scmProvider: github, role-aware)
 │   └── specs/                # 00001 core API, 00002 worker/agent, 00003 web UI, 00004 deploy gate
+├── src/                      # core API (server, db, auth, events, config, role entrypoint)
+├── test/                     # integration suites (core API + workflows)
 ├── PRODUCT.PRD.md            # Grilled product requirements (v0.0.1)
 ├── DRAFT-SPEC.MD             # Raw idea (frozen)
+├── package.json              # build/test/start scripts
 └── README.md                 # This file
 ```
 
@@ -63,12 +66,12 @@ node .agents/skills/sdw-spec/scripts/sdw_spec.cjs list
 node .agents/skills/sdw-spec/scripts/validate_spec.cjs --mode=authoring .sdw/specs/<spec>.md
 ```
 
-Runtime quickstart (once 00001–00004 land):
+Runtime quickstart:
 
 ```bash
 npm ci && npm run build && npm test
-# orchestrator:  role=orchestrator
-# worker/agent:  role=worker ORCHESTRATOR_URL=$ORCH_URL WORKER_SLOTS=2
+# orchestrator:  ORCH_ROLE=orchestrator npm start
+# worker/agent:  ORCH_ROLE=worker ORCHESTRATOR_URL=$ORCH_URL WORKER_SLOTS=2 npm start
 ```
 
 ## Development commands
@@ -77,7 +80,7 @@ npm ci && npm run build && npm test
 |---|---|---|
 | `sdw-spec list / validate / sync` | local + CI | CI validates every `.sdw/specs/0*.md` in authoring mode |
 | `sdw-doctor check` | local + CI | Workspace health gate |
-| `npm run build` / `npm test` | local (homelab E2E needs 2 hosts) | Wired into SDW verification gates once source lands; `npm test` E2E stays homelab-only, like wzp |
+| `npm run build` / `npm test` | local (homelab E2E needs 2 hosts) | Wired into SDW verification gates; `npm test` E2E stays homelab-only, like wzp |
 | `npm run code-review:dry` (planned) | local | Mirrors CI reviewer flags before pushing |
 
 ## Deployment topology & placeholder tokens

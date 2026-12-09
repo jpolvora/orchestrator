@@ -58,12 +58,12 @@ node .agents/skills/sdw-run/scripts/sdw_run.cjs run .sdw/specs/<spec>.md --dry-r
 node .agents/skills/sdw-run/scripts/sdw_run.cjs status
 ```
 
-Runtime commands (once 00001–00004 land; `npm test` E2E stays homelab-only, like wzp):
+Runtime commands (00001 core API landed; `worker/` + `web/` land via 00002–00003; `npm test` E2E stays homelab-only, like wzp):
 
 ```bash
 npm ci && npm run build && npm test
-# orchestrator:  role=orchestrator
-# worker/agent:  role=worker ORCHESTRATOR_URL=$ORCH_URL WORKER_SLOTS=2
+# orchestrator:  ORCH_ROLE=orchestrator npm start
+# worker/agent:  ORCH_ROLE=worker ORCHESTRATOR_URL=$ORCH_URL WORKER_SLOTS=2 npm start
 ```
 
 ## 4. Workflow
@@ -85,8 +85,9 @@ npm ci && npm run build && npm test
   Matching dispatches stay queued while every worker is full and release oldest-first
   as slots free.
 - Cancellation: `POST /api/v1/dispatches/:id/cancel` dequeues a queued dispatch or
-  signals the owning worker to stop a running one, marks dispatch/task/run `cancelled`,
-  and frees the slot for the next queued dispatch.
+  signals the owning worker to stop a claimed/running one; claimed/running cancels
+  mark dispatch/task/run `cancelled` and free the slot for the next queued dispatch.
+  Terminal dispatches reject a second cancel with 409.
 - `AgentRunner` interface (`run(prompt, workdir)`) with a configurable adapter registry
   (`opencode`, `agy`, `cursor`, `custom`); selection via `Dispatch.agentType`.
   SDW skills required on every worker.

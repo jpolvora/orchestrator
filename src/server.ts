@@ -134,7 +134,7 @@ async function route(
   }
   if (method === 'POST' && path === '/api/v1/workers/heartbeat') {
     const worker = requireWorker(auth, db, req);
-    heartbeatWorker(db, hub, res, worker);
+    await heartbeatWorker(db, hub, req, res, worker);
     return;
   }
   const approve = /^\/api\/v1\/workers\/([^/]+)\/approve$/.exec(path);
@@ -167,8 +167,8 @@ async function route(
     return;
   }
   if (method === 'GET' && path === '/api/v1/dispatches/next') {
-    requireWorker(auth, db, req);
-    nextDispatch(db, res, url.searchParams.get('capabilities'));
+    const worker = requireWorker(auth, db, req);
+    nextDispatch(db, res, url.searchParams.get('capabilities'), worker);
     return;
   }
   const claim = /^\/api\/v1\/dispatches\/([^/]+)\/claim$/.exec(path);
@@ -182,6 +182,12 @@ async function route(
       decodeURIComponent(claim[1]!),
       worker,
     );
+    return;
+  }
+  const cancel = /^\/api\/v1\/dispatches\/([^/]+)\/cancel$/.exec(path);
+  if (method === 'POST' && cancel) {
+    requireMaintainer(auth, req);
+    cancelDispatch(db, hub, res, decodeURIComponent(cancel[1]!));
     return;
   }
   const finish = /^\/api\/v1\/dispatches\/([^/]+)\/finish$/.exec(path);
@@ -306,14 +312,24 @@ async function subscribeWorker(
   const body = await readJsonBody(req);
   const name = requireString(body, 'name');
   const capabilities = optionalStringArray(body, 'capabilities');
+  const slotsTotal = optionalSlotCount(body.slots, 'slots', 2);
   const orchestratorUrl = optionalString(body, 'orchestratorUrl');
   const id = randomUUID();
   const ts = now();
   db.prepare(
     `INSERT INTO workers
-       (id, name, status, keyHash, capabilities, orchestratorUrl, createdAt, updatedAt)
-     VALUES (?, ?, 'pending', NULL, ?, ?, ?, ?)`,
-  ).run(id, name, JSON.stringify(capabilities), orchestratorUrl, ts, ts);
+       (id, name, status, keyHash, capabilities, slotsTotal, slotsBusy, slotsAvailable, orchestratorUrl, createdAt, updatedAt)
+     VALUES (?, ?, 'pending', NULL, ?, ?, 0, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    name,
+    JSON.stringify(capabilities),
+    slotsTotal,
+    slotsTotal,
+    orchestratorUrl,
+    ts,
+    ts,
+  );
   json(res, 201, workerView(getWorker(db, id)!));
 }
 
@@ -381,12 +397,13 @@ function denyWorker(
   json(res, 200, { worker: workerView(getWorker(db, workerId)!) });
 }
 
-function heartbeatWorker(
+async function heartbeatWorker(
   db: Database.Database,
   hub: EventHub,
+  req: IncomingMessage,
   res: ServerResponse,
   worker: WorkerRecord | null,
-): void {
+): Promise<void> {
   if (!worker) {
     throw new HttpError(
       401,
@@ -394,16 +411,35 @@ function heartbeatWorker(
       'Heartbeat requires an issued worker key',
     );
   }
+  const body = await readJsonBody(req);
+  const slots = parseHeartbeatSlots(body.slots);
   const ts = now();
   db.prepare(
-    'UPDATE workers SET lastHeartbeat = ?, updatedAt = ? WHERE id = ?',
-  ).run(ts, ts, worker.id);
+    `UPDATE workers
+     SET lastHeartbeat = ?,
+         slotsTotal = COALESCE(?, slotsTotal),
+         slotsBusy = COALESCE(?, slotsBusy),
+         slotsAvailable = COALESCE(?, slotsAvailable),
+         updatedAt = ?
+     WHERE id = ?`,
+  ).run(
+    ts,
+    slots?.total ?? null,
+    slots?.busy ?? null,
+    slots?.available ?? null,
+    ts,
+    worker.id,
+  );
+  const updated = getWorker(db, worker.id)!;
   hub.broadcast('worker:heartbeat', {
-    workerId: worker.id,
-    name: worker.name,
+    workerId: updated.id,
+    name: updated.name,
     lastHeartbeat: ts,
+    slotsTotal: updated.slotsTotal,
+    slotsBusy: updated.slotsBusy,
+    slotsAvailable: updated.slotsAvailable,
   });
-  json(res, 200, workerView(getWorker(db, worker.id)!));
+  json(res, 200, workerView(updated));
 }
 
 async function createProject(
@@ -504,7 +540,12 @@ function nextDispatch(
   db: Database.Database,
   res: ServerResponse,
   capabilitiesParam: string | null,
+  worker: WorkerRecord | null,
 ): void {
+  if (worker && worker.slotsBusy >= worker.slotsTotal) {
+    res.writeHead(204).end();
+    return;
+  }
   const capabilities = (capabilitiesParam ?? '')
     .split(',')
     .map((value) => value.trim())
@@ -556,6 +597,21 @@ async function claimDispatch(
 
   const ts = now();
   const claimed = db.transaction((): { dispatch: Dispatch; run: Run } | null => {
+    if (workerId) {
+      const current = getWorker(db, workerId);
+      if (current && current.slotsBusy >= current.slotsTotal) {
+        throw new HttpError(
+          409,
+          'slots_exhausted',
+          `Worker ${workerId} has no free slots`,
+          {
+            workerId,
+            slotsTotal: current.slotsTotal,
+            slotsBusy: current.slotsBusy,
+          },
+        );
+      }
+    }
     const result = db
       .prepare(
         `UPDATE dispatches
@@ -565,6 +621,15 @@ async function claimDispatch(
       .run(workerId, ts, ts, dispatchId);
     if (result.changes === 0) {
       return null;
+    }
+    if (workerId) {
+      db.prepare(
+        `UPDATE workers
+         SET slotsBusy = MIN(slotsBusy + 1, slotsTotal),
+             slotsAvailable = MAX(slotsTotal - MIN(slotsBusy + 1, slotsTotal), 0),
+             updatedAt = ?
+         WHERE id = ?`,
+      ).run(ts, workerId);
     }
     const dispatch = getDispatch(db, dispatchId);
     if (!dispatch) {
@@ -638,7 +703,11 @@ async function finishDispatch(
       { dispatchId, status: existing.status },
     );
   }
-  if (existing.status === 'succeeded' || existing.status === 'failed') {
+  if (
+    existing.status === 'succeeded' ||
+    existing.status === 'failed' ||
+    existing.status === 'cancelled'
+  ) {
     throw new HttpError(
       409,
       'dispatch_already_finished',
@@ -707,6 +776,9 @@ async function finishDispatch(
     db.prepare(
       'UPDATE tasks SET status = ?, updatedAt = ? WHERE id = ?',
     ).run(taskStatus, ts, existing.taskId);
+    if (existing.workerId) {
+      releaseWorkerSlot(db, existing.workerId, ts);
+    }
     return current;
   })();
 
@@ -720,6 +792,93 @@ async function finishDispatch(
     dispatch,
     task: getTask(db, existing.taskId),
     run: serializeRun(run),
+  });
+}
+
+function cancelDispatch(
+  db: Database.Database,
+  hub: EventHub,
+  res: ServerResponse,
+  dispatchId: string,
+): void {
+  const existing = getDispatch(db, dispatchId);
+  if (!existing) {
+    throw new HttpError(404, 'dispatch_not_found', `Dispatch ${dispatchId} not found`);
+  }
+  if (
+    existing.status === 'succeeded' ||
+    existing.status === 'failed' ||
+    existing.status === 'cancelled'
+  ) {
+    throw new HttpError(
+      409,
+      'dispatch_already_finished',
+      `Dispatch ${dispatchId} is already ${existing.status}`,
+      { dispatchId, status: existing.status },
+    );
+  }
+
+  const ts = now();
+  const cancelled = db.transaction((): { dispatch: Dispatch; run: Run | null } => {
+    const result = db
+      .prepare(
+        `UPDATE dispatches
+         SET status = 'cancelled', finishedAt = ?, updatedAt = ?
+         WHERE id = ? AND status IN ('queued', 'claimed', 'running')`,
+      )
+      .run(ts, ts, dispatchId);
+    if (result.changes === 0) {
+      const current = getDispatch(db, dispatchId);
+      throw new HttpError(
+        409,
+        'dispatch_already_finished',
+        `Dispatch ${dispatchId} is already ${current?.status ?? 'terminal'}`,
+        { dispatchId, status: current?.status ?? null },
+      );
+    }
+
+    let run: Run | null = null;
+    if (existing.status !== 'queued') {
+      db.prepare(
+        "UPDATE tasks SET status = 'cancelled', updatedAt = ? WHERE id = ?",
+      ).run(ts, existing.taskId);
+      const current = db
+        .prepare(
+          `SELECT * FROM runs WHERE dispatchId = ?
+           ORDER BY createdAt ASC, rowid ASC LIMIT 1`,
+        )
+        .get(dispatchId) as Run | undefined;
+      if (current) {
+        db.prepare(
+          "UPDATE runs SET status = 'cancelled', finishedAt = ?, updatedAt = ? WHERE id = ?",
+        ).run(ts, ts, current.id);
+        run = getRun(db, current.id)!;
+      }
+      if (existing.workerId) {
+        releaseWorkerSlot(db, existing.workerId, ts);
+      }
+    }
+
+    return { dispatch: getDispatch(db, dispatchId)!, run };
+  })();
+
+  if (cancelled.run) {
+    hub.broadcast('run:status', {
+      dispatch: cancelled.dispatch,
+      run: serializeRun(cancelled.run),
+      taskId: existing.taskId,
+    });
+  }
+  hub.broadcast('dispatch:cancel', {
+    dispatch: cancelled.dispatch,
+    dispatchId,
+    taskId: existing.taskId,
+    workerId: existing.workerId,
+  });
+  json(res, 200, {
+    dispatch: cancelled.dispatch,
+    task: getTask(db, existing.taskId),
+    run: cancelled.run ? serializeRun(cancelled.run) : null,
   });
 }
 
@@ -904,6 +1063,64 @@ function optionalStringArray(
     );
   }
   return value.map((entry) => entry.trim()).filter(Boolean);
+}
+
+function optionalSlotCount(
+  value: unknown,
+  field: string,
+  fallback: number,
+): number {
+  return slotField(value, field) ?? fallback;
+}
+
+function slotField(value: unknown, field: string): number | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new HttpError(
+      400,
+      'validation_failed',
+      `"${field}" must be a non-negative integer`,
+    );
+  }
+  return value;
+}
+
+function parseHeartbeatSlots(
+  value: unknown,
+): { total: number | null; busy: number | null; available: number | null } | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new HttpError(
+      400,
+      'validation_failed',
+      '"slots" must be an object with total, busy and available',
+    );
+  }
+  const slots = value as Record<string, unknown>;
+  const total = slotField(slots.total, 'slots.total');
+  const busy = slotField(slots.busy, 'slots.busy');
+  const available =
+    slotField(slots.available, 'slots.available') ??
+    (total !== null && busy !== null ? Math.max(total - busy, 0) : null);
+  return { total, busy, available };
+}
+
+function releaseWorkerSlot(
+  db: Database.Database,
+  workerId: string,
+  ts: string,
+): void {
+  db.prepare(
+    `UPDATE workers
+     SET slotsBusy = MAX(slotsBusy - 1, 0),
+         slotsAvailable = MAX(slotsTotal - MAX(slotsBusy - 1, 0), 0),
+         updatedAt = ?
+     WHERE id = ?`,
+  ).run(ts, workerId);
 }
 
 function workerView(worker: WorkerRecord): Omit<WorkerRecord, 'keyHash' | 'capabilities'> & {

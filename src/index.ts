@@ -28,7 +28,7 @@ function startOrchestratorMode(): void {
   }
 
   const db = openDatabase(dbPath);
-  const { httpServer } = createOrchestratorServer(db, { adminPassword });
+  const { httpServer, hub } = createOrchestratorServer(db, { adminPassword });
 
   httpServer.listen(port, () => {
     const address = httpServer.address();
@@ -46,10 +46,29 @@ function startOrchestratorMode(): void {
     );
   });
 
+  let shuttingDown = false;
   function shutdown(): void {
-    httpServer.close(() => {
-      db.close();
-      process.exit(0);
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    const forceExit = setTimeout(() => {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'shutdown_timeout',
+          message: 'Forcing exit after 5s shutdown timeout',
+        }),
+      );
+      process.exit(1);
+    }, 5000);
+    forceExit.unref();
+    hub.close(() => {
+      httpServer.close(() => {
+        db.close();
+        process.exit(0);
+      });
+      httpServer.closeAllConnections();
     });
   }
 

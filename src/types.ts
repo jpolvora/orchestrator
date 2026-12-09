@@ -4,16 +4,18 @@ export type TaskStatus =
   | 'dispatched'
   | 'running'
   | 'done'
-  | 'failed';
+  | 'failed'
+  | 'cancelled';
 
 export type DispatchStatus =
   | 'queued'
   | 'claimed'
   | 'running'
   | 'succeeded'
-  | 'failed';
+  | 'failed'
+  | 'cancelled';
 
-export type RunStatus = 'running' | 'succeeded' | 'failed';
+export type RunStatus = 'running' | 'succeeded' | 'failed' | 'cancelled';
 
 export type WorkerStatus = 'pending' | 'approved' | 'denied';
 
@@ -41,6 +43,9 @@ export interface WorkerRecord {
   status: WorkerStatus;
   keyHash: string | null;
   capabilities: string;
+  slotsTotal: number;
+  slotsBusy: number;
+  slotsAvailable: number;
   orchestratorUrl: string | null;
   lastHeartbeat: string | null;
   createdAt: string;

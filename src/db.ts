@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   title TEXT NOT NULL,
   specMarkdown TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'backlog'
-    CHECK (status IN ('backlog', 'ready', 'dispatched', 'running', 'done', 'failed')),
+    CHECK (status IN ('backlog', 'ready', 'dispatched', 'running', 'done', 'failed', 'cancelled')),
   createdAt TEXT NOT NULL,
   updatedAt TEXT NOT NULL
 );
@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS workers (
     CHECK (status IN ('pending', 'approved', 'denied')),
   keyHash TEXT,
   capabilities TEXT NOT NULL DEFAULT '[]',
+  slotsTotal INTEGER NOT NULL DEFAULT 2,
+  slotsBusy INTEGER NOT NULL DEFAULT 0,
+  slotsAvailable INTEGER NOT NULL DEFAULT 2,
   orchestratorUrl TEXT,
   lastHeartbeat TEXT,
   createdAt TEXT NOT NULL,
@@ -41,7 +44,7 @@ CREATE TABLE IF NOT EXISTS dispatches (
   taskId TEXT NOT NULL REFERENCES tasks(id),
   workerId TEXT REFERENCES workers(id),
   status TEXT NOT NULL DEFAULT 'queued'
-    CHECK (status IN ('queued', 'claimed', 'running', 'succeeded', 'failed')),
+    CHECK (status IN ('queued', 'claimed', 'running', 'succeeded', 'failed', 'cancelled')),
   agentType TEXT NOT NULL DEFAULT 'opencode',
   agentTemplate TEXT,
   createdAt TEXT NOT NULL,
@@ -55,7 +58,7 @@ CREATE TABLE IF NOT EXISTS runs (
   dispatchId TEXT NOT NULL REFERENCES dispatches(id),
   taskId TEXT NOT NULL REFERENCES tasks(id),
   status TEXT NOT NULL DEFAULT 'running'
-    CHECK (status IN ('running', 'succeeded', 'failed')),
+    CHECK (status IN ('running', 'succeeded', 'failed', 'cancelled')),
   evidenceJson TEXT,
   exitCode INTEGER,
   startedAt TEXT NOT NULL,
