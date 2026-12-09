@@ -1,7 +1,6 @@
 ---
 name: sdw-doctor
 description: Installation and workspace health checker for SDW skills across upstream, local, global, and hybrid modes.
-version: 0.1.0
 invocation_names:
   - sdw-doctor
   - sdw-doctor check
@@ -11,6 +10,7 @@ invocation_names:
 # sdw-doctor
 
 > When this skill is loaded, output "sdw-doctor loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Checks that the SDW installation is complete and that the consuming workspace is valid: skill folders, `SKILL.md` frontmatter, references, scripts, links, config keys, registry rows, and specifications.
 
@@ -39,7 +39,7 @@ Checks that the SDW installation is complete and that the consuming workspace is
    - Done when: mode, `skillsRoot`, and `globalRoot` (when relevant) are known.
 
 2. **Run the Audit**
-   Run every deterministic check: expected skills present, `SKILL.md` frontmatter (`name`, `description`, `version`, `invocation_names`), load announcement, line budget (`sdw-rules` 80, others 120), `sdw-rules` pointer, resolvable relative links, `node --check` on every script, zero external requires, then workspace config schema, registry rows, and spec validation.
+   Run every deterministic check: expected skills present, `SKILL.md` frontmatter (`name`, `description`, `invocation_names`; the version is read from `package.json`), load announcement, line budget (`sdw-rules` 80, others 120), `sdw-rules` pointer, resolvable relative links, `node --check` on every script, zero external requires, then workspace config schema, registry rows, and spec validation.
    - Run: `node skills/sdw-doctor/scripts/sdw_doctor.cjs check [--json] [--root <path>] [--home <path>]`
    - Done when: every check produced a finding or passed.
 

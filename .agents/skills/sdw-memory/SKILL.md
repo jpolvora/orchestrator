@@ -1,7 +1,6 @@
 ---
 name: sdw-memory
 description: Central product knowledge wrapper — query, record, consolidate, and classify traps, gaps, patterns, and errors across pluggable store backends.
-version: 0.1.0
 invocation_names:
   - sdw-memory
   - sdw-memory query
@@ -13,6 +12,7 @@ invocation_names:
 # sdw-memory
 
 > When this skill is loaded, output "sdw-memory loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Central source of truth for product knowledge. Wraps every memory read and write behind one contract and delegates to pluggable store backends (native: `ws-memo` vault; fallback: local `.sdw/memory/traps.md` file). No skill writes memory through any other path.
 

@@ -21,7 +21,7 @@ Deterministic reference for the audit run by `sdw_doctor.cjs`. Every check is re
 | `skill-missing` | error | Every expected skill folder exists (`sdw-batch`, `sdw-changelog`, `sdw-code-review`, `sdw-config`, `sdw-doctor`, `sdw-fixer`, `sdw-memory`, `sdw-run`, `sdw-retro`, `sdw-router`, `sdw-rules`, `sdw-security-checks`, `sdw-ship-pr`, `sdw-spec`). |
 | `skill-entry-missing` | error | `SKILL.md` exists in the skill folder. |
 | `skill-frontmatter` | error | YAML frontmatter parses. |
-| `skill-frontmatter-key` | error | `name`, `description`, `version`, and `invocation_names` are present. |
+| `skill-frontmatter-key` | error | `name`, `description`, and `invocation_names` are present. The product version is read from `package.json`, never stored in the skill. |
 | `skill-name-mismatch` | error | Frontmatter `name` equals the folder name. |
 | `skill-announcement` | error | Load line `> When this skill is loaded, output "… loaded."` exists. |
 | `skill-line-budget` | error | `sdw-rules` ≤ 80 lines; every other `SKILL.md` ≤ 120 lines. |
@@ -33,7 +33,7 @@ Deterministic reference for the audit run by `sdw_doctor.cjs`. Every check is re
 | `global-skills-missing` | error | At least one SDW skill exists globally. |
 | `global-skill-missing` | error | Core skills present globally (`sdw-config`, `sdw-run`, `sdw-router`, `sdw-rules`, `sdw-spec`). |
 | `global-skill-unreadable` | error | Every global skill has a readable `SKILL.md`. |
-| `global-skill-frontmatter` | warning | Global `SKILL.md` frontmatter contains `name` and `version`. |
+| `global-skill-frontmatter` | warning | Global `SKILL.md` frontmatter contains `name`. |
 
 ## Workspace checks
 

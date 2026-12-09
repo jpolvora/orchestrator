@@ -1,7 +1,6 @@
 ---
 name: sdw-batch
 description: Queue multiple specifications and delegate each one to sdw-run as an independent single-specification run.
-version: 0.1.0
 invocation_names:
   - sdw-batch
   - sdw-batch run
@@ -12,6 +11,7 @@ invocation_names:
 # sdw-batch
 
 > When this skill is loaded, output "sdw-batch loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Coordinates a queue of specifications. Each item runs through the complete `sdw-run` pipeline exactly as if it were the only specification; the batch only loops, waits, and records outcomes.
 

@@ -1,7 +1,6 @@
 ---
 name: sdw-run
 description: End-to-end workflow orchestrator that coordinates spec execution, subagent dispatch, review loops, and delivery.
-version: 0.2.0
 invocation_names:
   - sdw-run
   - sdw-run run
@@ -12,6 +11,7 @@ invocation_names:
 # sdw-run
 
 > When this skill is loaded, output "sdw-run loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Orchestrates spec execution from input requirement to delivery commit, automated code review, and pull request.
 

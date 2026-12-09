@@ -1,7 +1,6 @@
 ---
 name: sdw-fixer
 description: Shared findings intake and surgical remediation for SDW review, verification, and ship loops.
-version: 0.1.0
 invocation_names:
   - sdw-fixer
   - sdw-fixer run
@@ -11,6 +10,7 @@ invocation_names:
 # sdw-fixer
 
 > When this skill is loaded, output "sdw-fixer loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Single remediation authority for Spec-Driven Workflow. Scores one finding batch once, sweeps defect-class siblings, injects memory hints, applies surgical edits, then emits a structured report.
 

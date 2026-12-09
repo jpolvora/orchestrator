@@ -1,7 +1,6 @@
 ---
 name: sdw-config
 description: Manage .sdw project configuration and directory structure. Trigger when initializing .sdw in a project, verifying .sdw structure, or parsing .sdw/config.json.
-version: 0.1.0
 invocation_names:
   - sdw-config
   - sdw-config init
@@ -11,6 +10,7 @@ invocation_names:
 # sdw-config
 
 > When this skill is loaded, output "sdw-config loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Manages `.sdw/` workspace configuration and directory structure for consumer projects.
 

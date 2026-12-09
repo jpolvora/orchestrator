@@ -1,7 +1,6 @@
 ---
 name: sdw-router
 description: Always-autoloaded router that dispatches user prompts and intents across all SDW skills.
-version: 0.1.0
 invocation_names:
   - sdw-router
   - sdw-router scan
@@ -12,6 +11,7 @@ invocation_names:
 # sdw-router
 
 > When this skill is loaded, output "sdw-router loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Always-autoloaded entrypoint and traffic controller routing agent tasks across all available Spec-Driven Workflow (SDW) skills.
 

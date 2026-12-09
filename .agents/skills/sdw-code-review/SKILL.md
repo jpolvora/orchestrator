@@ -1,7 +1,6 @@
 ---
 name: sdw-code-review
 description: Deep working-tree code review, actionable fix planning, and orchestrator delegation.
-version: 0.1.0
 invocation_names:
   - sdw-code-review
   - sdw-code-review run
@@ -13,6 +12,7 @@ invocation_names:
 # sdw-code-review
 
 > When this skill is loaded, output "sdw-code-review loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Lean standalone code reviewer for Spec-Driven Workflow. Analyzes committed and
 uncommitted working-tree changes against an auto-detected base branch, applying

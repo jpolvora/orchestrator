@@ -1,7 +1,6 @@
 ---
 name: sdw-ship-pr
 description: Standalone PR shipping, pre-PR requirement checks, SCM PR creation/reuse, and review convergence.
-version: 0.1.0
 invocation_names:
   - sdw-ship-pr
   - ship-pr
@@ -13,6 +12,7 @@ invocation_names:
 # sdw-ship-pr
 
 > When this skill is loaded, output "sdw-ship-pr loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Self-contained PR shipping manager for Spec-Driven Workflow (SDW). Orchestrates pre-PR requirement verification gates, remote branch publishing, pull request creation or reuse across configured SCM providers, and automated post-PR review convergence loops.
 

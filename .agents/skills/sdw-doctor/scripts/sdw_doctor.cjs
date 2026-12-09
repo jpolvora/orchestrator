@@ -30,7 +30,7 @@ const CORE_SKILLS = ['sdw-config', 'sdw-run', 'sdw-router', 'sdw-rules', 'sdw-sp
 
 const SKILL_LINE_LIMIT = 120;
 const RULES_LINE_LIMIT = 80;
-const REQUIRED_FRONTMATTER = ['name', 'description', 'version', 'invocation_names'];
+const REQUIRED_FRONTMATTER = ['name', 'description', 'invocation_names'];
 
 const INSTALL_REMEDIATION = [
   'npx skills add jpolvora/spec-driven-workflow -y',
@@ -222,7 +222,7 @@ function quickCheckGlobal(globalRoot, findings) {
       continue;
     }
     const fm = parseFrontmatter(content);
-    if (!fm || !fm.name || !fm.version) {
+    if (!fm || !fm.name) {
       findings.push(finding('warning', 'global-skill-frontmatter', skillName, `Global skill "${skillName}" has incomplete frontmatter`));
     }
   }

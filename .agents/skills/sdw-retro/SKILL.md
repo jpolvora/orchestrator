@@ -1,7 +1,6 @@
 ---
 name: sdw-retro
 description: Retrospective over a completed sdw-run run, automatic when retro.enabled is true, reporting evidence-bound friction signals, transcript command slips, and improvement candidates.
-version: 0.3.0
 invocation_names:
   - sdw-retro
   - retro run
@@ -9,6 +8,7 @@ invocation_names:
 # sdw-retro
 
 > When this skill is loaded, output "sdw-retro loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Reviews one `sdw-run` run after delivery. It reads the run state file, the step
 artifacts that state declares, and the transcript the finder resolves or the

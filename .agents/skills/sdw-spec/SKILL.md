@@ -1,7 +1,6 @@
 ---
 name: sdw-spec
 description: Specification lifecycle, authoring, synchronization, and formatting manager integrated with sdw-run.
-version: 0.1.0
 invocation_names:
   - sdw-spec
   - sdw-spec init
@@ -15,6 +14,7 @@ invocation_names:
 # sdw-spec
 
 > When this skill is loaded, output "sdw-spec loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Specification lifecycle, authoring, synchronization, and formatting manager integrated directly with the orchestrator.
 

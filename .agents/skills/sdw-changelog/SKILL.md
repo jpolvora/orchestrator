@@ -1,13 +1,13 @@
 ---
 name: sdw-changelog
 description: Record completed task delivery history by appending prompt, work, and result entries to the project changelog.
-version: 0.1.0
 invocation_names:
   - sdw-changelog
 ---
 # sdw-changelog
 
 > When this skill is loaded, output "sdw-changelog loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Appends an append-only delivery record for a completed task to the project changelog.
 

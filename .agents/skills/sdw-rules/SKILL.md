@@ -1,7 +1,6 @@
 ---
 name: sdw-rules
 description: Non-negotiable product rules — plan before change, explicit authorization, simplicity, surgical scope, empirical verification, and product guarantees.
-version: 0.2.0
 invocation_names:
   - sdw-rules
   - sdw-rules doctor
@@ -11,6 +10,7 @@ invocation_names:
 # sdw-rules
 
 > When this skill is loaded, output "sdw-rules loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 ## 🛑 NON-NEGOTIABLE PRODUCT RULES
 
