@@ -4,10 +4,9 @@ slug: 00004-parallel-coordination-and-systemd-deploy
 title: "Parallel coordination and systemd deploy v0.0.1: multiple workers concurrent runs, single-flight per run reject double claim, systemd units orchestrator and worker, SQLite persistence across restart, E2E verify build test dispatch claim logs finish"
 source: local
 type: feature
-status: draft
+status: implemented
 specDate: 2026-12-09
 ---
-
 # Specification — Parallel Coordination plus Systemd Deploy v0.0.1
 
 ## Description
