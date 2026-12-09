@@ -744,3 +744,322 @@ test('AC12 approval generates the key once and stores only its hash', async () =
     await harness.stop();
   }
 });
+
+test('AC13 worker slot capacity gates next and claim, releasing oldest first', async () => {
+  const harness = await startHarness();
+  try {
+    const session = await loginSession(harness);
+
+    const defaulted = await subscribeWorker(harness, 'slots-default');
+    assert.equal(defaulted.slotsTotal, 2);
+    assert.equal(defaulted.slotsBusy, 0);
+    assert.equal(defaulted.slotsAvailable, 2);
+
+    const single = await api(harness.base, 'POST', '/api/v1/workers/subscribe', {
+      name: 'slots-single',
+      capabilities: ['opencode'],
+      slots: 1,
+    });
+    assert.equal(single.status, 201);
+    assert.equal(single.body.slotsTotal, 1);
+    assert.equal(single.body.slotsAvailable, 1);
+
+    const invalid = await api(harness.base, 'POST', '/api/v1/workers/subscribe', {
+      name: 'slots-bad',
+      slots: -1,
+    });
+    assert.equal(invalid.status, 400);
+
+    const { worker, key } = await setupWorker(
+      harness,
+      session.cookie,
+      'worker-slots',
+    );
+    const auth = { authorization: `Bearer ${key}` };
+
+    const project = await createProject(harness, session.cookie);
+    const ids = [];
+    for (const title of ['one', 'two', 'three', 'four']) {
+      const task = await createTask(harness, session.cookie, project.id, title);
+      ids.push((await dispatchTask(harness, session.cookie, task.id)).id);
+    }
+    const [first, second, third, fourth] = ids;
+
+    assert.equal(
+      (await api(harness.base, 'POST', `/api/v1/dispatches/${first}/claim`, {}, auth)).status,
+      200,
+    );
+    assert.equal(
+      (await api(harness.base, 'POST', `/api/v1/dispatches/${second}/claim`, {}, auth)).status,
+      200,
+    );
+
+    const workers = await api(harness.base, 'GET', '/api/v1/workers', undefined, {
+      cookie: session.cookie,
+    });
+    const record = workers.body.find((entry) => entry.id === worker.id);
+    assert.equal(record.slotsBusy, 2);
+    assert.equal(record.slotsAvailable, 0);
+
+    const full = await api(
+      harness.base,
+      'GET',
+      '/api/v1/dispatches/next?capabilities=opencode',
+      undefined,
+      auth,
+    );
+    assert.equal(full.status, 204);
+    assert.equal(
+      harness.db.prepare('SELECT status FROM dispatches WHERE id = ?').get(third).status,
+      'queued',
+    );
+
+    const exhausted = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${third}/claim`,
+      {},
+      auth,
+    );
+    assert.equal(exhausted.status, 409);
+    assert.equal(exhausted.body.error, 'slots_exhausted');
+
+    const heartbeat = await api(
+      harness.base,
+      'POST',
+      '/api/v1/workers/heartbeat',
+      { slots: { total: 2, busy: 2, available: 0 } },
+      auth,
+    );
+    assert.equal(heartbeat.status, 200);
+    assert.equal(heartbeat.body.slotsBusy, 2);
+    assert.equal(heartbeat.body.slotsAvailable, 0);
+
+    const finished = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${first}/finish`,
+      { summary: 'done', filesChanged: [], exitCode: 0 },
+      auth,
+    );
+    assert.equal(finished.status, 200);
+
+    const released = await api(
+      harness.base,
+      'GET',
+      '/api/v1/dispatches/next?capabilities=opencode',
+      undefined,
+      auth,
+    );
+    assert.equal(released.status, 200);
+    assert.equal(released.body.id, third);
+
+    assert.equal(
+      (await api(harness.base, 'POST', `/api/v1/dispatches/${third}/claim`, {}, auth)).status,
+      200,
+    );
+    const stillFull = await api(
+      harness.base,
+      'GET',
+      '/api/v1/dispatches/next?capabilities=opencode',
+      undefined,
+      auth,
+    );
+    assert.equal(stillFull.status, 204);
+
+    const finishedSecond = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${second}/finish`,
+      { summary: 'done', filesChanged: [], exitCode: 0 },
+      auth,
+    );
+    assert.equal(finishedSecond.status, 200);
+    const fourthNext = await api(
+      harness.base,
+      'GET',
+      '/api/v1/dispatches/next?capabilities=opencode',
+      undefined,
+      auth,
+    );
+    assert.equal(fourthNext.status, 200);
+    assert.equal(fourthNext.body.id, fourth);
+  } finally {
+    await harness.stop();
+  }
+});
+
+test('AC14 maintainer cancel dequeues queued work and stops running work', async () => {
+  const harness = await startHarness();
+  let socket;
+  try {
+    const session = await loginSession(harness);
+    const { worker, key } = await setupWorker(
+      harness,
+      session.cookie,
+      'worker-cancel',
+    );
+    const auth = { authorization: `Bearer ${key}` };
+
+    const messages = [];
+    socket = await connectWs(harness, session.token);
+    socket.on('message', (raw) => messages.push(JSON.parse(raw.toString())));
+
+    const project = await createProject(harness, session.cookie);
+    const queuedTask = await createTask(harness, session.cookie, project.id, 'queued');
+    const queued = await dispatchTask(harness, session.cookie, queuedTask.id);
+
+    const anonCancel = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${queued.id}/cancel`,
+    );
+    assert.equal(anonCancel.status, 401);
+
+    const cancelQueued = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${queued.id}/cancel`,
+      undefined,
+      { cookie: session.cookie },
+    );
+    assert.equal(cancelQueued.status, 200);
+    assert.equal(cancelQueued.body.dispatch.status, 'cancelled');
+    assert.equal(cancelQueued.body.task.status, 'cancelled');
+    assert.equal(cancelQueued.body.run, null);
+    await waitForEvent(
+      messages,
+      (event) => event.type === 'dispatch:cancel' && event.payload.dispatchId === queued.id,
+    );
+
+    const skipped = await api(
+      harness.base,
+      'GET',
+      '/api/v1/dispatches/next?capabilities=opencode',
+      undefined,
+      auth,
+    );
+    assert.equal(skipped.status, 204);
+
+    const runningTask = await createTask(harness, session.cookie, project.id, 'running');
+    const running = await dispatchTask(harness, session.cookie, runningTask.id);
+    const claim = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${running.id}/claim`,
+      {},
+      auth,
+    );
+    assert.equal(claim.status, 200);
+    const runId = claim.body.run.id;
+
+    const cancelRunning = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${running.id}/cancel`,
+      undefined,
+      { cookie: session.cookie },
+    );
+    assert.equal(cancelRunning.status, 200);
+    assert.equal(cancelRunning.body.dispatch.status, 'cancelled');
+    assert.equal(cancelRunning.body.task.status, 'cancelled');
+    assert.equal(cancelRunning.body.run.status, 'cancelled');
+    await waitForEvent(
+      messages,
+      (event) =>
+        event.type === 'run:status' &&
+        event.payload.run.id === runId &&
+        event.payload.run.status === 'cancelled',
+    );
+    await waitForEvent(
+      messages,
+      (event) => event.type === 'dispatch:cancel' && event.payload.dispatchId === running.id,
+    );
+
+    assert.equal(
+      harness.db.prepare('SELECT slotsBusy FROM workers WHERE id = ?').get(worker.id).slotsBusy,
+      0,
+    );
+    const followTask = await createTask(harness, session.cookie, project.id, 'follow');
+    const follow = await dispatchTask(harness, session.cookie, followTask.id);
+    const followNext = await api(
+      harness.base,
+      'GET',
+      '/api/v1/dispatches/next?capabilities=opencode',
+      undefined,
+      auth,
+    );
+    assert.equal(followNext.status, 200);
+    assert.equal(followNext.body.id, follow.id);
+
+    const secondCancel = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${running.id}/cancel`,
+      undefined,
+      { cookie: session.cookie },
+    );
+    assert.equal(secondCancel.status, 409);
+    const terminalFinish = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${running.id}/finish`,
+      { summary: 'late', filesChanged: [], exitCode: 0 },
+      auth,
+    );
+    assert.equal(terminalFinish.status, 409);
+  } finally {
+    if (socket && socket.readyState !== WebSocket.CLOSED) {
+      socket.terminate();
+    }
+    await harness.stop();
+  }
+});
+
+test('GET projects, workers and dispatches are maintainer-gated without keyHash leak', async () => {
+  const harness = await startHarness();
+  try {
+    const session = await loginSession(harness);
+    const { worker, key } = await setupWorker(
+      harness,
+      session.cookie,
+      'worker-listed',
+    );
+    const project = await createProject(harness, session.cookie, 'listed');
+    const task = await createTask(harness, session.cookie, project.id, 'listed-task');
+    const dispatch = await dispatchTask(harness, session.cookie, task.id);
+
+    for (const path of ['/api/v1/projects', '/api/v1/workers', '/api/v1/dispatches']) {
+      const anon = await api(harness.base, 'GET', path);
+      assert.equal(anon.status, 401, path);
+      const asWorker = await api(harness.base, 'GET', path, undefined, {
+        authorization: `Bearer ${key}`,
+      });
+      assert.equal(asWorker.status, 401, path);
+    }
+
+    const projects = await api(harness.base, 'GET', '/api/v1/projects', undefined, {
+      cookie: session.cookie,
+    });
+    assert.equal(projects.status, 200);
+    assert.ok(projects.body.some((entry) => entry.id === project.id));
+
+    const workers = await api(harness.base, 'GET', '/api/v1/workers', undefined, {
+      cookie: session.cookie,
+    });
+    assert.equal(workers.status, 200);
+    const listed = workers.body.find((entry) => entry.id === worker.id);
+    assert.ok(listed);
+    assert.ok(!('keyHash' in listed));
+    assert.deepEqual(listed.capabilities, ['opencode']);
+    assert.equal(listed.slotsTotal, 2);
+
+    const dispatches = await api(harness.base, 'GET', '/api/v1/dispatches', undefined, {
+      cookie: session.cookie,
+    });
+    assert.equal(dispatches.status, 200);
+    assert.ok(dispatches.body.some((entry) => entry.id === dispatch.id));
+  } finally {
+    await harness.stop();
+  }
+});
