@@ -4,10 +4,9 @@ slug: 00003-web-dashboard-v0-0-1-projects-list-creat
 title: "Web dashboard v0.0.1: projects list create, backlog CRUD with spec markdown preview, dispatch button, run view with live WS log tail and evidence summary and retry"
 source: local
 type: feature
-status: draft
+status: implemented
 specDate: 2026-12-09
 ---
-
 # Specification — Web Dashboard v0.0.1
 
 ## Description
