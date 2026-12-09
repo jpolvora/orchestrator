@@ -129,3 +129,11 @@ export interface FollowUpContext {
   /** Evidence stored on the origin run, when present. */
   priorEvidence: Evidence | null;
 }
+
+/** Adapter descriptor returned on claim/next so the worker selects the matching adapter (00005 AC7). */
+export interface AgentDescriptor {
+  agentType: string;
+  agentTemplate: string | null;
+  /** Model configured for this agentType (per-adapter env), when set. */
+  model: string | null;
+}

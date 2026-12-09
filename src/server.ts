@@ -15,8 +15,16 @@ import {
   hashWorkerKey,
   type AuthService,
 } from './auth.js';
+import {
+  createCoordinatorRunner,
+  resolveCoordinatorConfig,
+  runCoordinator,
+  type CoordinatorConfig,
+} from './coordinator.js';
 import { createEventHub, type EventHub } from './events.js';
+import type { AgentRunner } from './worker/agent-runner.js';
 import type {
+  AgentDescriptor,
   Dispatch,
   Evidence,
   FollowUpContext,
@@ -55,6 +63,16 @@ export interface OrchestratorOptions {
   /** Maintainer password from `ORCHESTRATOR_ADMIN_PASSWORD`; auth is disabled when omitted. */
   adminPassword?: string;
   sessionTtlMs?: number;
+  /**
+   * Coordinator agent config (00005 AC9). When omitted, `COORDINATOR_*` env
+   * applies; the coordinator stays disabled unless explicitly enabled.
+   */
+  coordinator?: CoordinatorConfig | null;
+  /** Override the coordinator runner (tests/stubs). Defaults to the adapter registry. */
+  createCoordinatorRunner?: (
+    agentType: string,
+    model: string | null,
+  ) => AgentRunner;
 }
 
 export function createOrchestratorServer(
@@ -67,7 +85,7 @@ export function createOrchestratorServer(
     authorize: auth.enabled ? (req) => auth.isWsAuthorized(db, req) : undefined,
   });
   httpServer.on('request', (req, res) => {
-    void handleRequest(db, hub, auth, req, res);
+    void handleRequest(db, hub, auth, options, req, res);
   });
   return { httpServer, hub };
 }
@@ -76,11 +94,12 @@ async function handleRequest(
   db: Database.Database,
   hub: EventHub,
   auth: AuthService,
+  options: OrchestratorOptions,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
   try {
-    await route(db, hub, auth, req, res);
+    await route(db, hub, auth, options, req, res);
   } catch (error) {
     if (error instanceof HttpError) {
       json(res, error.status, {
@@ -108,6 +127,7 @@ async function route(
   db: Database.Database,
   hub: EventHub,
   auth: AuthService,
+  options: OrchestratorOptions,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
@@ -210,6 +230,7 @@ async function route(
       res,
       decodeURIComponent(finish[1]!),
       worker,
+      options,
     );
     return;
   }
@@ -316,6 +337,24 @@ async function route(
   if (method === 'GET' && taskHandoffs) {
     requireMaintainer(auth, req);
     listTaskHandoffs(db, res, decodeURIComponent(taskHandoffs[1]!));
+    return;
+  }
+  const handoffChain = /^\/api\/v1\/handoffs\/([^/]+)\/chain$/.exec(path);
+  if (method === 'GET' && handoffChain) {
+    requireMaintainer(auth, req);
+    getHandoffChain(db, res, decodeURIComponent(handoffChain[1]!));
+    return;
+  }
+  const handoffSummarize = /^\/api\/v1\/handoffs\/([^/]+)\/summarize$/.exec(path);
+  if (method === 'POST' && handoffSummarize) {
+    requireMaintainer(auth, req);
+    await summarizeHandoffEndpoint(
+      db,
+      hub,
+      res,
+      decodeURIComponent(handoffSummarize[1]!),
+      options,
+    );
     return;
   }
   const handoffFollowUp = /^\/api\/v1\/handoffs\/([^/]+)\/follow-up$/.exec(path);
@@ -526,6 +565,19 @@ async function heartbeatWorker(
   }
   const body = await readJsonBody(req);
   const slots = parseHeartbeatSlots(body.slots);
+  // Capability re-advertisement (00005 AC10): workers keep their supported
+  // `agentType` values current; dispatch matching reads this column.
+  let capabilities: string[] | null = null;
+  if (body.capabilities !== undefined) {
+    capabilities = optionalStringArray(body, 'capabilities');
+    if (capabilities.length === 0) {
+      throw new HttpError(
+        400,
+        'validation_failed',
+        '"capabilities" must be a non-empty array of strings',
+      );
+    }
+  }
   const ts = now();
   db.prepare(
     `UPDATE workers
@@ -533,6 +585,7 @@ async function heartbeatWorker(
          slotsTotal = COALESCE(?, slotsTotal),
          slotsBusy = COALESCE(?, slotsBusy),
          slotsAvailable = COALESCE(?, slotsAvailable),
+         capabilities = COALESCE(?, capabilities),
          updatedAt = ?
      WHERE id = ?`,
   ).run(
@@ -540,6 +593,7 @@ async function heartbeatWorker(
     slots?.total ?? null,
     slots?.busy ?? null,
     slots?.available ?? null,
+    capabilities ? JSON.stringify(capabilities) : null,
     ts,
     worker.id,
   );
@@ -697,6 +751,7 @@ function nextDispatch(
     ...dispatch,
     task,
     ...(followUpContext ? { followUpContext } : {}),
+    agent: agentForDispatch(dispatch),
   });
 }
 
@@ -793,6 +848,7 @@ async function claimDispatch(
     run: claimed.run,
     task: claimedTask,
     ...(followUpContext ? { followUpContext } : {}),
+    agent: agentForDispatch(claimed.dispatch),
   });
 }
 
@@ -803,6 +859,7 @@ async function finishDispatch(
   res: ServerResponse,
   dispatchId: string,
   authWorker: WorkerRecord | null,
+  options: OrchestratorOptions,
 ): Promise<void> {
   const body = await readJsonBody(req);
   const validation = validateEvidence(body);
@@ -998,6 +1055,9 @@ async function finishDispatch(
     ...(handoff ? { handoff } : {}),
     ...(followUpTask ? { followUpTask } : {}),
   });
+  if (handoff) {
+    triggerCoordinatorBestEffort(db, hub, handoff, followUpTask, options);
+  }
 }
 
 function cancelDispatch(
@@ -1297,6 +1357,7 @@ function getDispatchById(
     ...dispatch,
     task,
     ...(followUpContext ? { followUpContext } : {}),
+    agent: agentForDispatch(dispatch),
   });
 }
 
@@ -1935,6 +1996,195 @@ function getFollowUpContext(
     originHandoff,
     priorEvidence: parseEvidenceJson(run?.evidenceJson ?? null),
   };
+}
+
+/** Model configured for an adapter type (same env names workers use). */
+function adapterModelFor(
+  agentType: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const name =
+    agentType === 'opencode'
+      ? 'OPENCODE_MODEL'
+      : agentType === 'agy'
+        ? 'AGY_MODEL'
+        : agentType === 'cursor'
+          ? 'CURSOR_MODEL'
+          : agentType === 'custom'
+            ? 'CUSTOM_AGENT_MODEL'
+            : null;
+  if (!name) {
+    return null;
+  }
+  return (env[name] ?? '').trim() || null;
+}
+
+/** Adapter descriptor returned on claim/next so the worker selects the matching adapter (00005 AC7). */
+function agentForDispatch(dispatch: Dispatch): AgentDescriptor {
+  return {
+    agentType: dispatch.agentType,
+    agentTemplate: dispatch.agentTemplate,
+    model: adapterModelFor(dispatch.agentType),
+  };
+}
+
+/** Full origin → follow-up chain for one handoff (00005 AC11). */
+function getHandoffChain(
+  db: Database.Database,
+  res: ServerResponse,
+  handoffId: string,
+): void {
+  const handoff = getHandoff(db, handoffId);
+  if (!handoff) {
+    throw new HttpError(404, 'handoff_not_found', `Handoff ${handoffId} not found`);
+  }
+  const run = getRun(db, handoff.runId);
+  json(res, 200, {
+    handoff,
+    originTask: getTask(db, handoff.taskId) ?? null,
+    originDispatch: getDispatch(db, handoff.dispatchId) ?? null,
+    originRun: run ? serializeRun(run) : null,
+    followUpTask: findFollowUpTask(db, handoffId) ?? null,
+  });
+}
+
+/**
+ * Run the coordinator for one handoff on demand (00005 AC9). Creates the
+ * follow-up task for a non-success handoff when it does not exist yet, then
+ * runs the adapter-registry runner and appends the summary to that task.
+ */
+async function summarizeHandoffEndpoint(
+  db: Database.Database,
+  hub: EventHub,
+  res: ServerResponse,
+  handoffId: string,
+  options: OrchestratorOptions,
+): Promise<void> {
+  const config = options.coordinator ?? resolveCoordinatorConfig();
+  if (!config) {
+    throw new HttpError(
+      409,
+      'coordinator_disabled',
+      'Coordinator agent is not enabled; set COORDINATOR_ENABLED=1 with COORDINATOR_AGENT_TYPE and COORDINATOR_MODEL',
+    );
+  }
+  const handoff = getHandoff(db, handoffId);
+  if (!handoff) {
+    throw new HttpError(404, 'handoff_not_found', `Handoff ${handoffId} not found`);
+  }
+  const originTask = getTask(db, handoff.taskId);
+  const run = getRun(db, handoff.runId);
+  let followUpTask: Task | null = findFollowUpTask(db, handoffId) ?? null;
+  if (!followUpTask && handoff.status !== 'success') {
+    followUpTask = insertFollowUpTask(
+      db,
+      handoff,
+      parseEvidenceJson(run?.evidenceJson ?? null),
+      now(),
+    );
+  }
+  const factory =
+    options.createCoordinatorRunner ??
+    ((agentType: string, model: string | null): AgentRunner =>
+      createCoordinatorRunner({ agentType, model }));
+  let result: { summary: string; followUpTaskId: string | null };
+  try {
+    result = await runCoordinator(
+      {
+        handoff,
+        originTitle: originTask?.title ?? handoff.taskId,
+        priorEvidence: parseEvidenceJson(run?.evidenceJson ?? null),
+        followUpTask,
+      },
+      db,
+      config,
+      factory,
+    );
+  } catch (error) {
+    throw new HttpError(
+      502,
+      'coordinator_failed',
+      `Coordinator agent failed: ${messageOf(error)}`,
+      { handoffId },
+    );
+  }
+  hub.broadcast('coordinator:summarized', {
+    handoffId,
+    summary: result.summary,
+    followUpTaskId: result.followUpTaskId,
+  });
+  json(res, 200, {
+    handoffId,
+    summary: result.summary,
+    followUpTask: result.followUpTaskId
+      ? getTask(db, result.followUpTaskId)
+      : null,
+  });
+}
+
+/**
+ * Best-effort coordinator run after a worker finish (00005 AC9). Runs after
+ * the response is sent and never throws: a coordinator failure is logged
+ * without blocking the finish or the automatic follow-up.
+ */
+function triggerCoordinatorBestEffort(
+  db: Database.Database,
+  hub: EventHub,
+  handoff: Handoff,
+  followUpTask: Task | null,
+  options: OrchestratorOptions,
+): void {
+  const config = options.coordinator ?? resolveCoordinatorConfig();
+  if (!config) {
+    return;
+  }
+  const originTask = getTask(db, handoff.taskId);
+  const run = getRun(db, handoff.runId);
+  const factory =
+    options.createCoordinatorRunner ??
+    ((agentType: string, model: string | null): AgentRunner =>
+      createCoordinatorRunner({ agentType, model }));
+  void runCoordinator(
+    {
+      handoff,
+      originTitle: originTask?.title ?? handoff.taskId,
+      priorEvidence: parseEvidenceJson(run?.evidenceJson ?? null),
+      followUpTask,
+    },
+    db,
+    config,
+    factory,
+  ).then(
+    (result) => {
+      console.log(
+        JSON.stringify({
+          level: 'info',
+          event: 'coordinator:summarized',
+          handoffId: handoff.id,
+          followUpTaskId: result.followUpTaskId,
+        }),
+      );
+      hub.broadcast('coordinator:summarized', {
+        handoffId: handoff.id,
+        summary: result.summary,
+        followUpTaskId: result.followUpTaskId,
+      });
+    },
+    (error: unknown) => {
+      console.log(
+        JSON.stringify({
+          level: 'warn',
+          event: 'coordinator:failed',
+          handoffId: handoff.id,
+          message: messageOf(error),
+        }),
+      );
+    },
+  );
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function now(): string {
