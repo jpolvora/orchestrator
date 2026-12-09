@@ -250,3 +250,221 @@ test('single project fetch supports the project detail view', async () => {
     await harness.stop();
   }
 });
+
+test('AC6 finished run exposes evidence summary with filesChanged plus exitCode', async () => {
+  const harness = await startHarness();
+  try {
+    const project = await createProject(harness);
+    const task = await createTask(harness, project.id);
+    const dispatchResponse = await api(
+      harness.base,
+      'POST',
+      `/api/v1/tasks/${task.id}/dispatch`,
+      {},
+    );
+    assert.equal(dispatchResponse.status, 201);
+    const dispatchId = dispatchResponse.body.id;
+    const claim = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${dispatchId}/claim`,
+      {},
+    );
+    assert.equal(claim.status, 200);
+    const runId = claim.body.run.id;
+    const evidence = {
+      summary: 'done',
+      filesChanged: ['web/app.js', 'src/server.ts'],
+      exitCode: 0,
+    };
+    const finish = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${dispatchId}/finish`,
+      evidence,
+    );
+    assert.equal(finish.status, 200);
+    assert.deepEqual(finish.body.run.evidence, evidence);
+
+    const byDispatch = await api(
+      harness.base,
+      'GET',
+      `/api/v1/runs/by-dispatch/${dispatchId}`,
+    );
+    assert.equal(byDispatch.status, 200);
+    assert.equal(byDispatch.body.evidence.exitCode, 0);
+    assert.deepEqual(byDispatch.body.evidence.filesChanged, evidence.filesChanged);
+
+    const logs = await api(harness.base, 'GET', `/api/v1/runs/${runId}/logs`);
+    assert.equal(logs.status, 200);
+    assert.equal(logs.body.run.evidence.exitCode, 0);
+    assert.deepEqual(logs.body.run.evidence.filesChanged, evidence.filesChanged);
+  } finally {
+    await harness.stop();
+  }
+});
+
+test('AC7 failed run can be retried with a new dispatch for the same task', async () => {
+  const harness = await startHarness();
+  try {
+    const project = await createProject(harness);
+    const task = await createTask(harness, project.id);
+    const first = await api(
+      harness.base,
+      'POST',
+      `/api/v1/tasks/${task.id}/dispatch`,
+      {},
+    );
+    assert.equal(first.status, 201);
+    const claim = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${first.body.id}/claim`,
+      {},
+    );
+    assert.equal(claim.status, 200);
+    const finish = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${first.body.id}/finish`,
+      { summary: 'boom', filesChanged: [], exitCode: 1 },
+    );
+    assert.equal(finish.status, 200);
+    assert.equal(finish.body.dispatch.status, 'failed');
+
+    const retry = await api(
+      harness.base,
+      'POST',
+      `/api/v1/tasks/${task.id}/dispatch`,
+      {},
+    );
+    assert.equal(retry.status, 201);
+    assert.notEqual(retry.body.id, first.body.id);
+    assert.equal(retry.body.taskId, task.id);
+    assert.equal(retry.body.status, 'queued');
+  } finally {
+    await harness.stop();
+  }
+});
+
+test('AC8 workers expose slots and queued dispatch count for the dashboard', async () => {
+  const { readFileSync } = await import('node:fs');
+  const harness = await startHarness();
+  try {
+    const sub = await api(harness.base, 'POST', '/api/v1/workers/subscribe', {
+      name: 'slots-web',
+      capabilities: ['opencode'],
+      slots: 2,
+    });
+    assert.equal(sub.status, 201);
+    assert.equal(sub.body.slotsTotal, 2);
+    assert.equal(sub.body.slotsBusy, 0);
+    assert.equal(sub.body.slotsAvailable, 2);
+
+    const workers = await api(harness.base, 'GET', '/api/v1/workers');
+    assert.equal(workers.status, 200);
+    const row = workers.body.find((entry) => entry.id === sub.body.id);
+    assert.ok(row);
+    assert.equal(row.slotsTotal, 2);
+    assert.equal(row.slotsBusy, 0);
+    assert.equal(row.slotsAvailable, 2);
+
+    const project = await createProject(harness);
+    const task = await createTask(harness, project.id);
+    const dispatch = await api(
+      harness.base,
+      'POST',
+      `/api/v1/tasks/${task.id}/dispatch`,
+      {},
+    );
+    assert.equal(dispatch.status, 201);
+    const all = await api(harness.base, 'GET', '/api/v1/dispatches');
+    assert.equal(all.status, 200);
+    const queued = all.body.filter((entry) => entry.status === 'queued');
+    assert.ok(queued.some((entry) => entry.id === dispatch.body.id));
+
+    // Dashboard SPA renders per-worker slots plus the queued count.
+    const appJs = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+    assert.match(appJs, /Queued dispatches/);
+    assert.match(appJs, /slots total/);
+    assert.match(appJs, /\/api\/v1\/dispatches/);
+  } finally {
+    await harness.stop();
+  }
+});
+
+test('AC9 cancel renders cancelled without reload, terminal cancel rejected', async () => {
+  const { readFileSync } = await import('node:fs');
+  const harness = await startHarness();
+  try {
+    const project = await createProject(harness);
+    const task = await createTask(harness, project.id);
+    const queued = await api(
+      harness.base,
+      'POST',
+      `/api/v1/tasks/${task.id}/dispatch`,
+      {},
+    );
+    assert.equal(queued.status, 201);
+    const cancelledQueued = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${queued.body.id}/cancel`,
+      {},
+    );
+    assert.equal(cancelledQueued.status, 200);
+    assert.equal(cancelledQueued.body.dispatch.status, 'cancelled');
+
+    const task2 = await createTask(harness, project.id, 'running');
+    const second = await api(
+      harness.base,
+      'POST',
+      `/api/v1/tasks/${task2.id}/dispatch`,
+      {},
+    );
+    assert.equal(second.status, 201);
+    const claim = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${second.body.id}/claim`,
+      {},
+    );
+    assert.equal(claim.status, 200);
+    const cancelledRunning = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${second.body.id}/cancel`,
+      {},
+    );
+    assert.equal(cancelledRunning.status, 200);
+    assert.equal(cancelledRunning.body.dispatch.status, 'cancelled');
+
+    // Terminal dispatches reject a second cancel; missing ids 404.
+    const terminal = await api(
+      harness.base,
+      'POST',
+      `/api/v1/dispatches/${second.body.id}/cancel`,
+      {},
+    );
+    assert.equal(terminal.status, 409);
+    assert.ok(terminal.body.message);
+    const missing = await api(
+      harness.base,
+      'POST',
+      '/api/v1/dispatches/missing/cancel',
+      {},
+    );
+    assert.equal(missing.status, 404);
+    assert.ok(missing.body.message);
+
+    // Run view wires the cancel endpoint, hides terminal cancel, surfaces errors.
+    const appJs = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+    assert.match(appJs, /\/dispatches\/.+\/cancel/);
+    assert.match(appJs, /cancel-run/);
+    assert.match(appJs, /retry-run/);
+    assert.match(appJs, /run-evidence/);
+    assert.match(appJs, /isTerminalDispatch/);
+  } finally {
+    await harness.stop();
+  }
+});

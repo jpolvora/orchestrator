@@ -180,12 +180,14 @@
     Promise.all([
       api('GET', '/api/v1/projects'),
       api('GET', '/api/v1/workers'),
-      api('GET', '/api/v1/runs?limit=10')
+      api('GET', '/api/v1/runs?limit=10'),
+      api('GET', '/api/v1/dispatches')
     ]).then(function (results) {
       if (viewState.name !== 'dashboard') return;
       var projectsRes = results[0];
       var workersRes = results[1];
       var runsRes = results[2];
+      var dispatchesRes = results[3];
       if (projectsRes.status === 401 || workersRes.status === 401) {
         renderLogin('#/');
         return;
@@ -193,10 +195,20 @@
       var projects = projectsRes.body || [];
       var workers = workersRes.body || [];
       var runs = runsRes.body || [];
+      var dispatches = dispatchesRes.body || [];
       var online = onlineCount(workers);
+      var queued = dispatches.filter(function (d) { return d.status === 'queued'; }).length;
       var html = '<h1>Dashboard</h1>';
       html += '<section class="card"><h2>Workers online: ' + online +
-        ' <span class="muted">(' + workers.length + ' total)</span></h2></section>';
+        ' <span class="muted">(' + workers.length + ' total)</span></h2>' +
+        '<p id="queued-count">Queued dispatches: ' + queued + '</p>' +
+        '<ul id="worker-list" class="list">' +
+        workers.map(function (w) {
+          return '<li>' + escapeHtml(w.name) +
+            ' <span class="muted">slots total ' + escapeHtml(String(w.slotsTotal)) +
+            ', busy ' + escapeHtml(String(w.slotsBusy)) +
+            ', available ' + escapeHtml(String(w.slotsAvailable)) + '</span></li>';
+        }).join('') + '</ul></section>';
       html += '<section class="card"><h2>Projects</h2>' +
         '<form id="project-form" class="row"><input id="project-name" type="text" ' +
         'placeholder="New project name" required /> <button type="submit">Create</button></form>' +
@@ -428,22 +440,96 @@
     if (el) el.textContent = status;
   }
 
+  function isTerminalDispatch(status) {
+    return status === 'succeeded' || status === 'failed' || status === 'cancelled';
+  }
+
+  /* AC6: evidence summary with filesChanged plus exitCode. */
+  function evidenceHtml(run) {
+    if (!run) return '<p class="muted">Waiting for the run to finish…</p>';
+    var ev = run.evidence;
+    if (!ev) {
+      if (run.status === 'running') return '<p class="muted">Run in progress…</p>';
+      return '<p class="muted">No evidence yet.</p>';
+    }
+    var files = Array.isArray(ev.filesChanged) ? ev.filesChanged : [];
+    var html = '<dl><dt>Exit code</dt><dd id="evidence-exit-code">' +
+      escapeHtml(String(ev.exitCode)) + '</dd>' +
+      '<dt>Files changed</dt><dd id="evidence-files">' +
+      (files.length
+        ? '<ul>' + files.map(function (f) {
+          return '<li><code>' + escapeHtml(f) + '</code></li>';
+        }).join('') + '</ul>'
+        : '<span class="muted">none</span>') +
+      '</dd></dl>';
+    if (ev.summary) html += '<p id="evidence-summary">' + escapeHtml(ev.summary) + '</p>';
+    return html;
+  }
+
+  function renderEvidence(run) {
+    var el = document.getElementById('run-evidence');
+    if (el && run) el.innerHTML = evidenceHtml(run);
+    else if (el && !run) el.innerHTML = evidenceHtml(null);
+  }
+
+  /* AC7/AC9: retry only on failed, cancel only on non-terminal. */
+  function updateRunActions() {
+    var cancelBtn = document.getElementById('cancel-run');
+    var retryBtn = document.getElementById('retry-run');
+    if (!cancelBtn || !retryBtn) return;
+    var dispatchStatus = viewState.dispatchStatus || viewState.status;
+    var runStatus = viewState.runStatus || '';
+    cancelBtn.style.display = isTerminalDispatch(dispatchStatus) ? 'none' : '';
+    retryBtn.style.display =
+      (runStatus === 'failed' || dispatchStatus === 'failed') ? '' : 'none';
+  }
+
+  function setRunState(dispatchStatus, run) {
+    if (dispatchStatus) {
+      viewState.dispatchStatus = dispatchStatus;
+      setRunStatus(dispatchStatus === 'claimed' && run ? run.status : dispatchStatus);
+    }
+    if (run) {
+      viewState.runStatus = run.status;
+      if (run.status !== 'running') setRunStatus(run.status);
+      renderEvidence(run);
+    }
+    updateRunActions();
+  }
+
   function refreshRun(dispatchId) {
-    api('GET', '/api/v1/runs/by-dispatch/' + encodeURIComponent(dispatchId))
-      .then(function (result) {
-        if (viewState.name !== 'run' || viewState.dispatchId !== dispatchId) return;
-        if (result.status === 200 && result.body) {
-          if (!viewState.runId) {
-            viewState.runId = result.body.id;
-            return api('GET', '/api/v1/runs/' + encodeURIComponent(result.body.id) + '/logs');
-          }
-          setRunStatus(result.body.status);
+    Promise.all([
+      api('GET', '/api/v1/dispatches/' + encodeURIComponent(dispatchId)),
+      api('GET', '/api/v1/runs/by-dispatch/' + encodeURIComponent(dispatchId))
+    ])
+      .then(function (results) {
+        if (viewState.name !== 'run' || viewState.dispatchId !== dispatchId) return null;
+        var dispatchRes = results[0];
+        var runRes = results[1];
+        if (dispatchRes.status === 401 || runRes.status === 401) {
+          renderLogin('#/runs/' + encodeURIComponent(dispatchId));
+          return null;
         }
+        var dispatchStatus = (dispatchRes.status === 200 && dispatchRes.body)
+          ? dispatchRes.body.status : viewState.dispatchStatus;
+        var run = runRes.status === 200 ? runRes.body : null;
+        if (run) {
+          if (!viewState.runId) {
+            viewState.runId = run.id;
+            viewState.runStatus = run.status;
+            setRunState(dispatchStatus, run);
+            return api('GET', '/api/v1/runs/' + encodeURIComponent(run.id) + '/logs');
+          }
+          setRunState(dispatchStatus, run);
+          return null;
+        }
+        if (dispatchStatus) setRunState(dispatchStatus, null);
+        return null;
       })
       .then(function (logsRes) {
         if (!logsRes || viewState.name !== 'run') return;
         if (logsRes.status === 200 && logsRes.body) {
-          setRunStatus(logsRes.body.run.status);
+          setRunState(viewState.dispatchStatus, logsRes.body.run);
           var tail = document.getElementById('log-tail');
           if (tail && viewState.runId) {
             tail.textContent = (logsRes.body.logs || []).map(function (l) { return l.chunk; }).join('');
@@ -451,7 +537,7 @@
             tail.scrollTop = tail.scrollHeight;
           }
         } else if (logsRes.status === 401) {
-          renderLogin('#/runs/' + encodeURIComponent(dispatchId));
+          renderLogin('#/runs/' + encodeURIComponent(viewState.dispatchId));
         }
       })
       .catch(function () { /* polling fallback stays quiet on errors */ });
@@ -487,7 +573,17 @@
           (msg.payload.run.id === viewState.runId ||
            (msg.payload.dispatch && msg.payload.dispatch.id === viewState.dispatchId))) {
         if (!viewState.runId) viewState.runId = msg.payload.run.id;
-        setRunStatus(msg.payload.run.status);
+        setRunState(
+          msg.payload.dispatch ? msg.payload.dispatch.status : viewState.dispatchStatus,
+          msg.payload.run
+        );
+      } else if (msg.type === 'dispatch:cancel' && msg.payload &&
+          (msg.payload.dispatchId === viewState.dispatchId ||
+           (msg.payload.dispatch && msg.payload.dispatch.id === viewState.dispatchId))) {
+        var cancelledStatus = (msg.payload.dispatch && msg.payload.dispatch.status) || 'cancelled';
+        setRunState(cancelledStatus, null);
+        setRunStatus('cancelled');
+        updateRunActions();
       }
     });
     function scheduleReconnect(reason) {
@@ -506,7 +602,7 @@
   function renderRun(dispatchId) {
     closeWs();
     clearTimers();
-    viewState = { name: 'run', runId: null, dispatchId: dispatchId, status: 'loading' };
+    viewState = { name: 'run', runId: null, dispatchId: dispatchId, status: 'loading', dispatchStatus: 'loading', runStatus: '' };
     app.innerHTML = '<p class="muted">Loading run…</p>';
     api('GET', '/api/v1/dispatches/' + encodeURIComponent(dispatchId)).then(function (result) {
       if (viewState.name !== 'run' || viewState.dispatchId !== dispatchId) return;
@@ -520,6 +616,8 @@
       }
       var dispatch = result.body;
       var task = dispatch.task || {};
+      viewState.dispatchStatus = dispatch.status;
+      viewState.taskId = dispatch.taskId;
       app.innerHTML =
         '<p><a href="#/">← Dashboard</a> <a href="#/projects/' +
         encodeURIComponent(task.projectId || '') + '">← Project</a></p>' +
@@ -529,9 +627,53 @@
         '<span>Task: <strong>' + escapeHtml(task.title || dispatch.taskId) + '</strong></span>' +
         '<span>Status: <strong id="run-status">' + escapeHtml(dispatch.status) +
         '</strong></span></div>' +
+        '<div class="row" id="run-actions"><button id="cancel-run" type="button">Cancel</button> ' +
+        '<button id="retry-run" type="button" style="display:none">Retry</button></div>' +
+        '<p class="error" id="run-action-error" role="alert"></p>' +
         '<p class="muted" id="run-latency">live · waiting for first event</p></section>' +
+        '<section class="card"><h2>Evidence</h2>' +
+        '<div id="run-evidence"><p class="muted">Waiting for the run to finish…</p></div></section>' +
         '<section class="card"><h2>Log tail</h2>' +
         '<div class="log-tail" id="log-tail" data-placeholder="1">Waiting for the worker to claim this dispatch…</div></section>';
+      updateRunActions();
+      document.getElementById('cancel-run').addEventListener('click', function () {
+        var errorEl = document.getElementById('run-action-error');
+        errorEl.textContent = '';
+        // AC9: cancel the queued/running dispatch, render cancelled without reload.
+        api('POST', '/api/v1/dispatches/' + encodeURIComponent(dispatchId) + '/cancel')
+          .then(function (cancelRes) {
+            if (viewState.name !== 'run' || viewState.dispatchId !== dispatchId) return;
+            if (cancelRes.status === 200) {
+              setRunState('cancelled', cancelRes.body && cancelRes.body.run ? cancelRes.body.run : null);
+              setRunStatus('cancelled');
+              updateRunActions();
+            } else {
+              errorEl.textContent =
+                (cancelRes.body && cancelRes.body.message) || 'Cancel failed.';
+            }
+          })
+          .catch(function (err) {
+            errorEl.textContent = String((err && err.message) || err);
+          });
+      });
+      document.getElementById('retry-run').addEventListener('click', function () {
+        var errorEl = document.getElementById('run-action-error');
+        errorEl.textContent = '';
+        var retryTaskId = viewState.taskId || (dispatch && dispatch.taskId);
+        // AC7: retry a failed run by creating a new dispatch for the same task.
+        api('POST', '/api/v1/tasks/' + encodeURIComponent(retryTaskId) + '/dispatch', {})
+          .then(function (retryRes) {
+            if (retryRes.status === 201 && retryRes.body) {
+              go('#/runs/' + encodeURIComponent(retryRes.body.id));
+            } else {
+              errorEl.textContent =
+                (retryRes.body && retryRes.body.message) || 'Retry failed.';
+            }
+          })
+          .catch(function (err) {
+            errorEl.textContent = String((err && err.message) || err);
+          });
+      });
       // Resolve the run once the worker claims, then load existing logs.
       refreshRun(dispatchId);
       connectRunWs(dispatchId);
