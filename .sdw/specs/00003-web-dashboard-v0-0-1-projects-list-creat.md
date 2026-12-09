@@ -12,7 +12,7 @@ specDate: 2026-12-09
 
 ## Description
 
-Minimal SPA served by orchestrator. Dashboard with projects, workers, recent runs. Project detail with backlog CRUD plus spec markdown preview plus dispatch action. Run view with live WS log tail plus evidence summary plus retry.
+Minimal SPA served by orchestrator. Dashboard with projects, workers plus per-worker slot usage and queued backlog, recent runs. Project detail with backlog CRUD plus spec markdown preview plus dispatch action. Run view with live WS log tail plus evidence summary plus retry and cancel actions.
 
 ### Design Intent
 
@@ -27,12 +27,14 @@ Give maintainer full loop without CLI: create task, dispatch, watch logs, confir
 - AC5: While a run is active, the system shall append `run:log` WS chunks to the log tail in order.
 - AC6: When a run finishes, the system shall render evidence summary with filesChanged plus exitCode.
 - AC7: Where a run failed, the system shall offer retry creating a new dispatch for the same task.
+- AC8: The system shall display each worker's total, busy, and available slots plus the queued dispatch count on the dashboard.
+- AC9: When a maintainer cancels a queued or running dispatch, the system shall call the cancel endpoint plus render the `cancelled` state without reload.
 
 ## Notes
 
 - Vite + TS SPA, served as static files from orchestrator, session cookie auth.
-- Pages: `/`, `/projects/:id`, `/runs/:id`.
-- Sibling: 00001 API contract defines all payloads; no direct DB access from web.
+- Pages: `/`, `/projects/:id`, `/runs/:id`; slot usage comes from the worker list, queue count from the dispatch list, and cancel calls `POST /api/v1/dispatches/:id/cancel`.
+- Sibling: 00001 API contract defines all payloads; 00005 defines handoff/follow-up payloads; no direct DB access from web.
 
 ## Out of Scope
 
@@ -56,6 +58,7 @@ Give maintainer full loop without CLI: create task, dispatch, watch logs, confir
 | Specification schema | YAML frontmatter plus EARS ACs valid | Run validate_spec.cjs in authoring mode |
 | Auth gate | Unauthenticated visit redirects to login | Browser smoke test |
 | Dispatch flow | Create task, dispatch, see run view | Manual E2E on dev box |
+| Slots + cancel | Worker slots and queue count visible; cancel updates queued/running state | Browser smoke against stub core |
 
 ## Validation & Observation Notes
 
@@ -67,4 +70,5 @@ Give maintainer full loop without CLI: create task, dispatch, watch logs, confir
 ### Negative & Failing Test Scenarios
 
 - Dispatch with empty spec markdown gets blocked client-side with message.
+- Cancel on a terminal run is not offered; a failed cancel call surfaces the server error.
 - WS disconnect shows reconnect banner instead of frozen logs.

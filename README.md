@@ -33,8 +33,16 @@ orchestrator/
   SQLite, session login (web) + issued worker keys (one-time approval).
 - `worker/` = agent mode (`config.role: worker`): points at `ORCHESTRATOR_URL`,
   subscribes once, waits for approval, stores the issued key, then polls (5s),
-  claims (single-flight, 409 on double-claim), runs `AgentRunner`, heartbeats (15s),
-  streams `run:log`, posts finish with evidence `{summary, filesChanged, exitCode}`.
+  claims (single-flight, 409 on double-claim), runs `AgentRunner`, heartbeats (15s,
+  including `slots`), streams `run:log`, posts finish with evidence
+  `{summary, filesChanged, exitCode}`. Each worker runs up to `WORKER_SLOTS`
+  concurrent jobs (default 2); dispatches stay queued while every worker is full
+  and release oldest-first as slots free. `POST /api/v1/dispatches/:id/cancel`
+  dequeues queued work or stops a running agent and frees its slot.
+- Handoffs & adapters: finish carries a structured handoff; non-success creates a
+  linked follow-up Task that inherits the prior handoff + evidence. `AgentRunner`
+  adapters (`opencode`, `agy`, `cursor`, `custom`) are selected by `agentType`;
+  the orchestrator can run an optional coordinator agent through the same registry.
 - `web/`: minimal dashboard (projects, backlog + spec preview, dispatch, live run view).
 - Deferred: MCP server (v0.0.2), TUI (roadmap), DAG/scoring/auto-PR.
 
@@ -60,7 +68,7 @@ Runtime quickstart (once 00001–00004 land):
 ```bash
 npm ci && npm run build && npm test
 # orchestrator:  role=orchestrator
-# worker/agent:  role=worker ORCHESTRATOR_URL=$ORCH_URL
+# worker/agent:  role=worker ORCHESTRATOR_URL=$ORCH_URL WORKER_SLOTS=2
 ```
 
 ## Development commands
@@ -82,6 +90,7 @@ Docs and specs never hardcode LAN addresses, ports, URLs, or credentials. Tokens
 | `$ORCH_URL` | Orchestrator base URL (`http://$ORCH_HOST:$ORCH_PORT`) |
 | `$WORKER_NAME` | Worker/agent display name for subscribe |
 | `$WORKER_KEY` | Issued key from one-time approval (stored on worker, never committed) |
+| `$WORKER_SLOTS` | Concurrent jobs per worker (default 2, manually sized) |
 
 Real values live in the local `.env` / systemd environment only.
 
