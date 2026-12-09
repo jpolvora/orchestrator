@@ -58,10 +58,12 @@ node .agents/skills/sdw-run/scripts/sdw_run.cjs run .sdw/specs/<spec>.md --dry-r
 node .agents/skills/sdw-run/scripts/sdw_run.cjs status
 ```
 
-Runtime commands (once 00001–00004 land; `npm test` E2E stays homelab-only, like wzp):
+Runtime commands (00001 core API landed; `worker/` + `web/` land via 00002–00003; `npm test` E2E stays homelab-only, like wzp):
 
 ```bash
 npm ci && npm run build && npm test
+# orchestrator:  ORCHESTRATOR_ADMIN_PASSWORD=$ORCH_ADMIN_PASSWORD ORCH_ROLE=orchestrator npm start
+# worker/agent:  ORCH_ROLE=worker ORCHESTRATOR_URL=$ORCH_URL WORKER_SLOTS=2 npm start
 ```
 
 ## 4. Workflow
@@ -77,12 +79,26 @@ npm ci && npm run build && npm test
 
 - Single package, `config.role: orchestrator | worker`. Same binary, `--role` flag.
 - Orchestrator owns specs + dispatches + runs (spec → implement → ship). Workers own
-  agent execution only; worker = agent (one daemon + one `AgentRunner` per host).
-- `AgentRunner` interface (`run(prompt, workdir)`); `OpencodeRunner` now, `AgyRunner` later.
-  Selection via `Dispatch.agentType`. SDW skills required on every worker.
+  agent execution only; worker = agent (one daemon + one `AgentRunner` pool per host).
+- Worker slots: each worker runs up to `WORKER_SLOTS` concurrent jobs (default 2,
+  manually sized to CPU/host/memory) and reports `slotsTotal`/`slotsBusy`/`slotsAvailable`.
+  Matching dispatches stay queued while every worker is full and release oldest-first
+  as slots free.
+- Cancellation: `POST /api/v1/dispatches/:id/cancel` dequeues a queued dispatch or
+  signals the owning worker to stop a claimed/running one; claimed/running cancels
+  mark dispatch/task/run `cancelled` and free the slot for the next queued dispatch.
+  Terminal dispatches reject a second cancel with 409.
+- `AgentRunner` interface (`run(prompt, workdir)`) with a configurable adapter registry
+  (`opencode`, `agy`, `cursor`, `custom`); selection via `Dispatch.agentType`.
+  SDW skills required on every worker.
+- Handoffs: finish carries a structured handoff; non-success creates a linked follow-up
+  Task (`originHandoffId`), and follow-up dispatches carry the prior handoff + evidence.
+- Coordinator agent: optional orchestrator-side agent using the same adapters to
+  summarize handoffs + author follow-ups; never executes project tasks.
 - Pairing: worker subscribes → pending → maintainer approves/denies → issued key
-  (hash-only server-side). Denied workers get 403 on poll.
-- SQLite (`better-sqlite3`, WAL), REST `/api/v1/*` + WS `/ws`, systemd units.
+  (hash-only server-side). Denied workers get 401 on poll until approved.
+- SQLite (`better-sqlite3`, WAL), REST `/api/v1/*` + WS `/ws` (`dispatch:cancel`),
+  systemd units.
 - Surgical diffs, portable relative paths, no secrets/DBs in repo, tokens per §6.
 
 ## 6. Deployment topology & placeholder tokens
@@ -95,6 +111,8 @@ Docs and specs never hardcode LAN addresses, ports, URLs, or credentials:
 | `$ORCH_URL` | Orchestrator base URL (`http://$ORCH_HOST:$ORCH_PORT`) |
 | `$WORKER_NAME` | Worker/agent display name for subscribe |
 | `$WORKER_KEY` | Issued key from one-time approval (worker-side only, never committed) |
+| `$WORKER_SLOTS` | Worker concurrent-job slots (default 2, operator-tuned) |
+| `$ORCH_ADMIN_PASSWORD` | Maintainer admin password for orchestrator mode (via `ORCHESTRATOR_ADMIN_PASSWORD`, never committed) |
 
 Real values live in local `.env` / systemd environment only (see `.env.example` when it lands).
 
@@ -108,7 +126,7 @@ Real values live in local `.env` / systemd environment only (see `.env.example` 
   `.github/agentic-code-reviewers-prompt.md`), publishes threads, fails while any
   thread is unresolved. Draft PRs skipped. Based on `wzp`.
 - `.github/workflows/ci.yml` (job `test`): validates every `.sdw/specs/0*.md` +
-  `sdw-doctor`; extended with `npm ci`/`build`/`test` once runtime source lands.
+  `sdw-doctor`, then runs `npm ci`, `npm run build`, and `npm test` (runtime source landed in `src/` + `test/`).
 - Config: `ORCH_CODE_REVIEW_*` variables; `OPENCODE_API_KEY` / `CURSOR_API_KEY`
   secrets (fork-safe skip when missing). Full details: `.github/README.md`.
 - When conventions change, update `.github/agentic-code-reviewers-prompt.md` in the same PR.

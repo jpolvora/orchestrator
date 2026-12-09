@@ -23,8 +23,8 @@
   "scmCodeReviewEnabled": true,
   "pushDelivery": false,
   "automation": {
-    "autoShip": false,
-    "autoMerge": false
+    "autoShip": true,
+    "autoMerge": true
   },
   "changelogEnabled": true,
   "changelogFile": "{projectRoot}/CHANGELOG.md",

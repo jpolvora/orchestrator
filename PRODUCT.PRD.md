@@ -28,8 +28,12 @@ Inspired by `sdw-run` 8-step workflow (spec → DAG → dispatch → evidence �
 1. Orchestrator core (Node.js + TypeScript, single package with role config): REST + WebSocket, SQLite persistence, systemd deploy, login auth for web + issued key auth for workers. Config `role: orchestrator | worker` selects runtime mode.
 2. Worker agent (same package, `role: worker`): points to orchestrator URL, subscribes once, waits for one-time approval, stores issued key, then pull/poll loop, claim dispatch, run via `AgentRunner` abstraction (`OpencodeRunner` in v0.0.1), stream logs via WS, post evidence/result. Agents carry SDW skills for consistent principles.
 3. Web UI (minimal dashboard): list/create projects, backlog CRUD, attach spec markdown, dispatch to workers, approve/deny workers, live run status + logs.
-4. Parallel coordination: multiple approved workers, multiple concurrent runs; per-run single-flight (one active dispatch per run, like `sdw-run` Step 4).
-5. Observable + verifiable: every dispatch has runId, status transitions, log tail, evidence payload.
+4. Parallel coordination: multiple approved workers, each with a configurable slot pool (default 2 concurrent jobs), multiple concurrent runs; per-run single-flight (one active dispatch per run, like `sdw-run` Step 4).
+5. Capacity-aware dispatch: each worker advertises total, busy, and available slots; the orchestrator assigns work only while the worker has a free slot. Dispatches that cannot be assigned because every matching worker is at capacity stay queued and are released in order as slots free; work is never dropped.
+6. Cancellation: a maintainer can cancel a queued dispatch (it is dequeued and never runs) or a running dispatch (the worker stops the agent, the run is marked cancelled, and its slot is freed so the next queued dispatch starts).
+7. Observable + verifiable: every dispatch has runId, status transitions, log tail, evidence payload, and the worker's slot usage plus the queued backlog are visible.
+8. Handoffs & follow-ups: every finish carries a structured handoff (status, summary, filesChanged, tests, blockers, nextSteps, artifacts); a non-success handoff creates a linked follow-up task, and the origin → follow-up chain stays queryable so the next agent inherits context.
+9. Agent adapters: `AgentRunner` is a configurable adapter registry (`opencode`, `agy`, `cursor` CLI, `custom`) selected by `Dispatch.agentType`; the orchestrator may also run a coordinator agent through the same adapters to summarize handoffs and author follow-ups.
 
 ## 3. Non-goals (v0.0.1 out of scope)
 
@@ -44,6 +48,7 @@ Inspired by `sdw-run` 8-step workflow (spec → DAG → dispatch → evidence �
 |---|---|
 | Maintainer | Homelab owner, manages projects via web UI |
 | Worker = Agent | Any Linux machine (tvbox/old PC) running worker daemon via systemd plus `AgentRunner` (`OpencodeRunner` now, `AgyRunner` later). Carries SDW skills (`sdw-rules`, `sdw-spec`, `sdw-run`) for consistent principles |
+| Coordinator agent | Orchestrator-side agent (same adapter registry) that reads handoffs plus writes follow-up tasks/spec drafts; never executes project tasks |
 | Future MCP client | External agent querying tasks/dispatches (v0.0.2) |
 
 ## 5. Architecture
@@ -51,41 +56,47 @@ Inspired by `sdw-run` 8-step workflow (spec → DAG → dispatch → evidence �
 ### 5.1 Components (single package, role via config)
 
 - Single npm package with `config.role: orchestrator | worker`. Install-time config selects mode. Same binary plus systemd unit argument `--role`.
-- `orchestrator/` mode: REST API (`/api/v1/*`), WS hub (`/ws`), SQLite via better-sqlite3/drizzle, auth (session login for web, issued worker keys for workers), static web UI serving. Owns specs plus dispatches plus runs (spec → implement → ship lifecycle). Owns worker approval plus key issuance.
-- `worker/ = agent/` mode: points to orchestrator URL (`ORCHESTRATOR_URL`), subscribes once (`POST /api/v1/workers/subscribe`), waits for one-time approval, stores issued key, then daemon with poll interval (default 5s), `GET /api/v1/dispatches/next?capabilities=opencode`, `POST claim`, execution via `AgentRunner` abstraction, WS `run:log`, `POST finish`. Owns agent execution only, never owns dispatch state. Includes `agent/AgentRunner` interface (`run(prompt, workdir): AsyncResult`). v0.0.1 provides `OpencodeRunner`. Later providers (`AgyRunner`, etc) plug in without changing dispatch protocol. Selection via `agentType` field on Dispatch, matched against worker capabilities. Every worker/agent installs SDW skills from `github.com/jpolvora/spec-driven-workflow` (`sdw-rules`, `sdw-router`, `sdw-spec`) plus autoloads `sdw-rules` for plan-before-change, YAGNI, surgical scope.
+- `orchestrator/` mode: REST API (`/api/v1/*`), WS hub (`/ws`), SQLite via better-sqlite3/drizzle, auth (session login for web, issued worker keys for workers), static web UI serving. Owns specs plus dispatches plus runs (spec → implement → ship lifecycle). Owns worker approval plus key issuance plus cancellation: queued dispatches are dequeued on cancel, running dispatches are marked cancelled and their owning worker is signalled to stop. Owns the handoff store plus follow-up chain and may run a coordinator agent (same adapter registry) that summarizes handoffs and authors follow-up tasks/spec drafts; it never executes project tasks itself.
+- `worker/ = agent/` mode: points to orchestrator URL (`ORCHESTRATOR_URL`), subscribes once (`POST /api/v1/workers/subscribe`), waits for one-time approval, stores issued key, then daemon with poll interval (default 5s), `GET /api/v1/dispatches/next?capabilities=opencode`, `POST claim`, execution via `AgentRunner` abstraction, WS `run:log`, `POST finish`. A worker runs up to its configured slot count (`WORKER_SLOTS`, default 2) concurrently, one `AgentRunner` invocation per claimed dispatch, so one remote node can serve 2+ tasks. Slot count is operator-tuned to CPU/host/memory. When all slots are busy, matching dispatches remain queued and the worker claims the next one as soon as a running job finishes and frees a slot. On `dispatch:cancel` for an owned run, the worker terminates the agent process, frees that slot, and reports the cancellation upstream. On finish it posts a structured handoff plus evidence. Owns agent execution only, never owns dispatch state. Includes `agent/AgentRunner` interface (`run(prompt, workdir): AsyncResult`) with a configurable adapter registry: `opencode`, `agy`, `cursor` CLI, and `custom` command templates. Selection via `agentType` on Dispatch, matched against worker-reported capabilities. The orchestrator uses the same registry for its coordinator agent. Every worker/agent installs SDW skills from `github.com/jpolvora/spec-driven-workflow` (`sdw-rules`, `sdw-router`, `sdw-spec`) plus autoloads `sdw-rules` for plan-before-change, YAGNI, surgical scope.
 - `web/`: SPA (Vite + TS, minimal, no heavy framework lock-in for v0.0.1) — dashboard, project detail, run view.
 
 ### 5.6 Agent consistency (SDW skills)
 
 - All workers/agents ship `.agents/skills/` (or global `~/.agents/skills`) with at least `sdw-rules`, `sdw-router`, `sdw-spec`.
-- Agent prompts reference `sdw-rules` explicitly so opencode, agy, future runners follow identical principles.
+- Agent prompts reference `sdw-rules` explicitly so opencode, agy, cursor, future runners follow identical principles.
 - Orchestrator dispatch prompt includes `skillsRoot` plus required skill list. Worker/agent verifies skills present before claim.
+- Adapter registry maps `agentType` to a command template plus model config: `opencode` (`opencode run --model …`), `agy`, `cursor` CLI, and `custom` (operator-supplied template). The orchestrator coordinator agent uses the same registry.
 
 ### 5.2 Data model (SQLite)
 
 Inspired by `sdw-run` run state §1:
 
 - `Project(id, name, repoUrl, createdAt)`
-- `Task(id, projectId, title, status[backlog|ready|dispatched|running|done|failed], specMarkdown, createdAt)`
+- `Task(id, projectId, title, status[backlog|ready|dispatched|running|done|failed|cancelled], specMarkdown, originHandoffId, createdAt)`
 - `Spec` = `Task.specMarkdown` for v0.0.1 (no separate table; file parity with `.sdw/specs/` when present).
-- `Dispatch(id, taskId, workerId, status[queued|claimed|running|succeeded|failed], agentType[opencode], agentTemplate, createdAt)`
-- `Run(id, dispatchId, status, logTailPath, evidenceJson, exitCode, startedAt, finishedAt)` — server-side equivalent of `sdw-run` state steps 4-6. Owned exclusively by orchestrator.
-- `Worker(id, name, status[pending|approved|denied], keyHash, capabilities, orchestratorUrl, lastHeartbeat, approvedAt)`
+- `Dispatch(id, taskId, workerId, status[queued|claimed|running|succeeded|failed|cancelled], agentType[opencode], agentTemplate, createdAt, cancelledAt)`
+- `Run(id, dispatchId, status[running|succeeded|failed|cancelled], logTailPath, evidenceJson, exitCode, startedAt, finishedAt)` — server-side equivalent of `sdw-run` state steps 4-6. Owned exclusively by orchestrator.
+- `Handoff(id, dispatchId, runId, taskId, status[success|partial|failed|blocked], summary, filesChanged, tests, blockers, nextSteps, artifacts, createdAt)` — structured worker → orchestrator handoff; follow-up Tasks reference `originHandoffId` so the chain is queryable.
+- `Worker(id, name, status[pending|approved|denied], keyHash, capabilities, slotsTotal DEFAULT 2, slotsBusy DEFAULT 0, slotsAvailable DEFAULT 2, orchestratorUrl, lastHeartbeat, approvedAt)`
 
-Status transitions mirror `sdw-run` Step 4 single-flight: only the claimed worker may finish its dispatch; second claim rejected.
+Status transitions mirror `sdw-run` Step 4 single-flight: only the claimed worker may finish its dispatch; second claim rejected. Each worker has a slot pool (`slotsTotal`, default 2) reported as `slotsBusy`/`slotsAvailable`; a worker may hold up to `slotsTotal` active dispatches, and dispatches that find every matching worker at capacity stay `queued` until a slot frees. Cancellation is terminal: a queued dispatch becomes `cancelled` and leaves the queue; a claimed/running dispatch becomes `cancelled`, its run becomes `cancelled`, its slot frees, and the owning worker is told to stop. Cancelling an already terminal dispatch is rejected with 409.
 
 ### 5.3 Protocol
 
 REST:
 
-- `POST /api/v1/projects`, `GET /api/v1/projects`, `POST /api/v1/projects/:id/tasks`, `POST /api/v1/tasks/:id/dispatch`, `GET /api/v1/dispatches/next`, `POST /api/v1/dispatches/:id/claim`, `POST /api/v1/dispatches/:id/finish`, `GET /api/v1/runs/:id/logs`
-- Pairing: `POST /api/v1/workers/subscribe {name, capabilities}` → pending worker. `POST /api/v1/workers/:id/approve` → returns generated key once. `POST /api/v1/workers/:id/deny` → denied. All later worker calls use issued key as bearer.
+- `POST /api/v1/projects`, `GET /api/v1/projects`, `POST /api/v1/projects/:id/tasks`, `POST /api/v1/tasks/:id/dispatch`, `GET /api/v1/dispatches/next`, `POST /api/v1/dispatches/:id/claim`, `POST /api/v1/dispatches/:id/finish`, `POST /api/v1/dispatches/:id/cancel`, `GET /api/v1/runs/:id/logs`, `GET /api/v1/tasks/:id/handoffs`, `POST /api/v1/handoffs/:id/follow-up`
+- Pairing: `POST /api/v1/workers/subscribe {name, capabilities, slots}` → pending worker; `slots` is the configured total (default 2). `POST /api/v1/workers/:id/approve` → returns generated key once. `POST /api/v1/workers/:id/deny` → denied. All later worker calls use issued key as bearer.
+- Capacity: `POST /api/v1/workers/heartbeat {slots: {total, busy, available}}` updates live slot usage. `GET /api/v1/dispatches/next` returns work only when the calling worker has a free slot; otherwise HTTP 204 with the dispatch still queued. `POST /api/v1/dispatches/:id/claim` returns HTTP 409 when the worker's slots are exhausted. When a job finishes, its slot frees and the next matching queued dispatch becomes eligible in `createdAt` order.
+- Cancel: `POST /api/v1/dispatches/:id/cancel` (maintainer session) marks a queued dispatch `cancelled` and it never appears in `next`; for a claimed/running dispatch it marks dispatch, task, and run `cancelled`, frees the worker slot, broadcasts `run:status`, and sends `dispatch:cancel` to the owning worker. Cancelling a terminal dispatch returns HTTP 409.
+- Handoff: finish accepts `handoff {status, summary, filesChanged, tests, blockers, nextSteps, artifacts}` and persists it against the dispatch/run/task. `GET /api/v1/tasks/:id/handoffs` returns the chain; `POST /api/v1/handoffs/:id/follow-up` creates a linked follow-up Task. A `partial`/`failed`/`blocked` handoff auto-creates the follow-up.
+- Adapters: `GET /api/v1/dispatches/next` and claim responses carry `agentType`, `agentTemplate`, and model config; the worker selects the matching adapter. Unknown adapter types fail fast before claim. Follow-up dispatches include the originating handoff summary plus prior evidence as context.
 
 WS (`/ws`, auth token query):
 
-- `run:status`, `run:log` (append chunks), `worker:heartbeat`, `dispatch:created`
+- `run:status`, `run:log` (append chunks), `worker:heartbeat`, `dispatch:created`, `dispatch:cancel` (worker-directed stop), `handoff:created`, `followup:created`
 
-Worker loop: `poll next → claim → AgentRunner.run(prompt, workdir) → heartbeat 15s → stream logs → finish{status, evidence{filesChanged, summary}, exitCode}`. v0.0.1 `AgentRunner` equals `OpencodeRunner`. `agentType` defaults to `opencode`. Future `AgyRunner` reuses same loop. Clarification: orchestrator creates the Dispatch (assignment). The worker/agent dispatches the real agent task locally via `AgentRunner`. Orchestrator never runs agents itself; it assigns workers through poll responses.
+Worker loop: `poll next → claim → AgentRunner.run(prompt, workdir) → heartbeat 15s {slots} → stream logs → finish{status, evidence{filesChanged, summary}, handoff, exitCode}`. The loop keeps up to `WORKER_SLOTS` jobs in flight; when all slots are busy it stops claiming, and a finish frees a slot so the next poll picks up queued work. `AgentRunner` resolves through the configured adapter for `agentType` (`opencode`, `agy`, `cursor`, `custom`). `agentType` defaults to `opencode`. Future `AgyRunner` reuses same loop. Clarification: orchestrator creates the Dispatch (assignment). The worker/agent dispatches the real agent task locally via `AgentRunner`. Orchestrator never runs agents itself; it assigns workers through poll responses.
 
 Evidence minimal v0.0.1: `{ summary, filesChanged[], exitCode }`. Full `sdw-run` evidence gate (acIds, baseline hash corroboration, tests) deferred to v0.0.2.
 
@@ -97,7 +108,7 @@ Evidence minimal v0.0.1: `{ summary, filesChanged[], exitCode }`. Full `sdw-run`
 
 ### 5.5 Security / deploy
 
-- Systemd units from single package: `orchestrator.service --role=orchestrator`, `orchestrator-worker.service --role=worker ORCHESTRATOR_URL=https://homelab:4000`. SQLite file volume `/var/lib/orchestrator/orchestrator.db`, logs dir.
+- Systemd units from single package: `orchestrator.service --role=orchestrator`, `orchestrator-worker.service --role=worker ORCHESTRATOR_URL=https://homelab:4000 WORKER_SLOTS=2`. SQLite file volume `/var/lib/orchestrator/orchestrator.db`, logs dir. `WORKER_SLOTS` defaults to 2 and is manually sized to the host's CPU/memory.
 - Auth: web session login (single maintainer user, env `ORCHESTRATOR_ADMIN_PASSWORD`), workers use orchestrator-issued key from one-time approval (hashed in DB, stored at `/var/lib/orchestrator-worker/worker-key`). No static shared token.
 - LAN trust; no public exposure for v0.0.1. Secrets via env file, never committed.
 
@@ -114,13 +125,27 @@ Evidence minimal v0.0.1: `{ summary, filesChanged[], exitCode }`. Full `sdw-run`
 - The system shall run in the mode selected by config role with shared code.
 - When a worker subscribes, the system shall create a pending worker awaiting approval.
 - When a maintainer approves a worker, the system shall generate a key once plus store only its hash.
+- The system shall let each worker advertise a manually configured slot count (default 2) and report total, busy, and available slots.
+- While a worker has free slots, the system shall allow it to claim and run multiple dispatches concurrently up to that count.
+- While every matching worker is at capacity, the system shall keep dispatches queued and release the oldest matching one when a slot frees.
+- When a maintainer cancels a queued dispatch, the system shall mark it cancelled and remove it from the queue.
+- When a maintainer cancels a claimed or running dispatch, the system shall mark dispatch, task, and run cancelled, signal the owning worker to stop, and free its slot for the next queued dispatch.
+- When a worker finishes, the system shall persist a structured handoff plus broadcast `handoff:created`.
+- When a handoff is partial, failed, or blocked, the system shall create a linked follow-up task plus broadcast `followup:created`.
+- The system shall select the `AgentRunner` adapter from `agentType` with opencode, agy, cursor, and custom options.
+- The system shall pass the originating handoff plus prior evidence into follow-up dispatch context.
+- Where the orchestrator coordinator agent is enabled, the system shall let it summarize handoffs plus author follow-up tasks/spec drafts through the same adapter registry.
 
 ## 7. Verification (v0.0.1 DoD)
 
 - `npm run build`, `npm test` pass (repo root).
 - Manual E2E on homelab: install same package twice with `role=orchestrator` plus `role=worker ORCHESTRATOR_URL=...` → subscribe → approve in web → key stored → create project → task → dispatch → worker claims → `opencode --version` smoke template → logs stream in web → finish marks done.
-- Pairing denial: denied worker receives 403 on poll with clear message.
+- Pairing denial: denied worker receives 401 on poll until approved, with a clear message.
 - Parallel: 2 workers, 2 dispatches run concurrently; same dispatch cannot be double-claimed.
+- Slots: one worker with `WORKER_SLOTS=2` runs 2 dispatches concurrently; a 3rd matching dispatch stays queued and starts when a slot frees; logs stay isolated per run.
+- Cancel: queued cancel never runs; running cancel stops the agent, frees the slot, and the next queued dispatch starts; both surface `cancelled` over REST/WS.
+- Handoff/follow-up: a failed run creates a follow-up with `originHandoffId`; the follow-up dispatch prompt contains the prior handoff summary plus evidence; the chain is queryable.
+- Adapters: stub `opencode`, `agy`, and `cursor` commands select correctly via `agentType`; an unknown adapter fails fast before claim.
 - Systemd restart preserves SQLite state.
 
 ## 8. Roadmap

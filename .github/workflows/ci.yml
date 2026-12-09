@@ -2,11 +2,11 @@ name: CI
 
 # Lightweight gate for pull requests into `master`/`main`.
 #
-# The orchestrator has no runtime source yet (specs phase). CI validates the
-# SDW workspace: every `.sdw/specs/*.md` must pass authoring validation and
-# the workspace health check must pass. When runtime source lands, extend the
-# `test` job with `npm ci`, `npm run build`, and `npm test` — keep this spec
-# gate as the first step.
+# CI validates the SDW workspace: every `.sdw/specs/*.md` must pass authoring
+# validation and the workspace health check must pass. The runtime source has
+# landed (`src/`, `test/`), so the `test` job also runs `npm ci`,
+# `npm run build`, and `npm test` after the spec gate — keep this spec gate
+# as the first step.
 
 on:
   pull_request:
@@ -46,3 +46,12 @@ jobs:
 
       - name: Workspace health check
         run: node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm test
