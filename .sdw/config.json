@@ -20,7 +20,7 @@
     "model": null,
     "effort": null
   },
-  "scmCodeReviewEnabled": false,
+  "scmCodeReviewEnabled": true,
   "pushDelivery": false,
   "automation": {
     "autoShip": false,
@@ -31,10 +31,18 @@
   "stateDir": "{projectRoot}/.sdw/state",
   "sandboxDir": "{projectRoot}/.sdw/sandbox",
   "autoResolveGaps": true,
-  "securityChecksEnabled": false,
+  "securityChecksEnabled": true,
   "useWorktrees": false,
-  "useFeatureBranches": false,
-  "scmProvider": "none",
+  "useFeatureBranches": true,
+  "branching": {
+    "strategy": "github",
+    "featurePrefix": "feature/",
+    "integrationBranch": "master",
+    "updateWorkBranch": false,
+    "syncWorkBranchAfterMerge": false,
+    "pushSyncedWorkBranch": false
+  },
+  "scmProvider": "github",
   "implementation": {
     "mode": "subagent",
     "command": null,
@@ -52,18 +60,19 @@
       "TEMP",
       "TMP",
       "LANG",
-      "LC_ALL"
+      "LC_ALL",
+      "ORCHESTRATOR_URL"
     ]
   },
   "verification": {
-    "buildCommand": null,
-    "testCommand": null,
+    "buildCommand": "npm run build",
+    "testCommand": "npm test",
     "timeoutMs": 600000
   },
-  "requiredBuild": false,
-  "runAllTests": false,
+  "requiredBuild": true,
+  "runAllTests": true,
   "prePrCommand": "",
-  "prePrInstructions": "",
+  "prePrInstructions": "Ensure PRODUCT.PRD.md and .sdw specs are updated and synced; CI test and review checks green.",
   "reviewFixCommand": "",
   "maxPreemptions": 3,
   "memory": {

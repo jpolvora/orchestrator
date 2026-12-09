@@ -1,31 +1,47 @@
 # AGENTS.md — Orchestrator
 
-> Homelab orchestrator (v0.0.1): Node+TS core (REST+WS, SQLite, systemd) + pull workers (`opencode` template) + minimal web UI. MCP/TUI deferred.
+> Homelab orchestrator (v0.0.1): single-package Node+TS, `role: orchestrator|worker`,
+> REST+WS, SQLite, systemd. Worker = agent (`AgentRunner`: Opencode now, Agy later),
+> SDW skills on every runner. MCP/TUI deferred.
+
+This document provides architectural context, API contracts, security rules, and
+development guidelines for AI coding agents operating on this repository.
+It is updated as specs are run/finished — keeping it aligned with `README.md`,
+`PRODUCT.PRD.md`, and `.sdw/specs/`, along with related files.
 
 ## 1. Current phase
 
-Draft spec phase. Source of truth order:
+Specs phase. Source of truth order:
 
 1. `DRAFT-SPEC.MD` — raw idea (frozen).
 2. `PRODUCT.PRD.md` — grilled product requirements (authoritative for scope).
 3. `.sdw/specs/*.md` — small implementable specs sliced from PRD (via `sdw-spec`).
 
-Do not implement from `DRAFT-SPEC.MD` directly. Implement only from `.sdw/specs/` with explicit maintainer order.
+Do not implement from `DRAFT-SPEC.MD` directly. Implement only from `.sdw/specs/`
+with explicit maintainer order (`implement <spec>`).
 
 ## 2. Mandatory skills (autoload every session)
 
-- `sdw-router` — entrypoint: `node .agents/skills/sdw-router/scripts/sdw_router.cjs route "<prompt>"` / `scan`.
-- `sdw-rules` — plan before change, explicit auth, YAGNI, surgical scope, empirical verification.
-- `sdw-spec` — spec lifecycle: `new`, `validate`, `status`, `sync`, `list`.
-- `sdw-config` — workspace: `init`, `check`, `parse`.
-- `sdw-doctor` — health: `check`.
+- **`sdw-rules`** (`.agents/skills/sdw-rules/SKILL.md`) — non-negotiable principles:
+  plan before unsolicited change; explicit authorization; think & ask before acting;
+  YAGNI simplicity; surgical scope; empirical verification; memory-first via `sdw-memory`.
+- **`sdw-router`** (`.agents/skills/sdw-router/SKILL.md`) — always-autoloaded dispatcher:
+  config/environment → `sdw-config`; spec authoring/grilling/validation → `sdw-spec`;
+  spec implementation/orchestration → `sdw-run`; multi-spec queue → `sdw-batch`;
+  deep review → `sdw-code-review`; secrets gate → `sdw-security-checks`;
+  anything else → pass through without interception.
+- **`sdw-spec`** — spec lifecycle: `new`, `validate`, `status`, `sync`, `list`, `archive`.
+- **`sdw-config`** — workspace: `init`, `check`, `parse`.
+- **`sdw-doctor`** — installation + workspace health: `check`.
 
-Local installs take priority over global (`~/.agents/skills`). Verify with `sdw-router scan`.
+Local installs (`.agents/skills/`) take priority over global (`~/.agents/skills`).
+Verify with `sdw-router scan`. Never hand-edit shipped skill files — raise fixes
+upstream in `jpolvora/spec-driven-workflow` and re-run the update.
 
 ## 3. Core commands
 
 ```bash
-# health
+# health (local + CI)
 node .agents/skills/sdw-config/scripts/sdw_config.cjs check
 node .agents/skills/sdw-router/scripts/sdw_router.cjs scan
 node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check
@@ -37,8 +53,15 @@ node .agents/skills/sdw-spec/scripts/validate_spec.cjs --mode=authoring .sdw/spe
 node .agents/skills/sdw-spec/scripts/sdw_spec.cjs status <slug> awaiting-approval
 node .agents/skills/sdw-spec/scripts/sdw_spec.cjs sync
 
-# future implementation (explicit order only)
-# node .agents/skills/sdw-run/scripts/sdw_run.cjs run .sdw/specs/<spec>.md --dry-run
+# implementation prep (plan only until explicit implement order)
+node .agents/skills/sdw-run/scripts/sdw_run.cjs run .sdw/specs/<spec>.md --dry-run
+node .agents/skills/sdw-run/scripts/sdw_run.cjs status
+```
+
+Runtime commands (once 00001–00004 land; `npm test` E2E stays homelab-only, like wzp):
+
+```bash
+npm ci && npm run build && npm test
 ```
 
 ## 4. Workflow
@@ -48,18 +71,76 @@ node .agents/skills/sdw-spec/scripts/sdw_spec.cjs sync
 3. Slice one feature per spec (<15 ACs, EARS format). Cross-reference siblings in `Notes`.
 4. `sdw-spec validate` must PASS before `awaiting-approval`. Only maintainer moves to `ready-to-implement`.
 5. No code without explicit `implement <spec>` order (per `sdw-rules`).
+6. After every delivery, update docs per §9 in the same PR.
 
 ## 5. Repo conventions (v0.0.1)
 
-- `orchestrator/` Node+TS, `worker/` same repo, `web/` Vite+TS, SQLite, REST `/api/v1/*` + WS `/ws`.
-- Workers pull/poll (5s), single-flight per run, bearer token; web login session.
-- Surgical diffs, portable relative paths, no secrets in repo, `npm test` before done.
+- Single package, `config.role: orchestrator | worker`. Same binary, `--role` flag.
+- Orchestrator owns specs + dispatches + runs (spec → implement → ship). Workers own
+  agent execution only; worker = agent (one daemon + one `AgentRunner` per host).
+- `AgentRunner` interface (`run(prompt, workdir)`); `OpencodeRunner` now, `AgyRunner` later.
+  Selection via `Dispatch.agentType`. SDW skills required on every worker.
+- Pairing: worker subscribes → pending → maintainer approves/denies → issued key
+  (hash-only server-side). Denied workers get 403 on poll.
+- SQLite (`better-sqlite3`, WAL), REST `/api/v1/*` + WS `/ws`, systemd units.
+- Surgical diffs, portable relative paths, no secrets/DBs in repo, tokens per §6.
 
-## 6. Install reference
+## 6. Deployment topology & placeholder tokens
 
-Skills from `github.com/jpolvora/spec-driven-workflow` via `npx skills`:
+Docs and specs never hardcode LAN addresses, ports, URLs, or credentials:
+
+| Token | Meaning |
+|---|---|
+| `$ORCH_HOST` / `$ORCH_PORT` | Orchestrator host / HTTP port |
+| `$ORCH_URL` | Orchestrator base URL (`http://$ORCH_HOST:$ORCH_PORT`) |
+| `$WORKER_NAME` | Worker/agent display name for subscribe |
+| `$WORKER_KEY` | Issued key from one-time approval (worker-side only, never committed) |
+
+Real values live in local `.env` / systemd environment only (see `.env.example` when it lands).
+
+## 7. CI/CD & agentic code review
+
+- `master` is the only long-lived branch and the only PR target (plus `main` alias).
+  Any branch may PR into `master`. Merging requires `review` + `test` checks plus
+  conversation resolution.
+- `.github/workflows/agentic-code-review.yml` (job `review`): runs
+  `jpolvora/agentic-code-reviewers` (`--stack Custom`, policy in
+  `.github/agentic-code-reviewers-prompt.md`), publishes threads, fails while any
+  thread is unresolved. Draft PRs skipped. Based on `wzp`.
+- `.github/workflows/ci.yml` (job `test`): validates every `.sdw/specs/0*.md` +
+  `sdw-doctor`; extended with `npm ci`/`build`/`test` once runtime source lands.
+- Config: `ORCH_CODE_REVIEW_*` variables; `OPENCODE_API_KEY` / `CURSOR_API_KEY`
+  secrets (fork-safe skip when missing). Full details: `.github/README.md`.
+- When conventions change, update `.github/agentic-code-reviewers-prompt.md` in the same PR.
+
+## 8. Updating skills from upstream
+
+Canonical source: `jpolvora/spec-driven-workflow`. Requires Node.js 22.20+.
 
 ```bash
-npx skills add jpolvora/spec-driven-workflow --all -y
-node .agents/skills/sdw-config/scripts/sdw_config.cjs init
+npx skills list
+npx skills update -p -y
+node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check
+node .agents/skills/sdw-config/scripts/sdw_config.cjs check
 ```
+
+Rules: `update` overwrites `.agents/skills/` — review `git diff` after; commit the
+refreshed tree with `skills-lock.json`; never commit `.env` or secrets.
+
+## 9. Documentation maintenance (mandatory after every spec run)
+
+`AGENTS.md` and `README.md` are part of the delivered product. Update them in the
+same commit/PR whenever the change alters any of:
+
+| Change | Minimum documentation update |
+|---|---|
+| Architecture, pairing, AgentRunner, file layout | `AGENTS.md` §5 + tree; `README.md` architecture |
+| npm scripts or test commands | `AGENTS.md` §3; `README.md` commands |
+| REST routes, WS events, pairing endpoints | `AGENTS.md` §5; `README.md` API notes |
+| SQLite schema, worker states, stored settings | `AGENTS.md` §5; `README.md` persistence notes |
+| Web UI routes or views | `AGENTS.md` §5; `README.md` dashboard section |
+| CI workflows, review gates, branch model | `AGENTS.md` §7; `README.md` CI/CD + `.github/README.md` |
+| Security rules (keys, secrets, data deletion) | `AGENTS.md` §5–§6 + matching README warning |
+
+Done means: no stale statements, no orphan sections, commands executed as written,
+no deployment values (tokens per §6 only), spec registry synced via `sdw-spec`.

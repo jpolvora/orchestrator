@@ -1,0 +1,108 @@
+# Orchestrator — homelab spec-driven agent coordination
+
+Single-package Node.js + TypeScript service that coordinates spec-driven work across
+homelab machines. The **orchestrator** owns specs + dispatches + runs
+(spec → implement → ship); **workers = agents** poll, claim, execute locally via an
+`AgentRunner` abstraction (`OpencodeRunner` now, `AgyRunner` later), and report
+evidence. All agents carry SDW skills so every runner follows identical principles.
+
+```text
+client (web / MCP / TUI) <—REST+WS—> orchestrator (homelab core) <—REST+WS poll—> worker/agent -> AgentRunner -> result handoff
+```
+
+> Status: specs phase (v0.0.1). Source of truth: `DRAFT-SPEC.MD` (frozen) →
+> `PRODUCT.PRD.md` (authoritative) → `.sdw/specs/*.md` (implementable slices).
+> No runtime source yet; `orchestrator/`, `worker/`, `web/` land via specs
+> 00001–00004.
+
+## Architecture & layout
+
+```text
+orchestrator/
+├── .github/                  # CI + agentic code review (required on PRs to master)
+├── .agents/skills/           # SDW skills (pinned in skills-lock.json)
+├── .sdw/
+│   ├── config.json           # SDW workspace config (scmProvider: github, role-aware)
+│   └── specs/                # 00001 core API, 00002 worker/agent, 00003 web UI, 00004 deploy gate
+├── PRODUCT.PRD.md            # Grilled product requirements (v0.0.1)
+├── DRAFT-SPEC.MD             # Raw idea (frozen)
+└── README.md                 # This file
+```
+
+- `orchestrator/` mode (`config.role: orchestrator`): REST `/api/v1/*`, WS `/ws`,
+  SQLite, session login (web) + issued worker keys (one-time approval).
+- `worker/` = agent mode (`config.role: worker`): points at `ORCHESTRATOR_URL`,
+  subscribes once, waits for approval, stores the issued key, then polls (5s),
+  claims (single-flight, 409 on double-claim), runs `AgentRunner`, heartbeats (15s),
+  streams `run:log`, posts finish with evidence `{summary, filesChanged, exitCode}`.
+- `web/`: minimal dashboard (projects, backlog + spec preview, dispatch, live run view).
+- Deferred: MCP server (v0.0.2), TUI (roadmap), DAG/scoring/auto-PR.
+
+## Prerequisites
+
+- Node.js 22, `gh` CLI (authenticated), `bash`.
+- SDW skills installed (already vendored in `.agents/skills/`).
+
+## Quickstart (specs phase)
+
+```bash
+# health
+node .agents/skills/sdw-config/scripts/sdw_config.cjs check
+node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check
+
+# specs
+node .agents/skills/sdw-spec/scripts/sdw_spec.cjs list
+node .agents/skills/sdw-spec/scripts/validate_spec.cjs --mode=authoring .sdw/specs/<spec>.md
+```
+
+Runtime quickstart (once 00001–00004 land):
+
+```bash
+npm ci && npm run build && npm test
+# orchestrator:  role=orchestrator
+# worker/agent:  role=worker ORCHESTRATOR_URL=$ORCH_URL
+```
+
+## Development commands
+
+| Command | Scope | Notes |
+|---|---|---|
+| `sdw-spec list / validate / sync` | local + CI | CI validates every `.sdw/specs/0*.md` in authoring mode |
+| `sdw-doctor check` | local + CI | Workspace health gate |
+| `npm run build` / `npm test` | local (homelab E2E needs 2 hosts) | Wired into SDW verification gates once source lands; `npm test` E2E stays homelab-only, like wzp |
+| `npm run code-review:dry` (planned) | local | Mirrors CI reviewer flags before pushing |
+
+## Deployment topology & placeholder tokens
+
+Docs and specs never hardcode LAN addresses, ports, URLs, or credentials. Tokens:
+
+| Token | Meaning |
+|---|---|
+| `$ORCH_HOST` / `$ORCH_PORT` | Orchestrator host / HTTP port |
+| `$ORCH_URL` | Orchestrator base URL (`http://$ORCH_HOST:$ORCH_PORT`) |
+| `$WORKER_NAME` | Worker/agent display name for subscribe |
+| `$WORKER_KEY` | Issued key from one-time approval (stored on worker, never committed) |
+
+Real values live in the local `.env` / systemd environment only.
+
+## CI/CD & code review
+
+- `master` is the only long-lived branch; any branch may PR into `master`.
+- Merging requires `review` (agentic review) + `test` (CI) checks plus conversation resolution.
+- Reviewer: `github.com/jpolvora/agentic-code-reviewers` (`--stack Custom`,
+  policy in `.github/agentic-code-reviewers-prompt.md`), same model as `wzp`.
+- Config: `ORCH_CODE_REVIEW_*` variables, `OPENCODE_API_KEY` secret (fork-safe skip).
+
+## SDW workflow
+
+1. Grill in rounds (scope → behaviour → evidence), record in spec assumptions.
+2. Change scope in `PRODUCT.PRD.md` first, then re-slice specs.
+3. One feature per spec (<15 ACs, EARS). `validate` PASS before `awaiting-approval`.
+4. No code without explicit `implement <spec>` order.
+5. After every delivery: update `AGENTS.md` + `README.md` in the same PR (see `AGENTS.md`).
+
+## Roadmap
+
+- v0.0.1: 00001 core API + pairing, 00002 worker/agent + `AgentRunner`, 00003 web UI, 00004 parallel + systemd E2E.
+- v0.0.2: MCP server, full evidence gate, DAG tasks per spec.
+- v0.0.3: TUI, scoring/review hooks, GitHub PR integration.
