@@ -74,10 +74,28 @@ CREATE TABLE IF NOT EXISTS run_logs (
   createdAt TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS handoffs (
+  id TEXT PRIMARY KEY,
+  dispatchId TEXT NOT NULL REFERENCES dispatches(id),
+  runId TEXT NOT NULL REFERENCES runs(id),
+  taskId TEXT NOT NULL REFERENCES tasks(id),
+  status TEXT NOT NULL
+    CHECK (status IN ('success', 'partial', 'failed', 'blocked')),
+  summary TEXT NOT NULL,
+  filesChangedJson TEXT NOT NULL DEFAULT '[]',
+  testsJson TEXT NOT NULL DEFAULT '[]',
+  blockersJson TEXT NOT NULL DEFAULT '[]',
+  nextStepsJson TEXT NOT NULL DEFAULT '[]',
+  artifactsJson TEXT NOT NULL DEFAULT '[]',
+  createdAt TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_projectId ON tasks(projectId);
 CREATE INDEX IF NOT EXISTS idx_dispatches_status_createdAt ON dispatches(status, createdAt);
 CREATE INDEX IF NOT EXISTS idx_runs_dispatchId ON runs(dispatchId);
 CREATE INDEX IF NOT EXISTS idx_run_logs_runId_createdAt ON run_logs(runId, createdAt);
+CREATE INDEX IF NOT EXISTS idx_handoffs_taskId_createdAt ON handoffs(taskId, createdAt);
+CREATE INDEX IF NOT EXISTS idx_handoffs_dispatchId ON handoffs(dispatchId);
 `;
 
 /**
@@ -92,5 +110,19 @@ export function openDatabase(filename: string): Database.Database {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.exec(SCHEMA);
+  ensureHandoffColumns(db);
   return db;
+}
+
+/**
+ * Lightweight migration for databases created before 00005:
+ * adds `tasks.originHandoffId` when the column is missing.
+ */
+function ensureHandoffColumns(db: Database.Database): void {
+  const columns = db
+    .prepare('PRAGMA table_info(tasks)')
+    .all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === 'originHandoffId')) {
+    db.exec('ALTER TABLE tasks ADD COLUMN originHandoffId TEXT REFERENCES handoffs(id)');
+  }
 }

@@ -33,6 +33,8 @@ export interface Task {
   title: string;
   specMarkdown: string;
   status: TaskStatus;
+  /** Set when this task was auto-created (or explicitly created) as a follow-up to a handoff. */
+  originHandoffId: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -92,4 +94,38 @@ export interface Evidence {
   summary: string;
   filesChanged: string[];
   exitCode: number;
+}
+
+/** Handoff status v0.0.1 (00005): success terminates the chain, others spawn a follow-up. */
+export type HandoffStatus = 'success' | 'partial' | 'failed' | 'blocked';
+
+export interface HandoffTestEntry {
+  name: string;
+  command: string | null;
+  status: string;
+  result: string | null;
+}
+
+/** Structured handoff stored alongside run evidence (00005 AC1). */
+export interface Handoff {
+  id: string;
+  dispatchId: string;
+  runId: string;
+  taskId: string;
+  status: HandoffStatus;
+  summary: string;
+  filesChanged: string[];
+  tests: HandoffTestEntry[];
+  blockers: string[];
+  nextSteps: string[];
+  artifacts: string[];
+  createdAt: string;
+}
+
+/** Dispatch context returned to the worker for follow-up tasks (00005 AC5). */
+export interface FollowUpContext {
+  originHandoffId: string;
+  originHandoff: Handoff;
+  /** Evidence stored on the origin run, when present. */
+  priorEvidence: Evidence | null;
 }

@@ -19,6 +19,10 @@ import { createEventHub, type EventHub } from './events.js';
 import type {
   Dispatch,
   Evidence,
+  FollowUpContext,
+  Handoff,
+  HandoffStatus,
+  HandoffTestEntry,
   Project,
   Run,
   RunLog,
@@ -308,6 +312,23 @@ async function route(
     listRuns(db, res, url.searchParams.get('limit'));
     return;
   }
+  const taskHandoffs = /^\/api\/v1\/tasks\/([^/]+)\/handoffs$/.exec(path);
+  if (method === 'GET' && taskHandoffs) {
+    requireMaintainer(auth, req);
+    listTaskHandoffs(db, res, decodeURIComponent(taskHandoffs[1]!));
+    return;
+  }
+  const handoffFollowUp = /^\/api\/v1\/handoffs\/([^/]+)\/follow-up$/.exec(path);
+  if (method === 'POST' && handoffFollowUp) {
+    requireMaintainer(auth, req);
+    createFollowUpEndpoint(
+      db,
+      hub,
+      res,
+      decodeURIComponent(handoffFollowUp[1]!),
+    );
+    return;
+  }
 
   if (method === 'GET' && !path.startsWith('/api/')) {
     serveStatic(res, path);
@@ -581,6 +602,7 @@ async function createTask(
     title,
     specMarkdown,
     status: 'backlog',
+    originHandoffId: null,
     createdAt: ts,
     updatedAt: ts,
   };
@@ -669,7 +691,13 @@ function nextDispatch(
     res.writeHead(204).end();
     return;
   }
-  json(res, 200, { ...dispatch, task: getTask(db, dispatch.taskId) });
+  const task = getTask(db, dispatch.taskId);
+  const followUpContext = task ? getFollowUpContext(db, task) : null;
+  json(res, 200, {
+    ...dispatch,
+    task,
+    ...(followUpContext ? { followUpContext } : {}),
+  });
 }
 
 async function claimDispatch(
@@ -756,10 +784,15 @@ async function claimDispatch(
     run: serializeRun(claimed.run),
     taskId: claimed.dispatch.taskId,
   });
+  const claimedTask = getTask(db, claimed.dispatch.taskId);
+  const followUpContext = claimedTask
+    ? getFollowUpContext(db, claimedTask)
+    : null;
   json(res, 200, {
     dispatch: claimed.dispatch,
     run: claimed.run,
-    task: getTask(db, claimed.dispatch.taskId),
+    task: claimedTask,
+    ...(followUpContext ? { followUpContext } : {}),
   });
 }
 
@@ -782,6 +815,14 @@ async function finishDispatch(
     );
   }
   const evidence = validation.evidence;
+
+  const handoffValidation = validateHandoff(body.handoff);
+  if (!handoffValidation.ok) {
+    throw new HttpError(422, 'invalid_handoff', 'Handoff schema validation failed', {
+      errors: handoffValidation.errors,
+    });
+  }
+  const handoffInput = handoffValidation.handoff;
 
   const existing = getDispatch(db, dispatchId);
   if (!existing) {
@@ -821,7 +862,11 @@ async function finishDispatch(
   const taskStatus = succeeded ? 'done' : 'failed';
   const ts = now();
 
-  const run = db.transaction((): Run => {
+  const finished = db.transaction((): {
+    run: Run;
+    handoff: Handoff | null;
+    followUpTask: Task | null;
+  } => {
     db.prepare(
       'UPDATE dispatches SET status = ?, finishedAt = ?, updatedAt = ? WHERE id = ?',
     ).run(dispatchStatus, ts, ts, dispatchId);
@@ -871,8 +916,44 @@ async function finishDispatch(
     if (existing.workerId) {
       releaseWorkerSlot(db, existing.workerId, ts);
     }
-    return current;
+
+    let handoff: Handoff | null = null;
+    let followUpTask: Task | null = null;
+    if (handoffInput) {
+      const handoffId = randomUUID();
+      db.prepare(
+        `INSERT INTO handoffs
+           (id, dispatchId, runId, taskId, status, summary, filesChangedJson, testsJson, blockersJson, nextStepsJson, artifactsJson, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        handoffId,
+        dispatchId,
+        current.id,
+        existing.taskId,
+        handoffInput.status,
+        handoffInput.summary,
+        JSON.stringify(handoffInput.filesChanged),
+        JSON.stringify(handoffInput.tests),
+        JSON.stringify(handoffInput.blockers),
+        JSON.stringify(handoffInput.nextSteps),
+        JSON.stringify(handoffInput.artifacts),
+        ts,
+      );
+      handoff = getHandoff(db, handoffId)!;
+      if (
+        handoff.status === 'partial' ||
+        handoff.status === 'failed' ||
+        handoff.status === 'blocked'
+      ) {
+        followUpTask = insertFollowUpTask(db, handoff, evidence, ts);
+      }
+    }
+    return { run: current, handoff, followUpTask };
   })();
+
+  const run = finished.run;
+  const handoff = finished.handoff;
+  const followUpTask = finished.followUpTask;
 
   const dispatch = getDispatch(db, dispatchId)!;
   hub.broadcast('run:status', {
@@ -880,10 +961,42 @@ async function finishDispatch(
     run: serializeRun(run),
     taskId: existing.taskId,
   });
+  if (handoff) {
+    console.log(
+      JSON.stringify({
+        level: 'info',
+        event: 'handoff:created',
+        dispatchId,
+        runId: run.id,
+        handoffId: handoff.id,
+        agentType: dispatch.agentType,
+      }),
+    );
+    hub.broadcast('handoff:created', { handoff });
+  }
+  if (followUpTask && handoff) {
+    console.log(
+      JSON.stringify({
+        level: 'info',
+        event: 'followup:created',
+        dispatchId,
+        runId: run.id,
+        handoffId: handoff.id,
+        followUpTaskId: followUpTask.id,
+        agentType: dispatch.agentType,
+      }),
+    );
+    hub.broadcast('followup:created', {
+      task: followUpTask,
+      originHandoffId: handoff.id,
+    });
+  }
   json(res, 200, {
     dispatch,
     task: getTask(db, existing.taskId),
     run: serializeRun(run),
+    ...(handoff ? { handoff } : {}),
+    ...(followUpTask ? { followUpTask } : {}),
   });
 }
 
@@ -1178,7 +1291,13 @@ function getDispatchById(
       `Dispatch ${dispatchId} not found`,
     );
   }
-  json(res, 200, { ...dispatch, task: getTask(db, dispatch.taskId) });
+  const task = getTask(db, dispatch.taskId);
+  const followUpContext = task ? getFollowUpContext(db, task) : null;
+  json(res, 200, {
+    ...dispatch,
+    task,
+    ...(followUpContext ? { followUpContext } : {}),
+  });
 }
 
 function getRunByDispatch(
@@ -1473,15 +1592,349 @@ function serializeRun(
   run: Run,
 ): Omit<Run, 'evidenceJson'> & { evidence: Evidence | null } {
   const { evidenceJson, ...rest } = run;
-  let evidence: Evidence | null = null;
-  if (evidenceJson) {
-    try {
-      evidence = JSON.parse(evidenceJson) as Evidence;
-    } catch {
-      evidence = null;
+  return { ...rest, evidence: parseEvidenceJson(evidenceJson) };
+}
+
+function parseEvidenceJson(evidenceJson: string | null): Evidence | null {
+  if (!evidenceJson) {
+    return null;
+  }
+  try {
+    return JSON.parse(evidenceJson) as Evidence;
+  } catch {
+    return null;
+  }
+}
+
+const HANDOFF_STATUSES: HandoffStatus[] = [
+  'success',
+  'partial',
+  'failed',
+  'blocked',
+];
+
+interface HandoffInput {
+  status: HandoffStatus;
+  summary: string;
+  filesChanged: string[];
+  tests: HandoffTestEntry[];
+  blockers: string[];
+  nextSteps: string[];
+  artifacts: string[];
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((entry) => typeof entry === 'string')
+  );
+}
+
+/**
+ * Validate the optional handoff envelope on finish.
+ * Absent handoff is evidence-only (no follow-up); a present handoff
+ * must match the v0.0.1 schema or the finish is rejected with 422
+ * before any run/evidence mutation.
+ */
+function validateHandoff(input: unknown): {
+  ok: boolean;
+  handoff: HandoffInput | null;
+  errors: string[];
+} {
+  if (input === undefined || input === null) {
+    return { ok: true, handoff: null, errors: [] };
+  }
+  const errors: string[] = [];
+  if (typeof input !== 'object' || Array.isArray(input)) {
+    return { ok: false, handoff: null, errors: ['handoff must be an object'] };
+  }
+  const body = input as Record<string, unknown>;
+
+  const status = body.status;
+  if (typeof status !== 'string' || !HANDOFF_STATUSES.includes(status as HandoffStatus)) {
+    errors.push('handoff.status must be one of success|partial|failed|blocked');
+  }
+  const summary = body.summary;
+  if (typeof summary !== 'string' || summary.trim() === '') {
+    errors.push('handoff.summary must be a non-empty string');
+  }
+  if (!isStringArray(body.filesChanged)) {
+    errors.push('handoff.filesChanged must be an array of strings');
+  }
+  if (!isStringArray(body.blockers)) {
+    errors.push('handoff.blockers must be an array of strings');
+  }
+  if (!isStringArray(body.nextSteps)) {
+    errors.push('handoff.nextSteps must be an array of strings');
+  }
+  if (!isStringArray(body.artifacts)) {
+    errors.push('handoff.artifacts must be an array of strings');
+  }
+  let tests: HandoffTestEntry[] = [];
+  if (!Array.isArray(body.tests)) {
+    errors.push('handoff.tests must be an array');
+  } else {
+    tests = [];
+    for (let index = 0; index < body.tests.length; index++) {
+      const entry = body.tests[index] as Record<string, unknown>;
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+        errors.push(`handoff.tests[${index}] must be an object`);
+        continue;
+      }
+      const name = entry.name;
+      const testStatus = entry.status;
+      const command = entry.command;
+      const result = entry.result;
+      if (typeof name !== 'string' || name.trim() === '') {
+        errors.push(`handoff.tests[${index}].name must be a non-empty string`);
+        continue;
+      }
+      if (typeof testStatus !== 'string' || testStatus.trim() === '') {
+        errors.push(`handoff.tests[${index}].status must be a non-empty string`);
+        continue;
+      }
+      if (command !== undefined && command !== null && typeof command !== 'string') {
+        errors.push(`handoff.tests[${index}].command must be a string`);
+        continue;
+      }
+      if (result !== undefined && result !== null && typeof result !== 'string') {
+        errors.push(`handoff.tests[${index}].result must be a string`);
+        continue;
+      }
+      tests.push({
+        name: name.trim(),
+        command:
+          typeof command === 'string' ? command : null,
+        status: (testStatus as string).trim(),
+        result: typeof result === 'string' ? result : null,
+      });
     }
   }
-  return { ...rest, evidence };
+  if (errors.length > 0) {
+    return { ok: false, handoff: null, errors };
+  }
+  return {
+    ok: true,
+    handoff: {
+      status: body.status as HandoffStatus,
+      summary: (body.summary as string).trim(),
+      filesChanged: body.filesChanged as string[],
+      tests,
+      blockers: body.blockers as string[],
+      nextSteps: body.nextSteps as string[],
+      artifacts: body.artifacts as string[],
+    },
+    errors,
+  };
+}
+
+function parseJsonStringArray(value: unknown): string[] {
+  if (typeof value !== 'string' || !value) {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed)
+      ? parsed.filter((entry): entry is string => typeof entry === 'string')
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseJsonTests(value: unknown): HandoffTestEntry[] {
+  if (typeof value !== 'string' || !value) {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed.filter(
+      (entry): entry is HandoffTestEntry =>
+        typeof entry === 'object' &&
+        entry !== null &&
+        typeof (entry as HandoffTestEntry).name === 'string' &&
+        typeof (entry as HandoffTestEntry).status === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+function serializeHandoff(row: Record<string, unknown>): Handoff {
+  return {
+    id: row.id as string,
+    dispatchId: row.dispatchId as string,
+    runId: row.runId as string,
+    taskId: row.taskId as string,
+    status: row.status as HandoffStatus,
+    summary: (row.summary as string) ?? '',
+    filesChanged: parseJsonStringArray(row.filesChangedJson),
+    tests: parseJsonTests(row.testsJson),
+    blockers: parseJsonStringArray(row.blockersJson),
+    nextSteps: parseJsonStringArray(row.nextStepsJson),
+    artifacts: parseJsonStringArray(row.artifactsJson),
+    createdAt: row.createdAt as string,
+  };
+}
+
+function getHandoff(
+  db: Database.Database,
+  id: string,
+): Handoff | undefined {
+  const row = db.prepare('SELECT * FROM handoffs WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? serializeHandoff(row) : undefined;
+}
+
+/** Handoffs for one task, newest first (AC4 chain query). */
+function listTaskHandoffs(
+  db: Database.Database,
+  res: ServerResponse,
+  taskId: string,
+): void {
+  if (!getTask(db, taskId)) {
+    throw new HttpError(404, 'task_not_found', `Task ${taskId} not found`);
+  }
+  const rows = db
+    .prepare(
+      'SELECT * FROM handoffs WHERE taskId = ? ORDER BY createdAt DESC, rowid DESC',
+    )
+    .all(taskId) as Array<Record<string, unknown>>;
+  json(res, 200, rows.map(serializeHandoff));
+}
+
+function findFollowUpTask(
+  db: Database.Database,
+  handoffId: string,
+): Task | undefined {
+  return db
+    .prepare('SELECT * FROM tasks WHERE originHandoffId = ? LIMIT 1')
+    .get(handoffId) as Task | undefined;
+}
+
+function buildFollowUpSpec(input: {
+  originTitle: string;
+  handoff: Handoff;
+  priorEvidence: Evidence | null;
+}): string {
+  const lines = [
+    `Follow-up for task "${input.originTitle}" (handoff ${input.handoff.id}, status ${input.handoff.status}).`,
+    '',
+    '## Origin summary',
+    input.handoff.summary,
+    '',
+    '## Blockers',
+    ...(input.handoff.blockers.length > 0
+      ? input.handoff.blockers.map((entry) => `- ${entry}`)
+      : ['- none recorded']),
+    '',
+    '## Next steps',
+    ...(input.handoff.nextSteps.length > 0
+      ? input.handoff.nextSteps.map((entry) => `- ${entry}`)
+      : ['- none recorded']),
+  ];
+  if (input.priorEvidence) {
+    lines.push(
+      '',
+      '## Prior evidence',
+      `${input.priorEvidence.summary} (exitCode ${input.priorEvidence.exitCode})`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Create the follow-up task for a handoff (idempotent per handoff:
+ * returns the existing task when one already references the handoff).
+ */
+function insertFollowUpTask(
+  db: Database.Database,
+  handoff: Handoff,
+  priorEvidence: Evidence | null,
+  ts: string,
+): Task {
+  const existing = findFollowUpTask(db, handoff.id);
+  if (existing) {
+    return existing;
+  }
+  const originTask = getTask(db, handoff.taskId);
+  if (!originTask) {
+    throw new HttpError(404, 'task_not_found', `Task ${handoff.taskId} not found`);
+  }
+  const id = randomUUID();
+  const title = `Follow-up: ${originTask.title}`;
+  const specMarkdown = buildFollowUpSpec({
+    originTitle: originTask.title,
+    handoff,
+    priorEvidence,
+  });
+  db.prepare(
+    `INSERT INTO tasks (id, projectId, title, specMarkdown, status, originHandoffId, createdAt, updatedAt)
+     VALUES (?, ?, ?, ?, 'backlog', ?, ?, ?)`,
+  ).run(id, originTask.projectId, title, specMarkdown, handoff.id, ts, ts);
+  return getTask(db, id)!;
+}
+
+/** POST /api/v1/handoffs/:id/follow-up: create (201) or return existing (200). */
+function createFollowUpEndpoint(
+  db: Database.Database,
+  hub: EventHub,
+  res: ServerResponse,
+  handoffId: string,
+): void {
+  const handoff = getHandoff(db, handoffId);
+  if (!handoff) {
+    throw new HttpError(404, 'handoff_not_found', `Handoff ${handoffId} not found`);
+  }
+  const existing = findFollowUpTask(db, handoffId);
+  if (existing) {
+    json(res, 200, existing);
+    return;
+  }
+  const run = getRun(db, handoff.runId);
+  const followUp = insertFollowUpTask(
+    db,
+    handoff,
+    parseEvidenceJson(run?.evidenceJson ?? null),
+    now(),
+  );
+  console.log(
+    JSON.stringify({
+      level: 'info',
+      event: 'followup:created',
+      handoffId,
+      followUpTaskId: followUp.id,
+    }),
+  );
+  hub.broadcast('followup:created', {
+    task: followUp,
+    originHandoffId: handoffId,
+  });
+  json(res, 201, followUp);
+}
+
+/** Follow-up context for dispatches of follow-up tasks (AC5). */
+function getFollowUpContext(
+  db: Database.Database,
+  task: Task,
+): FollowUpContext | null {
+  const originHandoffId = task.originHandoffId ?? null;
+  if (!originHandoffId) {
+    return null;
+  }
+  const originHandoff = getHandoff(db, originHandoffId);
+  if (!originHandoff) {
+    return null;
+  }
+  const run = getRun(db, originHandoff.runId);
+  return {
+    originHandoffId,
+    originHandoff,
+    priorEvidence: parseEvidenceJson(run?.evidenceJson ?? null),
+  };
 }
 
 function now(): string {
