@@ -6,6 +6,9 @@ import {
   type ServerResponse,
 } from 'node:http';
 import type Database from 'better-sqlite3';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { dirname, extname, join, normalize, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   createAuth,
   generateWorkerKey,
@@ -24,6 +27,9 @@ import type {
 } from './types.js';
 
 const MAX_BODY_BYTES = 1024 * 1024;
+
+/** Static dashboard files live in `<repo>/web` next to `<repo>/dist`. */
+const WEB_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'web');
 
 class HttpError extends Error {
   constructor(
@@ -254,6 +260,57 @@ async function route(
         .prepare('SELECT * FROM dispatches ORDER BY createdAt ASC, rowid ASC')
         .all(),
     );
+    return;
+  }
+
+  const projectById = /^\/api\/v1\/projects\/([^/]+)$/.exec(path);
+  if (method === 'GET' && projectById) {
+    requireMaintainer(auth, req);
+    getProjectById(db, res, decodeURIComponent(projectById[1]!));
+    return;
+  }
+  const projectTasksList = /^\/api\/v1\/projects\/([^/]+)\/tasks$/.exec(path);
+  if (method === 'GET' && projectTasksList) {
+    requireMaintainer(auth, req);
+    listProjectTasks(db, res, decodeURIComponent(projectTasksList[1]!));
+    return;
+  }
+  const taskById = /^\/api\/v1\/tasks\/([^/]+)$/.exec(path);
+  if (method === 'GET' && taskById) {
+    requireMaintainer(auth, req);
+    getTaskById(db, res, decodeURIComponent(taskById[1]!));
+    return;
+  }
+  if (method === 'PATCH' && taskById) {
+    requireMaintainer(auth, req);
+    await updateTask(db, req, res, decodeURIComponent(taskById[1]!));
+    return;
+  }
+  if (method === 'DELETE' && taskById) {
+    requireMaintainer(auth, req);
+    deleteTask(db, res, decodeURIComponent(taskById[1]!));
+    return;
+  }
+  const dispatchById = /^\/api\/v1\/dispatches\/([^/]+)$/.exec(path);
+  if (method === 'GET' && dispatchById) {
+    requireMaintainer(auth, req);
+    getDispatchById(db, res, decodeURIComponent(dispatchById[1]!));
+    return;
+  }
+  const runByDispatch = /^\/api\/v1\/runs\/by-dispatch\/([^/]+)$/.exec(path);
+  if (method === 'GET' && runByDispatch) {
+    requireMaintainer(auth, req);
+    getRunByDispatch(db, res, decodeURIComponent(runByDispatch[1]!));
+    return;
+  }
+  if (method === 'GET' && path === '/api/v1/runs') {
+    requireMaintainer(auth, req);
+    listRuns(db, res, url.searchParams.get('limit'));
+    return;
+  }
+
+  if (method === 'GET' && !path.startsWith('/api/')) {
+    serveStatic(res, path);
     return;
   }
 
@@ -989,6 +1046,242 @@ function getRunLogs(
     )
     .all(runId) as RunLog[];
   json(res, 200, { run: serializeRun(run), logs });
+}
+
+function getProjectById(
+  db: Database.Database,
+  res: ServerResponse,
+  projectId: string,
+): void {
+  const project = getProject(db, projectId);
+  if (!project) {
+    throw new HttpError(
+      404,
+      'project_not_found',
+      `Project ${projectId} not found`,
+    );
+  }
+  json(res, 200, project);
+}
+
+function listProjectTasks(
+  db: Database.Database,
+  res: ServerResponse,
+  projectId: string,
+): void {
+  if (!getProject(db, projectId)) {
+    throw new HttpError(
+      404,
+      'project_not_found',
+      `Project ${projectId} not found`,
+    );
+  }
+  json(
+    res,
+    200,
+    db
+      .prepare(
+        'SELECT * FROM tasks WHERE projectId = ? ORDER BY createdAt ASC, rowid ASC',
+      )
+      .all(projectId),
+  );
+}
+
+function getTaskById(
+  db: Database.Database,
+  res: ServerResponse,
+  taskId: string,
+): void {
+  const task = getTask(db, taskId);
+  if (!task) {
+    throw new HttpError(404, 'task_not_found', `Task ${taskId} not found`);
+  }
+  json(res, 200, task);
+}
+
+async function updateTask(
+  db: Database.Database,
+  req: IncomingMessage,
+  res: ServerResponse,
+  taskId: string,
+): Promise<void> {
+  if (!getTask(db, taskId)) {
+    throw new HttpError(404, 'task_not_found', `Task ${taskId} not found`);
+  }
+  const body = await readJsonBody(req);
+  const sets: string[] = [];
+  const values: unknown[] = [];
+  if (body.title !== undefined) {
+    sets.push('title = ?');
+    values.push(requireString(body, 'title'));
+  }
+  if (body.specMarkdown !== undefined) {
+    if (typeof body.specMarkdown !== 'string') {
+      throw new HttpError(
+        400,
+        'validation_failed',
+        '"specMarkdown" must be a string',
+      );
+    }
+    sets.push('specMarkdown = ?');
+    values.push(body.specMarkdown);
+  }
+  if (sets.length === 0) {
+    throw new HttpError(
+      400,
+      'validation_failed',
+      'Nothing to update: provide title and/or specMarkdown',
+    );
+  }
+  const ts = now();
+  db.prepare(`UPDATE tasks SET ${sets.join(', ')}, updatedAt = ? WHERE id = ?`).run(
+    ...values,
+    ts,
+    taskId,
+  );
+  json(res, 200, getTask(db, taskId));
+}
+
+function deleteTask(
+  db: Database.Database,
+  res: ServerResponse,
+  taskId: string,
+): void {
+  if (!getTask(db, taskId)) {
+    throw new HttpError(404, 'task_not_found', `Task ${taskId} not found`);
+  }
+  const refs = db
+    .prepare('SELECT COUNT(*) AS count FROM dispatches WHERE taskId = ?')
+    .get(taskId) as { count: number };
+  if (refs.count > 0) {
+    throw new HttpError(
+      409,
+      'task_dispatched',
+      `Task ${taskId} already has dispatches and cannot be deleted`,
+      { taskId },
+    );
+  }
+  db.prepare('DELETE FROM tasks WHERE id = ?').run(taskId);
+  json(res, 200, { deleted: true, id: taskId });
+}
+
+function getDispatchById(
+  db: Database.Database,
+  res: ServerResponse,
+  dispatchId: string,
+): void {
+  const dispatch = getDispatch(db, dispatchId);
+  if (!dispatch) {
+    throw new HttpError(
+      404,
+      'dispatch_not_found',
+      `Dispatch ${dispatchId} not found`,
+    );
+  }
+  json(res, 200, { ...dispatch, task: getTask(db, dispatch.taskId) });
+}
+
+function getRunByDispatch(
+  db: Database.Database,
+  res: ServerResponse,
+  dispatchId: string,
+): void {
+  if (!getDispatch(db, dispatchId)) {
+    throw new HttpError(
+      404,
+      'dispatch_not_found',
+      `Dispatch ${dispatchId} not found`,
+    );
+  }
+  const run = db
+    .prepare(
+      `SELECT * FROM runs WHERE dispatchId = ?
+       ORDER BY createdAt ASC, rowid ASC LIMIT 1`,
+    )
+    .get(dispatchId) as Run | undefined;
+  if (!run) {
+    throw new HttpError(
+      404,
+      'run_not_found',
+      `No run for dispatch ${dispatchId} yet`,
+      { dispatchId },
+    );
+  }
+  json(res, 200, serializeRun(run));
+}
+
+function listRuns(
+  db: Database.Database,
+  res: ServerResponse,
+  limitParam: string | null,
+): void {
+  let limit = 20;
+  if (limitParam !== null) {
+    limit = Number(limitParam);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new HttpError(
+        400,
+        'validation_failed',
+        '"limit" must be an integer between 1 and 100',
+      );
+    }
+  }
+  const runs = db
+    .prepare('SELECT * FROM runs ORDER BY createdAt DESC, rowid DESC LIMIT ?')
+    .all(limit) as Run[];
+  json(res, 200, runs.map(serializeRun));
+}
+
+const STATIC_CONTENT_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+/** Serve the dashboard SPA. Extensionless paths fall back to index.html. */
+function serveStatic(res: ServerResponse, path: string): void {
+  const rel = path === '/' ? 'index.html' : path.replace(/^\/+/, '');
+  const file = normalize(join(WEB_DIR, rel));
+  if (file !== WEB_DIR && !file.startsWith(WEB_DIR + sep)) {
+    json(res, 404, { error: 'not_found', message: 'Route not found' });
+    return;
+  }
+  let target = file;
+  try {
+    if (statSync(target).isDirectory()) {
+      target = join(target, 'index.html');
+    }
+  } catch {
+    // Missing path: handled by the read attempt below.
+  }
+  try {
+    const body = readFileSync(target);
+    res.writeHead(200, {
+      'content-type':
+        STATIC_CONTENT_TYPES[extname(target).toLowerCase()] ??
+        'application/octet-stream',
+    });
+    res.end(body);
+    return;
+  } catch {
+    // Fall through to the SPA fallback or 404.
+  }
+  if (!existsSync(WEB_DIR) || extname(target)) {
+    json(res, 404, { error: 'not_found', message: 'Route not found' });
+    return;
+  }
+  try {
+    const fallback = readFileSync(join(WEB_DIR, 'index.html'));
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(fallback);
+  } catch {
+    json(res, 404, { error: 'not_found', message: 'Route not found' });
+  }
 }
 
 function validateEvidence(input: Record<string, unknown>): {

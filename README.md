@@ -46,7 +46,7 @@ orchestrator/
   linked follow-up Task that inherits the prior handoff + evidence. `AgentRunner`
   adapters (`opencode`, `agy`, `cursor`, `custom`) are selected by `agentType`;
   the orchestrator can run an optional coordinator agent through the same registry.
-- `web/`: minimal dashboard (projects, backlog + spec preview, dispatch, live run view).
+- `web/`: minimal dashboard (projects, backlog + spec preview, dispatch, live run view), served as static files by the orchestrator (`GET /` SPA shell, hash routes `#/`, `#/projects/:id`, `#/runs/:dispatchId`; session cookie auth, API under `/api/v1/*`, live events on `/ws`).
 - Deferred: MCP server (v0.0.2), TUI (roadmap), DAG/scoring/auto-PR.
 
 ## Prerequisites
