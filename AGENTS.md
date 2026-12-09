@@ -99,6 +99,9 @@ npm ci && npm run build && npm test
   (hash-only server-side). Denied workers get 401 on poll until approved.
 - SQLite (`better-sqlite3`, WAL), REST `/api/v1/*` + WS `/ws` (`dispatch:cancel`),
   systemd units.
+- `web/`: dependency-free static SPA served by the orchestrator (`GET /` shell,
+  hash routes `#/` + `#/projects/:id` + `#/runs/:dispatchId`); session cookie
+  auth, API-gated reads, `run:log` WS tail with 5s polling fallback.
 - Surgical diffs, portable relative paths, no secrets/DBs in repo, tokens per §6.
 
 ## 6. Deployment topology & placeholder tokens
