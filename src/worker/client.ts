@@ -89,12 +89,20 @@ function throwIfError(status: number, body: unknown, what: string): void {
   );
 }
 
+/** Slot capacity report carried in heartbeats (AC13). */
+export interface SlotReport {
+  total: number;
+  busy: number;
+  available: number;
+}
+
 /** Minimal REST client for the worker pull protocol (no sqlite on workers). */
 export interface WorkerClient {
   subscribeWorker(
     baseUrl: string,
     name: string,
     capabilities: string[],
+    options?: { slotsTotal?: number; orchestratorUrl?: string | null },
   ): Promise<{ id: string }>;
   pollNext(
     baseUrl: string,
@@ -107,7 +115,11 @@ export interface WorkerClient {
     dispatchId: string,
     workerId: string | null,
   ): Promise<ClaimedJob>;
-  postHeartbeat(baseUrl: string, key: string | null): Promise<void>;
+  postHeartbeat(
+    baseUrl: string,
+    key: string | null,
+    slots?: SlotReport,
+  ): Promise<void>;
   postRunLog(
     baseUrl: string,
     key: string | null,
@@ -123,13 +135,20 @@ export interface WorkerClient {
 }
 
 export const realWorkerClient: WorkerClient = {
-  async subscribeWorker(baseUrl, name, capabilities) {
-    const { status, body } = await request(baseUrl, null, 'POST', '/api/v1/workers/subscribe', {
+  async subscribeWorker(baseUrl, name, capabilities, options) {
+    const body: Record<string, unknown> = {
       name,
       capabilities,
-    });
-    throwIfError(status, body, 'subscribe worker');
-    return body as { id: string };
+    };
+    if (options?.slotsTotal !== undefined) {
+      body.slots = options.slotsTotal;
+    }
+    if (options?.orchestratorUrl) {
+      body.orchestratorUrl = options.orchestratorUrl;
+    }
+    const { status, body: response } = await request(baseUrl, null, 'POST', '/api/v1/workers/subscribe', body);
+    throwIfError(status, response, 'subscribe worker');
+    return response as { id: string };
   },
 
   async pollNext(baseUrl, key, capabilities) {
@@ -161,13 +180,13 @@ export const realWorkerClient: WorkerClient = {
     return body as ClaimedJob;
   },
 
-  async postHeartbeat(baseUrl, key) {
+  async postHeartbeat(baseUrl, key, slots) {
     const { status, body } = await request(
       baseUrl,
       key,
       'POST',
       '/api/v1/workers/heartbeat',
-      {},
+      slots ? { slots } : {},
     );
     throwIfError(status, body, 'worker heartbeat');
   },

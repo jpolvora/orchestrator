@@ -10,6 +10,8 @@ export interface WorkerConfig {
   heartbeatIntervalMs: number;
   capabilities: string[];
   workerKey: string | null;
+  /** Manually configured concurrent-job capacity (WORKER_SLOTS, default 2). */
+  slotsTotal: number;
 }
 
 export const DEFAULT_POLL_INTERVAL_MS = 5000;
@@ -24,6 +26,17 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
     return fallback;
   }
   return value;
+}
+
+function parseCapabilities(raw: string | undefined): string[] {
+  if (!raw || !raw.trim()) {
+    return ['opencode'];
+  }
+  const list = raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : ['opencode'];
 }
 
 /**
@@ -53,7 +66,8 @@ export function resolveWorkerConfig(
       env.WORKER_HEARTBEAT_INTERVAL_MS,
       DEFAULT_HEARTBEAT_INTERVAL_MS,
     ),
-    capabilities: ['opencode'],
+    capabilities: parseCapabilities(env.WORKER_CAPABILITIES),
     workerKey: (env.WORKER_KEY ?? '').trim() || null,
+    slotsTotal: parsePositiveInt(env.WORKER_SLOTS, 2),
   };
 }

@@ -1,14 +1,17 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import WebSocket from 'ws';
 import {
   buildPrompt,
   createRunner,
+  verifySdwSkillsPresent,
   type AgentRunner,
 } from './agent-runner.js';
 import {
   realWorkerClient,
   WorkerApiError,
   type ClaimedJob,
+  type SlotReport,
   type WorkerClient,
 } from './client.js';
 import type { WorkerConfig } from './config.js';
@@ -18,7 +21,7 @@ import { loadIdentity, saveIdentity, type WorkerIdentity } from './identity.js';
 export interface LocalRunRecord {
   dispatchId: string;
   runId: string;
-  status: 'succeeded' | 'failed';
+  status: 'succeeded' | 'failed' | 'cancelled';
   exitCode: number;
   finishedAt: string;
 }
@@ -32,6 +35,8 @@ export interface DaemonOptions {
 const LOG_CHUNK_CHARS = 16000;
 /** AC6: three consecutive heartbeat failures terminate the agent process. */
 const HEARTBEAT_KILL_THRESHOLD = 3;
+/** Delay before retrying a dropped orchestrator WS connection. */
+const WS_RECONNECT_DELAY_MS = 2000;
 
 function logEvent(
   level: 'info' | 'warn' | 'error',
@@ -66,19 +71,34 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+interface ActiveJobEntry {
+  dispatchId: string;
+  runId: string;
+  controller: AbortController;
+  promise: Promise<void>;
+  /** Set when dispatch:cancel arrives over WS for this dispatch. */
+  cancelled: boolean;
+  heartbeatFailures: number;
+}
+
 /**
- * Single-flight worker daemon (AC1-AC7).
- * Poll 5s (bearer + capability) -> claim before execution -> run via
- * AgentRunner -> heartbeat 15s + run:log streaming -> finish with evidence.
- * The server fans heartbeat/log REST calls out over WS to dashboard clients.
+ * Slot-pooled worker daemon (AC1-AC14).
+ * Poll 5s (bearer + capability, only while a slot is free) -> claim before
+ * execution -> run via AgentRunner -> heartbeat 15s (with slots) + run:log
+ * streaming -> finish with evidence. Freed slots claim the next queued
+ * dispatch without a daemon restart. The server fans heartbeat/log REST
+ * calls out over WS to dashboard clients; the worker listens on WS for
+ * dispatch:cancel.
  */
 export class WorkerDaemon {
   /**
-   * v0.0.1 executes one job at a time. This constant is the extension point
-   * for the WORKER_SLOTS pool (task-2) without changing the poll/claim
-   * protocol implemented here.
+   * Concurrent-job capacity, manually sized per host via WORKER_SLOTS
+   * (default 2). Kept as a getter so the poll/claim protocol always
+   * follows the configured slot count.
    */
-  readonly maxConcurrentJobs = 1;
+  get maxConcurrentJobs(): number {
+    return this.config.slotsTotal;
+  }
 
   lastRun: LocalRunRecord | null = null;
   consecutiveHeartbeatFailures = 0;
@@ -89,8 +109,12 @@ export class WorkerDaemon {
   private identity: WorkerIdentity | null = null;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
-  private activeJob: Promise<void> | null = null;
-  private activeAbort: AbortController | null = null;
+  private readonly activeJobs = new Map<string, ActiveJobEntry>();
+  private pollInFlight = false;
+  private ws: WebSocket | null = null;
+  private wsKey: string | null = null;
+  private wsClosed = false;
+  private wsReconnectTimer: NodeJS.Timeout | null = null;
 
   constructor(options: DaemonOptions) {
     this.config = options.config;
@@ -98,17 +122,32 @@ export class WorkerDaemon {
     this.runnerFactory = options.runnerFactory ?? createRunner;
   }
 
+  /** Current slot occupancy for heartbeats, logs, and tests. */
+  slotStatus(): SlotReport {
+    const total = this.config.slotsTotal;
+    const busy = this.activeJobs.size;
+    return { total, busy, available: Math.max(total - busy, 0) };
+  }
+
+  /** Dispatch ids currently owned by this worker (for tests/logs). */
+  activeDispatchIds(): string[] {
+    return [...this.activeJobs.keys()];
+  }
+
   async start(): Promise<void> {
     if (this.running) {
       return;
     }
     this.running = true;
+    this.wsClosed = false;
     await this.ensureIdentity();
+    this.connectWs();
     logEvent('info', 'worker_loop_started', {
       workerName: this.config.workerName,
       workerId: this.identity?.workerId ?? null,
       pollIntervalMs: this.config.pollIntervalMs,
       heartbeatIntervalMs: this.config.heartbeatIntervalMs,
+      slotsTotal: this.config.slotsTotal,
     });
     this.timer = setInterval(() => {
       void this.tick();
@@ -122,10 +161,25 @@ export class WorkerDaemon {
       clearInterval(this.timer);
       this.timer = null;
     }
-    this.activeAbort?.abort();
-    const job = this.activeJob;
-    if (job) {
-      await job.catch(() => {});
+    this.wsClosed = true;
+    if (this.wsReconnectTimer) {
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // Ignore close errors during shutdown.
+      }
+      this.ws = null;
+    }
+    for (const entry of this.activeJobs.values()) {
+      entry.controller.abort();
+    }
+    const jobs = [...this.activeJobs.values()].map((entry) => entry.promise);
+    if (jobs.length > 0) {
+      await Promise.allSettled(jobs);
     }
   }
 
@@ -137,11 +191,21 @@ export class WorkerDaemon {
   private async ensureIdentity(): Promise<void> {
     const fromFile = loadIdentity(this.config.dataDir);
     if (fromFile) {
+      const key = fromFile.workerKey ?? this.config.workerKey;
       this.identity = {
         workerId: fromFile.workerId,
-        workerKey: fromFile.workerKey ?? this.config.workerKey,
+        workerKey: key,
         name: fromFile.name,
       };
+      if (!fromFile.workerKey && this.config.workerKey) {
+        try {
+          saveIdentity(this.config.dataDir, this.identity);
+        } catch (error) {
+          logEvent('warn', 'identity_persist_failed', {
+            message: messageOf(error),
+          });
+        }
+      }
       return;
     }
     try {
@@ -149,6 +213,10 @@ export class WorkerDaemon {
         this.config.orchestratorUrl,
         this.config.workerName,
         this.config.capabilities,
+        {
+          slotsTotal: this.config.slotsTotal,
+          orchestratorUrl: this.config.orchestratorUrl,
+        },
       );
       this.identity = {
         workerId: created.id,
@@ -172,7 +240,7 @@ export class WorkerDaemon {
   }
 
   private async tick(): Promise<void> {
-    if (!this.running || this.activeJob) {
+    if (!this.running || this.pollInFlight) {
       return;
     }
     // Adopt an operator-provided key dropped into identity.json after
@@ -184,6 +252,7 @@ export class WorkerDaemon {
     ) {
       this.identity = refreshed;
       logEvent('info', 'worker_key_loaded', { workerId: refreshed.workerId });
+      this.reconnectWs();
     }
     if (!this.identity?.workerId) {
       await this.ensureIdentity();
@@ -191,20 +260,39 @@ export class WorkerDaemon {
         return;
       }
     }
-    const job = this.pollAndRun().catch((error: unknown) => {
-      logEvent('warn', 'poll_tick_failed', { message: messageOf(error) });
-    });
-    this.activeJob = job;
+    if (this.activeJobs.size >= this.config.slotsTotal) {
+      return;
+    }
+    this.pollInFlight = true;
     try {
-      await job;
-    } finally {
-      if (this.activeJob === job) {
-        this.activeJob = null;
+      for (;;) {
+        if (!this.running) {
+          break;
+        }
+        if (this.activeJobs.size >= this.config.slotsTotal) {
+          break;
+        }
+        let next: { claimed: ClaimedJob; runner: AgentRunner } | null;
+        try {
+          next = await this.pollAndClaimOnce();
+        } catch (error: unknown) {
+          logEvent('warn', 'poll_tick_failed', { message: messageOf(error) });
+          break;
+        }
+        if (!next) {
+          break;
+        }
+        this.launch(next.claimed, next.runner);
       }
+    } finally {
+      this.pollInFlight = false;
     }
   }
 
-  private async pollAndRun(): Promise<void> {
+  private async pollAndClaimOnce(): Promise<{
+    claimed: ClaimedJob;
+    runner: AgentRunner;
+  } | null> {
     const startedAt = Date.now();
     let next;
     try {
@@ -223,28 +311,30 @@ export class WorkerDaemon {
           code: error.code,
           message: error.message,
         });
-        return;
+        return null;
       }
       logEvent('warn', 'poll_failed', { message: messageOf(error) });
-      return;
+      return null;
     }
     if (!next) {
-      return;
+      return null;
     }
     const pollLatencyMs = Date.now() - startedAt;
-    // Resolve the runner BEFORE claim so unknown/missing adapters (and a
-    // missing agent binary) never take work off the queue.
+    // Resolve the runner AND the SDW skills BEFORE claim so unknown/missing
+    // adapters (and a missing agent binary or skill set) never take work
+    // off the queue. Same rule set for every adapter.
     let runner: AgentRunner;
     try {
       runner = this.runnerFactory(next.dispatch.agentType);
       await runner.checkAvailable();
+      verifySdwSkillsPresent();
     } catch (error) {
       logEvent('warn', 'agent_unavailable_before_claim', {
         dispatchId: next.dispatch.id,
         agentType: next.dispatch.agentType,
         message: messageOf(error),
       });
-      return;
+      return null;
     }
     let claimed: ClaimedJob;
     try {
@@ -260,25 +350,54 @@ export class WorkerDaemon {
           dispatchId: next.dispatch.id,
           message: error.message,
         });
-        return;
+        return null;
       }
       logEvent('warn', 'claim_failed', {
         dispatchId: next.dispatch.id,
         message: messageOf(error),
       });
-      return;
+      return null;
     }
     logEvent('info', 'dispatch_claimed', {
       dispatchId: claimed.dispatch.id,
       runId: claimed.run.id,
       pollLatencyMs,
     });
-    await this.executeJob(claimed, runner);
+    return { claimed, runner };
+  }
+
+  /** Register a claimed job in a free slot and run it in the background. */
+  private launch(claimed: ClaimedJob, runner: AgentRunner): void {
+    const controller = new AbortController();
+    const entry: ActiveJobEntry = {
+      dispatchId: claimed.dispatch.id,
+      runId: claimed.run.id,
+      controller,
+      promise: Promise.resolve(),
+      cancelled: false,
+      heartbeatFailures: 0,
+    };
+    const job = this.executeJob(claimed, runner, entry);
+    entry.promise = job;
+    this.activeJobs.set(claimed.dispatch.id, entry);
+    void job
+      .catch(() => {})
+      .finally(() => {
+        this.activeJobs.delete(claimed.dispatch.id);
+        // Report the freed slot, then immediately backfill it with the
+        // next queued dispatch (no daemon restart).
+        void this.syncSlots().finally(() => {
+          if (this.running) {
+            void this.tick();
+          }
+        });
+      });
   }
 
   private async executeJob(
     claimed: ClaimedJob,
     runner: AgentRunner,
+    entry: ActiveJobEntry,
   ): Promise<void> {
     const { dispatch, run, task } = claimed;
     mkdirSync(join(this.config.runsDir, run.id), { recursive: true });
@@ -288,26 +407,27 @@ export class WorkerDaemon {
       specMarkdown: task.specMarkdown,
       agentTemplate: dispatch.agentTemplate,
     });
-    const controller = new AbortController();
-    this.activeAbort = controller;
-    this.consecutiveHeartbeatFailures = 0;
+    const controller = entry.controller;
+    entry.heartbeatFailures = 0;
     let killedByHeartbeat = false;
     const baseUrl = this.config.orchestratorUrl;
     const key = this.effectiveKey();
     const heartbeatTimer = setInterval(() => {
-      void this.client.postHeartbeat(baseUrl, key).then(
+      void this.client.postHeartbeat(baseUrl, key, this.slotStatus()).then(
         () => {
-          this.consecutiveHeartbeatFailures = 0;
+          entry.heartbeatFailures = 0;
+          this.refreshGlobalHeartbeatFailures();
         },
         (error: unknown) => {
-          this.consecutiveHeartbeatFailures += 1;
+          entry.heartbeatFailures += 1;
+          this.refreshGlobalHeartbeatFailures();
           logEvent('warn', 'heartbeat_failed', {
             dispatchId: dispatch.id,
             runId: run.id,
-            consecutiveFailures: this.consecutiveHeartbeatFailures,
+            consecutiveFailures: entry.heartbeatFailures,
             message: messageOf(error),
           });
-          if (this.consecutiveHeartbeatFailures >= HEARTBEAT_KILL_THRESHOLD) {
+          if (entry.heartbeatFailures >= HEARTBEAT_KILL_THRESHOLD) {
             killedByHeartbeat = true;
             logEvent('error', 'heartbeat_kill_switch', {
               dispatchId: dispatch.id,
@@ -342,6 +462,20 @@ export class WorkerDaemon {
     try {
       const result = await runner.run(prompt, workdir, onChunk, controller.signal);
       await logChain;
+      if (entry.cancelled) {
+        this.recordLocal({
+          dispatchId: dispatch.id,
+          runId: run.id,
+          status: 'cancelled',
+          exitCode: result.exitCode,
+        });
+        logEvent('info', 'run_cancelled', {
+          dispatchId: dispatch.id,
+          runId: run.id,
+          exitCode: result.exitCode,
+        });
+        return;
+      }
       if (killedByHeartbeat || controller.signal.aborted) {
         await this.finishFailed(
           claimed,
@@ -376,6 +510,20 @@ export class WorkerDaemon {
       });
     } catch (error) {
       await logChain;
+      if (entry.cancelled) {
+        this.recordLocal({
+          dispatchId: dispatch.id,
+          runId: run.id,
+          status: 'cancelled',
+          exitCode: 1,
+        });
+        logEvent('info', 'run_cancelled', {
+          dispatchId: dispatch.id,
+          runId: run.id,
+          exitCode: 1,
+        });
+        return;
+      }
       if (killedByHeartbeat || controller.signal.aborted) {
         await this.finishFailed(
           claimed,
@@ -394,10 +542,36 @@ export class WorkerDaemon {
       );
     } finally {
       clearInterval(heartbeatTimer);
-      if (this.activeAbort === controller) {
-        this.activeAbort = null;
+    }
+  }
+
+  /** Best-effort slot sync so the orchestrator sees freed capacity at once. */
+  private async syncSlots(): Promise<void> {
+    if (!this.identity?.workerId || !this.effectiveKey()) {
+      return;
+    }
+    try {
+      await this.client.postHeartbeat(
+        this.config.orchestratorUrl,
+        this.effectiveKey(),
+        this.slotStatus(),
+      );
+    } catch (error) {
+      logEvent('warn', 'slots_sync_failed', {
+        message: messageOf(error),
+        slots: this.slotStatus(),
+      });
+    }
+  }
+
+  private refreshGlobalHeartbeatFailures(): void {
+    let peak = 0;
+    for (const entry of this.activeJobs.values()) {
+      if (entry.heartbeatFailures > peak) {
+        peak = entry.heartbeatFailures;
       }
     }
+    this.consecutiveHeartbeatFailures = peak;
   }
 
   private async finishFailed(
@@ -449,5 +623,118 @@ export class WorkerDaemon {
         message: messageOf(error),
       });
     }
+  }
+
+  // ---- dispatch:cancel over WS (AC14) ----
+
+  private connectWs(): void {
+    if (!this.running || this.wsClosed) {
+      return;
+    }
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN ||
+        this.ws.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+    const key = this.effectiveKey();
+    const wsBase = this.config.orchestratorUrl
+      .replace(/\/+$/, '')
+      .replace(/^http(s?):/, 'ws$1:');
+    const url = key
+      ? `${wsBase}/ws?token=${encodeURIComponent(key)}`
+      : `${wsBase}/ws`;
+    this.wsKey = key;
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(url);
+    } catch (error) {
+      logEvent('warn', 'worker_ws_connect_failed', {
+        message: messageOf(error),
+      });
+      this.scheduleWsReconnect();
+      return;
+    }
+    this.ws = socket;
+    socket.on('open', () => {
+      logEvent('info', 'worker_ws_connected', {
+        workerId: this.identity?.workerId ?? null,
+      });
+    });
+    socket.on('message', (raw) => {
+      this.handleWsMessage(raw);
+    });
+    socket.on('close', () => {
+      if (this.ws === socket) {
+        this.ws = null;
+      }
+      this.scheduleWsReconnect();
+    });
+    socket.on('error', () => {
+      try {
+        socket.close();
+      } catch {
+        // The close handler schedules the reconnect.
+      }
+    });
+  }
+
+  private reconnectWs(): void {
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // Ignore; connectWs opens a fresh socket.
+      }
+      this.ws = null;
+    }
+    this.connectWs();
+  }
+
+  private scheduleWsReconnect(): void {
+    if (!this.running || this.wsClosed || this.wsReconnectTimer) {
+      return;
+    }
+    this.wsReconnectTimer = setTimeout(() => {
+      this.wsReconnectTimer = null;
+      this.connectWs();
+    }, WS_RECONNECT_DELAY_MS);
+    this.wsReconnectTimer.unref?.();
+  }
+
+  private handleWsMessage(raw: unknown): void {
+    let event: { type?: unknown; payload?: Record<string, unknown> | null };
+    try {
+      event = JSON.parse(String(raw)) as {
+        type?: unknown;
+        payload?: Record<string, unknown> | null;
+      };
+    } catch {
+      return;
+    }
+    if (event.type !== 'dispatch:cancel') {
+      return;
+    }
+    const payload = event.payload ?? {};
+    const nested = payload['dispatch'];
+    const dispatchId =
+      payload['dispatchId'] ??
+      (typeof nested === 'object' && nested !== null
+        ? (nested as Record<string, unknown>)['id']
+        : undefined);
+    if (typeof dispatchId !== 'string' || !dispatchId) {
+      return;
+    }
+    const entry = this.activeJobs.get(dispatchId);
+    if (!entry || entry.cancelled) {
+      return;
+    }
+    entry.cancelled = true;
+    logEvent('info', 'dispatch_cancel_received', {
+      dispatchId,
+      runId: entry.runId,
+    });
+    entry.controller.abort();
   }
 }
