@@ -74,6 +74,14 @@ export interface Run {
   updatedAt: string;
 }
 
+/** One streamed chunk of run output, owned by the orchestrator. */
+export interface RunLog {
+  id: string;
+  runId: string;
+  chunk: string;
+  createdAt: string;
+}
+
 /** Evidence v0.0.1 schema from the 00001 specification. */
 export interface Evidence {
   summary: string;

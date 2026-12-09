@@ -64,9 +64,17 @@ CREATE TABLE IF NOT EXISTS runs (
   updatedAt TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS run_logs (
+  id TEXT PRIMARY KEY,
+  runId TEXT NOT NULL REFERENCES runs(id),
+  chunk TEXT NOT NULL,
+  createdAt TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_projectId ON tasks(projectId);
 CREATE INDEX IF NOT EXISTS idx_dispatches_status_createdAt ON dispatches(status, createdAt);
 CREATE INDEX IF NOT EXISTS idx_runs_dispatchId ON runs(dispatchId);
+CREATE INDEX IF NOT EXISTS idx_run_logs_runId_createdAt ON run_logs(runId, createdAt);
 `;
 
 /**

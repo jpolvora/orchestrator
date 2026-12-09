@@ -1,4 +1,4 @@
-import type { Server } from 'node:http';
+import type { IncomingMessage, Server } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 
 export interface EventHub {
@@ -8,9 +8,30 @@ export interface EventHub {
   close(callback?: () => void): void;
 }
 
+export interface EventHubOptions {
+  /** Reject WS upgrades when this returns false (invalid credentials). */
+  authorize?: (req: IncomingMessage) => boolean;
+}
+
 /** Attach the WS hub for `/ws` to an HTTP server and fan out JSON events. */
-export function createEventHub(server: Server): EventHub {
-  const wss = new WebSocketServer({ server, path: '/ws' });
+export function createEventHub(
+  server: Server,
+  options: EventHubOptions = {},
+): EventHub {
+  const authorize = options.authorize;
+  const wss = new WebSocketServer({
+    server,
+    path: '/ws',
+    verifyClient: authorize
+      ? (info, callback) => {
+          if (authorize(info.req)) {
+            callback(true);
+          } else {
+            callback(false, 401, 'Unauthorized');
+          }
+        }
+      : undefined,
+  });
   const counts: Record<string, number> = {};
 
   return {

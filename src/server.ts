@@ -6,12 +6,19 @@ import {
   type ServerResponse,
 } from 'node:http';
 import type Database from 'better-sqlite3';
+import {
+  createAuth,
+  generateWorkerKey,
+  hashWorkerKey,
+  type AuthService,
+} from './auth.js';
 import { createEventHub, type EventHub } from './events.js';
 import type {
   Dispatch,
   Evidence,
   Project,
   Run,
+  RunLog,
   Task,
   WorkerRecord,
 } from './types.js';
@@ -34,13 +41,23 @@ export interface OrchestratorServer {
   hub: EventHub;
 }
 
+export interface OrchestratorOptions {
+  /** Maintainer password from `ORCHESTRATOR_ADMIN_PASSWORD`; auth is disabled when omitted. */
+  adminPassword?: string;
+  sessionTtlMs?: number;
+}
+
 export function createOrchestratorServer(
   db: Database.Database,
+  options: OrchestratorOptions = {},
 ): OrchestratorServer {
+  const auth = createAuth(options);
   const httpServer = createServer();
-  const hub = createEventHub(httpServer);
+  const hub = createEventHub(httpServer, {
+    authorize: auth.enabled ? (req) => auth.isWsAuthorized(db, req) : undefined,
+  });
   httpServer.on('request', (req, res) => {
-    void handleRequest(db, hub, req, res);
+    void handleRequest(db, hub, auth, req, res);
   });
   return { httpServer, hub };
 }
@@ -48,11 +65,12 @@ export function createOrchestratorServer(
 async function handleRequest(
   db: Database.Database,
   hub: EventHub,
+  auth: AuthService,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
   try {
-    await route(db, hub, req, res);
+    await route(db, hub, auth, req, res);
   } catch (error) {
     if (error instanceof HttpError) {
       json(res, error.status, {
@@ -79,6 +97,7 @@ async function handleRequest(
 async function route(
   db: Database.Database,
   hub: EventHub,
+  auth: AuthService,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
@@ -87,39 +106,304 @@ async function route(
   const method = req.method ?? 'GET';
 
   if (method === 'GET' && path === '/api/v1/health') {
-    json(res, 200, { status: 'ok', wsEventCounts: hub.counts });
+    json(res, 200, {
+      status: 'ok',
+      authEnabled: auth.enabled,
+      wsEventCounts: hub.counts,
+    });
+    return;
+  }
+  if (method === 'POST' && path === '/api/v1/auth/login') {
+    await login(auth, req, res);
+    return;
+  }
+  if (method === 'POST' && path === '/api/v1/auth/logout') {
+    auth.logout(req);
+    res.setHeader('set-cookie', auth.clearedSessionCookie());
+    json(res, 200, { authenticated: false });
+    return;
+  }
+  if (method === 'GET' && path === '/api/v1/auth/session') {
+    requireMaintainer(auth, req);
+    json(res, 200, { authenticated: true, authEnabled: auth.enabled });
+    return;
+  }
+  if (method === 'POST' && path === '/api/v1/workers/subscribe') {
+    await subscribeWorker(db, req, res);
+    return;
+  }
+  if (method === 'POST' && path === '/api/v1/workers/heartbeat') {
+    const worker = requireWorker(auth, db, req);
+    heartbeatWorker(db, hub, res, worker);
+    return;
+  }
+  const approve = /^\/api\/v1\/workers\/([^/]+)\/approve$/.exec(path);
+  if (method === 'POST' && approve) {
+    requireMaintainer(auth, req);
+    approveWorker(db, res, decodeURIComponent(approve[1]!));
+    return;
+  }
+  const deny = /^\/api\/v1\/workers\/([^/]+)\/deny$/.exec(path);
+  if (method === 'POST' && deny) {
+    requireMaintainer(auth, req);
+    denyWorker(db, res, decodeURIComponent(deny[1]!));
     return;
   }
   if (method === 'POST' && path === '/api/v1/projects') {
+    requireMaintainer(auth, req);
     await createProject(db, req, res);
     return;
   }
   const projectTasks = /^\/api\/v1\/projects\/([^/]+)\/tasks$/.exec(path);
   if (method === 'POST' && projectTasks) {
+    requireMaintainer(auth, req);
     await createTask(db, req, res, decodeURIComponent(projectTasks[1]!));
     return;
   }
   const taskDispatch = /^\/api\/v1\/tasks\/([^/]+)\/dispatch$/.exec(path);
   if (method === 'POST' && taskDispatch) {
+    requireMaintainer(auth, req);
     await dispatchTask(db, hub, req, res, decodeURIComponent(taskDispatch[1]!));
     return;
   }
   if (method === 'GET' && path === '/api/v1/dispatches/next') {
+    requireWorker(auth, db, req);
     nextDispatch(db, res, url.searchParams.get('capabilities'));
     return;
   }
   const claim = /^\/api\/v1\/dispatches\/([^/]+)\/claim$/.exec(path);
   if (method === 'POST' && claim) {
-    await claimDispatch(db, req, res, decodeURIComponent(claim[1]!));
+    const worker = requireWorker(auth, db, req);
+    await claimDispatch(
+      db,
+      hub,
+      req,
+      res,
+      decodeURIComponent(claim[1]!),
+      worker,
+    );
     return;
   }
   const finish = /^\/api\/v1\/dispatches\/([^/]+)\/finish$/.exec(path);
   if (method === 'POST' && finish) {
-    await finishDispatch(db, req, res, decodeURIComponent(finish[1]!));
+    const worker = requireWorker(auth, db, req);
+    await finishDispatch(
+      db,
+      hub,
+      req,
+      res,
+      decodeURIComponent(finish[1]!),
+      worker,
+    );
+    return;
+  }
+  const runLogs = /^\/api\/v1\/runs\/([^/]+)\/logs$/.exec(path);
+  if (method === 'POST' && runLogs) {
+    const worker = requireWorker(auth, db, req);
+    await appendRunLog(
+      db,
+      hub,
+      req,
+      res,
+      decodeURIComponent(runLogs[1]!),
+      worker,
+    );
+    return;
+  }
+  if (method === 'GET' && runLogs) {
+    const actor = requireMaintainerOrWorker(auth, db, req);
+    getRunLogs(db, res, decodeURIComponent(runLogs[1]!), actor);
     return;
   }
 
   json(res, 404, { error: 'not_found', message: 'Route not found' });
+}
+
+type Actor = { kind: 'maintainer' } | { kind: 'worker'; worker: WorkerRecord };
+
+function requireMaintainer(auth: AuthService, req: IncomingMessage): void {
+  if (!auth.enabled) {
+    return;
+  }
+  if (!auth.hasSession(req)) {
+    throw new HttpError(401, 'unauthenticated', 'Maintainer session required');
+  }
+}
+
+function requireWorker(
+  auth: AuthService,
+  db: Database.Database,
+  req: IncomingMessage,
+): WorkerRecord | null {
+  if (!auth.enabled) {
+    return null;
+  }
+  const worker = auth.workerFromRequest(db, req);
+  if (!worker) {
+    throw new HttpError(401, 'unauthenticated', 'Valid worker key required');
+  }
+  if (worker.status !== 'approved') {
+    throw new HttpError(
+      403,
+      'worker_not_approved',
+      `Worker ${worker.id} is ${worker.status}`,
+      { workerId: worker.id, status: worker.status },
+    );
+  }
+  return worker;
+}
+
+function requireMaintainerOrWorker(
+  auth: AuthService,
+  db: Database.Database,
+  req: IncomingMessage,
+): Actor {
+  if (!auth.enabled || auth.hasSession(req)) {
+    return { kind: 'maintainer' };
+  }
+  const worker = auth.workerFromRequest(db, req);
+  if (!worker || worker.status !== 'approved') {
+    throw new HttpError(
+      401,
+      'unauthenticated',
+      'Maintainer session or worker key required',
+    );
+  }
+  return { kind: 'worker', worker };
+}
+
+async function login(
+  auth: AuthService,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  if (!auth.enabled) {
+    throw new HttpError(
+      400,
+      'auth_disabled',
+      'ORCHESTRATOR_ADMIN_PASSWORD is not configured',
+    );
+  }
+  const body = await readJsonBody(req);
+  const password = requireString(body, 'password');
+  const session = auth.login(password);
+  if (!session) {
+    throw new HttpError(401, 'invalid_credentials', 'Invalid maintainer password');
+  }
+  res.setHeader('set-cookie', auth.sessionCookie(session.token));
+  json(res, 200, {
+    authenticated: true,
+    token: session.token,
+    expiresAt: session.expiresAt,
+  });
+}
+
+async function subscribeWorker(
+  db: Database.Database,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const body = await readJsonBody(req);
+  const name = requireString(body, 'name');
+  const capabilities = optionalStringArray(body, 'capabilities');
+  const orchestratorUrl = optionalString(body, 'orchestratorUrl');
+  const id = randomUUID();
+  const ts = now();
+  db.prepare(
+    `INSERT INTO workers
+       (id, name, status, keyHash, capabilities, orchestratorUrl, createdAt, updatedAt)
+     VALUES (?, ?, 'pending', NULL, ?, ?, ?, ?)`,
+  ).run(id, name, JSON.stringify(capabilities), orchestratorUrl, ts, ts);
+  json(res, 201, workerView(getWorker(db, id)!));
+}
+
+function approveWorker(
+  db: Database.Database,
+  res: ServerResponse,
+  workerId: string,
+): void {
+  const existing = getWorker(db, workerId);
+  if (!existing) {
+    throw new HttpError(404, 'worker_not_found', `Worker ${workerId} not found`);
+  }
+  if (existing.status !== 'pending') {
+    throw new HttpError(
+      409,
+      'worker_not_pending',
+      `Worker ${workerId} is already ${existing.status}`,
+      { workerId, status: existing.status },
+    );
+  }
+  const key = generateWorkerKey();
+  const ts = now();
+  const result = db
+    .prepare(
+      `UPDATE workers
+       SET status = 'approved', keyHash = ?, approvedAt = ?, updatedAt = ?
+       WHERE id = ? AND status = 'pending'`,
+    )
+    .run(hashWorkerKey(key), ts, ts, workerId);
+  if (result.changes === 0) {
+    throw new HttpError(
+      409,
+      'worker_not_pending',
+      `Worker ${workerId} is no longer pending`,
+      { workerId },
+    );
+  }
+  json(res, 200, {
+    worker: workerView(getWorker(db, workerId)!),
+    key,
+  });
+}
+
+function denyWorker(
+  db: Database.Database,
+  res: ServerResponse,
+  workerId: string,
+): void {
+  const existing = getWorker(db, workerId);
+  if (!existing) {
+    throw new HttpError(404, 'worker_not_found', `Worker ${workerId} not found`);
+  }
+  if (existing.status !== 'pending') {
+    throw new HttpError(
+      409,
+      'worker_not_pending',
+      `Worker ${workerId} is already ${existing.status}`,
+      { workerId, status: existing.status },
+    );
+  }
+  const ts = now();
+  db.prepare(
+    "UPDATE workers SET status = 'denied', updatedAt = ? WHERE id = ?",
+  ).run(ts, workerId);
+  json(res, 200, { worker: workerView(getWorker(db, workerId)!) });
+}
+
+function heartbeatWorker(
+  db: Database.Database,
+  hub: EventHub,
+  res: ServerResponse,
+  worker: WorkerRecord | null,
+): void {
+  if (!worker) {
+    throw new HttpError(
+      401,
+      'unauthenticated',
+      'Heartbeat requires an issued worker key',
+    );
+  }
+  const ts = now();
+  db.prepare(
+    'UPDATE workers SET lastHeartbeat = ?, updatedAt = ? WHERE id = ?',
+  ).run(ts, ts, worker.id);
+  hub.broadcast('worker:heartbeat', {
+    workerId: worker.id,
+    name: worker.name,
+    lastHeartbeat: ts,
+  });
+  json(res, 200, workerView(getWorker(db, worker.id)!));
 }
 
 async function createProject(
@@ -257,15 +541,18 @@ function nextDispatch(
 
 async function claimDispatch(
   db: Database.Database,
+  hub: EventHub,
   req: IncomingMessage,
   res: ServerResponse,
   dispatchId: string,
+  authWorker: WorkerRecord | null,
 ): Promise<void> {
   const body = await readJsonBody(req);
-  const workerId = optionalString(body, 'workerId');
-  if (workerId && !getWorker(db, workerId)) {
-    throw new HttpError(400, 'worker_not_found', `Worker ${workerId} not found`);
+  const bodyWorkerId = optionalString(body, 'workerId');
+  if (!authWorker && bodyWorkerId && !getWorker(db, bodyWorkerId)) {
+    throw new HttpError(400, 'worker_not_found', `Worker ${bodyWorkerId} not found`);
   }
+  const workerId = authWorker?.id ?? bodyWorkerId;
 
   const ts = now();
   const claimed = db.transaction((): { dispatch: Dispatch; run: Run } | null => {
@@ -307,6 +594,11 @@ async function claimDispatch(
       { dispatchId, status: existing.status },
     );
   }
+  hub.broadcast('run:status', {
+    dispatch: claimed.dispatch,
+    run: serializeRun(claimed.run),
+    taskId: claimed.dispatch.taskId,
+  });
   json(res, 200, {
     dispatch: claimed.dispatch,
     run: claimed.run,
@@ -316,9 +608,11 @@ async function claimDispatch(
 
 async function finishDispatch(
   db: Database.Database,
+  hub: EventHub,
   req: IncomingMessage,
   res: ServerResponse,
   dispatchId: string,
+  authWorker: WorkerRecord | null,
 ): Promise<void> {
   const body = await readJsonBody(req);
   const validation = validateEvidence(body);
@@ -350,6 +644,14 @@ async function finishDispatch(
       'dispatch_already_finished',
       `Dispatch ${dispatchId} is already ${existing.status}`,
       { dispatchId, status: existing.status },
+    );
+  }
+  if (authWorker && existing.workerId && existing.workerId !== authWorker.id) {
+    throw new HttpError(
+      403,
+      'worker_mismatch',
+      `Dispatch ${dispatchId} belongs to worker ${existing.workerId}`,
+      { dispatchId, workerId: existing.workerId },
     );
   }
 
@@ -408,11 +710,91 @@ async function finishDispatch(
     return current;
   })();
 
+  const dispatch = getDispatch(db, dispatchId)!;
+  hub.broadcast('run:status', {
+    dispatch,
+    run: serializeRun(run),
+    taskId: existing.taskId,
+  });
   json(res, 200, {
-    dispatch: getDispatch(db, dispatchId),
+    dispatch,
     task: getTask(db, existing.taskId),
     run: serializeRun(run),
   });
+}
+
+async function appendRunLog(
+  db: Database.Database,
+  hub: EventHub,
+  req: IncomingMessage,
+  res: ServerResponse,
+  runId: string,
+  authWorker: WorkerRecord | null,
+): Promise<void> {
+  const run = getRun(db, runId);
+  if (!run) {
+    throw new HttpError(404, 'run_not_found', `Run ${runId} not found`);
+  }
+  if (authWorker) {
+    const dispatch = getDispatch(db, run.dispatchId);
+    if (!dispatch || dispatch.workerId !== authWorker.id) {
+      throw new HttpError(
+        403,
+        'worker_mismatch',
+        `Run ${runId} belongs to another worker`,
+        { runId, workerId: dispatch?.workerId ?? null },
+      );
+    }
+  }
+  const body = await readJsonBody(req);
+  const chunk = body.chunk;
+  if (typeof chunk !== 'string' || chunk.length === 0) {
+    throw new HttpError(
+      400,
+      'validation_failed',
+      '"chunk" must be a non-empty string',
+    );
+  }
+  const id = randomUUID();
+  const ts = now();
+  db.prepare(
+    'INSERT INTO run_logs (id, runId, chunk, createdAt) VALUES (?, ?, ?, ?)',
+  ).run(id, runId, chunk, ts);
+  const entry: RunLog = { id, runId, chunk, createdAt: ts };
+  hub.broadcast('run:log', {
+    ...entry,
+    dispatchId: run.dispatchId,
+  });
+  json(res, 201, entry);
+}
+
+function getRunLogs(
+  db: Database.Database,
+  res: ServerResponse,
+  runId: string,
+  actor: Actor,
+): void {
+  const run = getRun(db, runId);
+  if (!run) {
+    throw new HttpError(404, 'run_not_found', `Run ${runId} not found`);
+  }
+  if (actor.kind === 'worker') {
+    const dispatch = getDispatch(db, run.dispatchId);
+    if (!dispatch || dispatch.workerId !== actor.worker.id) {
+      throw new HttpError(
+        403,
+        'worker_mismatch',
+        `Run ${runId} belongs to another worker`,
+        { runId },
+      );
+    }
+  }
+  const logs = db
+    .prepare(
+      'SELECT * FROM run_logs WHERE runId = ? ORDER BY createdAt ASC, rowid ASC',
+    )
+    .all(runId) as RunLog[];
+  json(res, 200, { run: serializeRun(run), logs });
 }
 
 function validateEvidence(input: Record<string, unknown>): {
@@ -498,6 +880,48 @@ function optionalString(
     throw new HttpError(400, 'validation_failed', `"${field}" must be a string`);
   }
   return value;
+}
+
+function optionalStringArray(
+  body: Record<string, unknown>,
+  field: string,
+): string[] {
+  const value = body[field];
+  if (value === undefined || value === null) {
+    return [];
+  }
+  if (typeof value === 'string') {
+    return value
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+  }
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
+    throw new HttpError(
+      400,
+      'validation_failed',
+      `"${field}" must be a string or array of strings`,
+    );
+  }
+  return value.map((entry) => entry.trim()).filter(Boolean);
+}
+
+function workerView(worker: WorkerRecord): Omit<WorkerRecord, 'keyHash' | 'capabilities'> & {
+  capabilities: string[];
+} {
+  const { keyHash: _keyHash, capabilities, ...rest } = worker;
+  let parsed: unknown = [];
+  try {
+    parsed = JSON.parse(capabilities);
+  } catch {
+    parsed = [];
+  }
+  return {
+    ...rest,
+    capabilities: Array.isArray(parsed)
+      ? parsed.filter((entry): entry is string => typeof entry === 'string')
+      : [],
+  };
 }
 
 function serializeRun(
