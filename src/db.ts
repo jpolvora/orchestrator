@@ -1,0 +1,85 @@
+import Database from 'better-sqlite3';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  repoUrl TEXT,
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  projectId TEXT NOT NULL REFERENCES projects(id),
+  title TEXT NOT NULL,
+  specMarkdown TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'backlog'
+    CHECK (status IN ('backlog', 'ready', 'dispatched', 'running', 'done', 'failed')),
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'approved', 'denied')),
+  keyHash TEXT,
+  capabilities TEXT NOT NULL DEFAULT '[]',
+  orchestratorUrl TEXT,
+  lastHeartbeat TEXT,
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL,
+  approvedAt TEXT
+);
+
+CREATE TABLE IF NOT EXISTS dispatches (
+  id TEXT PRIMARY KEY,
+  taskId TEXT NOT NULL REFERENCES tasks(id),
+  workerId TEXT REFERENCES workers(id),
+  status TEXT NOT NULL DEFAULT 'queued'
+    CHECK (status IN ('queued', 'claimed', 'running', 'succeeded', 'failed')),
+  agentType TEXT NOT NULL DEFAULT 'opencode',
+  agentTemplate TEXT,
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL,
+  claimedAt TEXT,
+  finishedAt TEXT
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY,
+  dispatchId TEXT NOT NULL REFERENCES dispatches(id),
+  taskId TEXT NOT NULL REFERENCES tasks(id),
+  status TEXT NOT NULL DEFAULT 'running'
+    CHECK (status IN ('running', 'succeeded', 'failed')),
+  evidenceJson TEXT,
+  exitCode INTEGER,
+  startedAt TEXT NOT NULL,
+  finishedAt TEXT,
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_projectId ON tasks(projectId);
+CREATE INDEX IF NOT EXISTS idx_dispatches_status_createdAt ON dispatches(status, createdAt);
+CREATE INDEX IF NOT EXISTS idx_runs_dispatchId ON runs(dispatchId);
+`;
+
+/**
+ * Open (creating when missing) the orchestrator SQLite database.
+ * Foreign-key enforcement and WAL are enabled per connection.
+ */
+export function openDatabase(filename: string): Database.Database {
+  if (filename !== ':memory:') {
+    mkdirSync(dirname(filename), { recursive: true });
+  }
+  const db = new Database(filename);
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  db.exec(SCHEMA);
+  return db;
+}

@@ -1,0 +1,26 @@
+{
+  "name": "orchestrator",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Homelab spec-driven agent orchestrator",
+  "type": "module",
+  "main": "dist/index.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test --test-timeout=60000 test/",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.6.11",
+    "@types/ws": "^8.18.2",
+    "typescript": "^5.9.3"
+  }
+}
