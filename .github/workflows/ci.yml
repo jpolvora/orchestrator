@@ -3,7 +3,8 @@ name: CI
 # Lightweight gate for pull requests into `master`/`main`.
 #
 # CI validates the SDW workspace: every `.sdw/specs/*.md` must pass authoring
-# validation and the workspace health check must pass. The runtime source has
+# validation, the workspace health check must pass, and the workspace
+# configuration check (`sdw-config check`) must pass. The runtime source has
 # landed (`src/`, `test/`), so the `test` job also runs `npm ci`,
 # `npm run build`, and `npm test` after the spec gate — keep this spec gate
 # as the first step.
@@ -46,6 +47,11 @@ jobs:
 
       - name: Workspace health check
         run: node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check
+
+      - name: SDW configuration check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .agents/skills/sdw-config/scripts/sdw_config.cjs check
 
       - name: Install dependencies
         run: npm ci

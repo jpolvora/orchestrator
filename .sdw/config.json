@@ -79,11 +79,8 @@
   "reviewFixCommand": "",
   "maxPreemptions": 3,
   "retro": {
-    "enabled": false,
-    "followUp": "none",
-    "candidateMode": "none",
-    "candidateModel": null,
-    "candidateEffort": null,
+    "enabled": true,
+    "followUp": "record",
     "transcripts": []
   },
   "memory": {
@@ -101,15 +98,37 @@
     }
   },
   "llmConfig": {
-    "orch": "current",
-    "implement": "current",
-    "test": "current",
-    "judge": "current",
-    "reviewer": "current",
-    "fixer": "current",
-    "ship": "current",
-    "retro": "current",
-    "refine": "current"
+    "orch": "opencode-go/deepseek-v4.1-flash",
+    "implement": {
+      "model": "opencode-go/muse-spark-1.3-contributor",
+      "effort": "high"
+    },
+    "test": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "effort": "low"
+    },
+    "judge": "opencode-go/deepseek-v4.1-flash",
+    "reviewer": "opencode-go/beam-contributor",
+    "fixer": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "effort": "high"
+    },
+    "ship": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "effort": "low"
+    },
+    "retro": {
+      "model": "opencode-go/muse-spark-1.3-contributor",
+      "effort": "high"
+    },
+    "refine": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "effort": "high"
+    }
   },
-  "availableModels": []
+  "availableModels": [
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/muse-spark-1.3-contributor",
+    "opencode-go/beam-contributor"
+  ]
 }

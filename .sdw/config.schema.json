@@ -121,16 +121,42 @@
       },
       "additionalProperties": false
     },
+    "retro": {
+      "type": "object",
+      "description": "Automatic retrospective after a run reaches completed (spec 00045).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, sdw-run runs sdw-retro for the completed run and records the outcome in state.retro. When false or absent, it prints the advisory retro command only."
+        },
+        "followUp": {
+          "type": "string",
+          "enum": [
+            "queue",
+            "record",
+            "none"
+          ],
+          "default": "queue",
+          "description": "sdw-batch policy for the retrospective candidates of a completed item: queue (create draft specs for critical/high candidates and append them to the batch queue), record (write .sdw/state/batch-{batchId}.followups.md and create nothing), or none (read no report). Follow-up items (followUpDepth 1) still record their candidate summary but never queue more specifications."
+        },
+        "transcripts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Explicit transcript files the retrospective scans line by line for sdw-run command signatures. Supports the {projectRoot} token; project-relative paths stay inside the project root. Empty by default: transcripts are never discovered."
+        }
+      },
+      "additionalProperties": false
+    },
     "codeReview": {
       "type": "object",
       "properties": {
         "mode": {
           "type": "string",
-          "enum": [
-            "subagent",
-            "cli",
-            "command"
-          ],
+          "enum": ["subagent", "cli", "command"],
           "default": "subagent",
           "description": "Execution mode for Step 7 code review: subagent (default), cli, or command."
         },
@@ -141,26 +167,17 @@
           "description": "Maximum number of review-and-fix iterations."
         },
         "command": {
-          "type": [
-            "string",
-            "null"
-          ],
+          "type": ["string", "null"],
           "default": null,
           "description": "Custom command to execute when codeReview.mode is 'command'."
         },
         "model": {
-          "type": [
-            "string",
-            "null"
-          ],
+          "type": ["string", "null"],
           "default": null,
           "description": "Optional model override for reviewer subagent."
         },
         "effort": {
-          "type": [
-            "string",
-            "null"
-          ],
+          "type": ["string", "null"],
           "default": null,
           "description": "Optional reasoning effort hint for reviewer subagent."
         }
@@ -213,7 +230,7 @@
     },
     "useWorktrees": {
       "type": "boolean",
-      "description": "Enable per-task isolated git worktrees under .sdw/worktrees/{runId}/ for implementation.mode: command.",
+      "description": "Enable per-task isolated git worktrees for dispatched subagents under .sdw/worktrees/{runId}/.",
       "default": false
     },
     "useFeatureBranches": {
@@ -357,16 +374,16 @@
             "string",
             "null"
           ],
-          "default": "npm run build",
-          "description": "Command executed for build verification gate."
+          "default": null,
+          "description": "Command executed for build verification gate. null keeps the gate disabled until requiredBuild or an explicit command is configured."
         },
         "testCommand": {
           "type": [
             "string",
             "null"
           ],
-          "default": "npm test",
-          "description": "Command executed for test verification gate."
+          "default": null,
+          "description": "Command executed for test verification gate. null keeps the gate disabled until runAllTests or an explicit command is configured."
         },
         "timeoutMs": {
           "type": "integer",
@@ -404,7 +421,7 @@
         "off"
       ],
       "default": "block",
-      "description": "Pre-PR discovered prepare obligations enforcement mode: block (default), warn, or off."
+      "description": "Controls the pre-PR discovery scan of repo-root AGENTS.md, CONTRIBUTING.md, RELEASE.md, and PUBLISH.md plus prePrInstructions: block refuses the push and pull request until --ack-prepare is supplied, warn prints the discovered obligations and continues, off skips the scan. Absent resolves to block."
     },
     "reviewFixCommand": {
       "type": "string",
@@ -416,64 +433,6 @@
       "minimum": 0,
       "description": "Maximum concurrent-push adaptation budget for post-PR review convergence before draining rounds.",
       "default": 3
-    },
-    "retro": {
-      "type": "object",
-      "description": "Configuration for post-delivery retrospective analysis and learning loop.",
-      "properties": {
-        "enabled": {
-          "type": "boolean",
-          "default": false,
-          "description": "When true, sdw-run runs sdw-retro for the completed run and records the outcome in state.retro. When false or absent, it prints the advisory retro command only."
-        },
-        "followUp": {
-          "type": "string",
-          "enum": [
-            "queue",
-            "record",
-            "none"
-          ],
-          "default": "queue",
-          "description": "sdw-batch policy for the retrospective candidates of a completed item: queue (create draft specs for critical/high candidates and append them to the batch queue), record (write followups markdown and create nothing), or none."
-        },
-        "candidateMode": {
-          "type": "string",
-          "enum": [
-            "subagent",
-            "command",
-            "none"
-          ],
-          "default": "none"
-        },
-        "candidateModel": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "candidateEffort": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "enum": [
-            "low",
-            "medium",
-            "high",
-            null
-          ],
-          "default": null
-        },
-        "transcripts": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": []
-        }
-      },
-      "additionalProperties": false
     },
     "memory": {
       "type": "object",
@@ -545,6 +504,15 @@
         }
       },
       "additionalProperties": false
+    },
+    "availableModels": {
+      "type": "array",
+      "description": "Canonical model IDs used as the catalog for sdw-config check when --models is absent. Entries are matched exactly against llmConfig roles and the ID-valued legacy keys.",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": []
     },
     "llmConfig": {
       "type": "object",
