@@ -79,11 +79,8 @@
   "reviewFixCommand": "",
   "maxPreemptions": 3,
   "retro": {
-    "enabled": false,
+    "enabled": true,
     "followUp": "none",
-    "candidateMode": "none",
-    "candidateModel": null,
-    "candidateEffort": null,
     "transcripts": []
   },
   "memory": {
