@@ -73,7 +73,9 @@ npm ci && npm run build && npm test
 3. Slice one feature per spec (<15 ACs, EARS format). Cross-reference siblings in `Notes`.
 4. `sdw-spec validate` must PASS before `awaiting-approval`. Only maintainer moves to `ready-to-implement`.
 5. No code without explicit `implement <spec>` order (per `sdw-rules`).
-6. After every delivery, update docs per §9 in the same PR.
+6. Defect specifications are created with `node .agents/skills/sdw-spec/scripts/sdw_spec.cjs new "<requirements>" --type bugfix`.
+7. Imported tracker issues use `sdw-spec import` and keep their provider coordinates so the delivered PR closes the source issue.
+8. After every delivery, update docs per §9 in the same PR.
 
 ## 5. Repo conventions (v0.0.1)
 
@@ -129,7 +131,8 @@ Real values live in local `.env` / systemd environment only (see `.env.example` 
   `.github/agentic-code-reviewers-prompt.md`), publishes threads, fails while any
   thread is unresolved. Draft PRs skipped. Based on `wzp`.
 - `.github/workflows/ci.yml` (job `test`): validates every `.sdw/specs/0*.md` +
-  `sdw-doctor`, then runs `npm ci`, `npm run build`, and `npm test` (runtime source landed in `src/` + `test/`).
+  `sdw-doctor` + the workspace configuration check (`sdw-config check`), then runs
+  `npm ci`, `npm run build`, and `npm test` (runtime source landed in `src/` + `test/`).
 - Config: `ORCH_CODE_REVIEW_*` variables; `OPENCODE_API_KEY` / `CURSOR_API_KEY`
   secrets (fork-safe skip when missing). Full details: `.github/README.md`.
 - When conventions change, update `.github/agentic-code-reviewers-prompt.md` in the same PR.

@@ -80,7 +80,7 @@
   "maxPreemptions": 3,
   "retro": {
     "enabled": true,
-    "followUp": "none",
+    "followUp": "record",
     "transcripts": []
   },
   "memory": {

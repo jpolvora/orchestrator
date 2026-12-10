@@ -102,6 +102,8 @@ Real values live in the local `.env` / systemd environment only.
 
 - `master` is the only long-lived branch; any branch may PR into `master`.
 - Merging requires `review` (agentic review) + `test` (CI) checks plus conversation resolution.
+- The `test` job runs the workspace configuration check (`sdw-config check`) in addition to
+  the spec validation, `sdw-doctor`, build, and test gates.
 - Reviewer: `github.com/jpolvora/agentic-code-reviewers` (`--stack Custom`,
   policy in `.github/agentic-code-reviewers-prompt.md`), same model as `wzp`.
 - Config: `ORCH_CODE_REVIEW_*` variables, `OPENCODE_API_KEY` secret (fork-safe skip).
