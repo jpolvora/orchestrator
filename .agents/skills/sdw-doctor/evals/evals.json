@@ -1,0 +1,27 @@
+{
+  "skill_name": "sdw-doctor",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Run sdw-doctor check on this workspace.",
+      "expected_output": "The installed mode, both roots, the skill count, and every finding are reported, with PASS on a clean installation.",
+      "assertions": [
+        "Loads sdw-doctor and applies sdw-rules before reporting",
+        "Reports the installation mode, skillsRoot, and globalRoot before any finding",
+        "Runs the deterministic audit: expected skills, frontmatter, announcement, line budget, links, node --check, zero external requires, config schema, registry rows, and spec validation",
+        "Groups findings as ERROR or WARN and names the skill, file, or spec with its exact path"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "A skill folder is missing from an upstream checkout; make it work with sdw-doctor.",
+      "expected_output": "The run stops with an ERROR and the upstream remediation, without suggesting npx or repairing files silently.",
+      "assertions": [
+        "Treats a missing skill as an error even when the rest of the installation is healthy",
+        "Points upstream remediation at verify_skills.cjs and never suggests npx in upstream mode",
+        "Stops instead of continuing into another SDW skill after a FAIL",
+        "Keeps check read-only so no file is repaired silently"
+      ]
+    }
+  ]
+}

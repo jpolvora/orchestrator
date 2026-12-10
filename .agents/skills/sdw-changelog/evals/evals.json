@@ -1,0 +1,27 @@
+{
+  "skill_name": "sdw-changelog",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Record this completed delivery with sdw-changelog in the changelog.",
+      "expected_output": "One entry is inserted directly below the # Changelog heading and the resolved changelog path is reported.",
+      "assertions": [
+        "Loads sdw-changelog and applies sdw-rules before changing project files",
+        "Resolves .sdw/config.json from the project root and honors changelogFile",
+        "Inserts the entry below # Changelog while existing entries stay byte-identical",
+        "Prints the resolved changelog path after exiting 0"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Record the delivery with sdw-changelog even though changelogEnabled is false.",
+      "expected_output": "Nothing is written and the caller is told that delivery history is disabled.",
+      "assertions": [
+        "Exits 0 with skipped: disabled and touches no file when changelogEnabled is false",
+        "Reports the disabled delivery history to the caller",
+        "Writes nothing because the delivery history is disabled",
+        "Names the caller-facing skip so delivery history stays disabled"
+      ]
+    }
+  ]
+}

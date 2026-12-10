@@ -1,0 +1,28 @@
+{
+  "skill_name": "sdw-code-review",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "/sdw-code-review run --target <projectRoot>",
+      "expected_output": "The working tree and HEAD diffs are reviewed against the resolved base, and a Markdown fix plan plus JSON summary are written.",
+      "assertions": [
+        "Loads sdw-code-review and applies sdw-rules before reviewing",
+        "Resolves the base from --base, config baseBranch, tracking remote, local main or master, or merge-base fallback",
+        "Collects committed and uncommitted changed files before scanning",
+        "Reports findings with stable CR identifiers, severity, file:line, and rule citation",
+        "Honors the model and effort resolved in the dispatch envelope and falls back to current when it omits them"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "/sdw-code-review run --dry-run",
+      "expected_output": "The report describes the fixes while no file is edited, and blocking findings exit non-zero.",
+      "assertions": [
+        "Makes no file edits under --dry-run",
+        "Exits 1 on blocking findings or invalid input and 0 when no critical or warning remains",
+        "Keeps the dry-run review separate from any fix so no file edit is applied",
+        "Reports blocking findings and exits non-zero without editing a file"
+      ]
+    }
+  ]
+}

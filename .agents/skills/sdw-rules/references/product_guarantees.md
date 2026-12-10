@@ -34,6 +34,10 @@ A guarantee is only real if it is checked:
 - **Paths:** generated reports and commands use `/` separators and project-relative or tokenized paths.
 - **Git preservation:** git operations never run hard resets, clean untracked files, or stage unowned paths; stash and restore protects working tree modifications across branch switches.
 
+### LLM model configuration
+
+`llmConfig` role values and the legacy model keys (`scoring.judgeModel`, `codeReview.model`) are canonical model IDs. Validate them with `sdw-config check` before applying a change; the catalog comes from `--models <path>`, then `config.availableModels`, then the host `opencode models` command. An unavailable catalog skips the check with a warning. `current` is always valid for every role and inherits the host agent's model, so it is the safe default and never a catalog lookup. `harness.subagent.defaultModel` is a tier alias, not a catalog ID.
+
 ---
 
 ## 3. What is not a guarantee

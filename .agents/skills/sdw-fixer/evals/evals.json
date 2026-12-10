@@ -1,0 +1,28 @@
+{
+  "skill_name": "sdw-fixer",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "/sdw-fixer run --findings findings.json --report report.json",
+      "expected_output": "The batch is scored once, siblings of each defect class are swept, surgical edits are applied, and the structured report is written.",
+      "assertions": [
+        "Loads sdw-fixer and applies sdw-rules before any edit",
+        "Rejects intake entries with absolute or parent-relative file paths, empty rule, or empty evidence",
+        "Names every finding with its score and fixes in descending score order",
+        "Writes the report at --report and records one knowledge entry per fixed defect class through sdw-memory",
+        "Honors the model and effort resolved in the dispatch envelope and falls back to current when it omits them"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "/sdw-fixer run --findings findings.json --report report.json --dry-run",
+      "expected_output": "The scored plan and would-fix entries are reported while no file changes and no learning is recorded.",
+      "assertions": [
+        "Mutates no file under --dry-run",
+        "Records no learning while no file changes under --dry-run",
+        "Keeps reviewer and fixer separate so a fix is never self-approved",
+        "Exits 1 only on invalid intake or verify failure and preserves the partial report"
+      ]
+    }
+  ]
+}

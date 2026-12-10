@@ -1,0 +1,27 @@
+{
+  "skill_name": "sdw-memory",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "/sdw-memory record a verified trap about staging unowned files.",
+      "expected_output": "One trap entry is persisted with an avoid and an action, and the recording backend is reported.",
+      "assertions": [
+        "Loads sdw-memory and applies sdw-rules before any write",
+        "Classifies the entry as one of trap, gap, pattern, or error before recording",
+        "Queries every enabled backend before acting and applies the returned hints",
+        "Refuses a duplicate slug instead of persisting the entry twice"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Record the trap with sdw-memory while the ws-memo vault is unreachable.",
+      "expected_output": "The traps file receives the entry, the skipped backend is named, and the caller never blocks.",
+      "assertions": [
+        "Falls back to .sdw/memory/traps.md when the ws-memo vault is unavailable",
+        "Records consult-skipped for each unavailable backend",
+        "Reports the entry persisted in the traps file with the skipped backend named",
+        "Names the skipped backend so the caller is never blocked"
+      ]
+    }
+  ]
+}

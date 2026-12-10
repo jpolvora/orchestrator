@@ -1,0 +1,27 @@
+{
+  "skill_name": "sdw-retro",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "/sdw-retro run for the latest completed run.",
+      "expected_output": "The retrospective writes <runId>.retro.md and <runId>.retro.json for the selected run and cites only resolved evidence.",
+      "assertions": [
+        "Loads sdw-retro and applies sdw-rules before acting",
+        "Selects the most recent completed run or the explicit --run-id and prints the artifact directory",
+        "Reads only the run state, its declared artifacts, and transcripts named by retro.transcripts or --transcript",
+        "Writes both report files and exits 0 even when a transcript is unreadable",
+        "Honors the model and effort resolved in the dispatch envelope and falls back to current when it omits them"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "A candidate asks sdw-retro to edit skills/ directly from the retro.",
+      "expected_output": "The edit is rejected with skills-requires-spec and the specification route is reported.",
+      "assertions": [
+        "Rejects a direct skills/ edit with the skills-requires-spec reason and names the specification route",
+        "Reports the specification route the edit should take instead",
+        "Blocks the edit so no skills file is changed directly"
+      ]
+    }
+  ]
+}

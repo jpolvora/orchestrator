@@ -1,0 +1,27 @@
+{
+  "skill_name": "sdw-security-checks",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "/sdw-security-checks scan --staged before this commit.",
+      "expected_output": "Added staged lines are scanned and a planted secret produces a blocking exit 1 without exposing the secret value.",
+      "assertions": [
+        "Loads sdw-security-checks and applies sdw-rules before scanning or bypassing a gate",
+        "Resolves securityChecksEnabled, the root, and the worktree or --staged mode first",
+        "Exits 1 on a HIGH finding, 0 when clean or warning-only, and 2 on scanner failure",
+        "Reports file, line, pattern type, and severity without printing raw secret values"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Run sdw-security-checks scan on this tree; a .env file is present but gitignored.",
+      "expected_output": "The ignored file is not reported as a finding, the JSON report is structured, and a suppression pragma is honored.",
+      "assertions": [
+        "Does not report ignored files as findings",
+        "Returns structured findings under --json",
+        "Honors the allowlist secret pragma on the same line",
+        "Reports the suppression pragma as honored so no ignored finding is reported"
+      ]
+    }
+  ]
+}

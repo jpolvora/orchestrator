@@ -282,6 +282,7 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
 | `stateDir` | `string` | `"{projectRoot}/.sdw/state"` | Path to isolated execution run state directory (supports `{projectRoot}` and `{skillsRoot}`) |
 | `sandboxDir` | `string` | `"{projectRoot}/.sdw/sandbox"` | Root directory for `sdw-run --sandbox` clones; each run creates `{sandboxDir}/{runId}/repo`. Supports `{projectRoot}`, `{skillsRoot}`, and `{temp}` (OS temp directory). A custom value must resolve **outside** the project root; only the default may live inside it |
 | `skillsRoot` | `string` | — | Path to the active skills directory (supports `{projectRoot}` and `{skillsRoot}`) |
+| `availableModels` | `string[]` | `[]` | Canonical model IDs used as the catalog for `sdw-config check` when `--models` is absent. Entries match `llmConfig` roles and the ID-valued legacy keys exactly; `harness.subagent.defaultModel` stays a shape-only tier alias |
 | `autoResolveGaps` | `boolean` | `true` | Whether to auto-apply recommended grilling defaults when non-interactive |
 | `securityChecksEnabled` | `boolean` | `false` | Enable pre-commit secrets and credentials leak scanning |
 | `useWorktrees` | `boolean` | `false` | Enable per-task isolated git worktrees for dispatched subagents under `.sdw/worktrees/{runId}/` |
@@ -295,8 +296,8 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
 | `branching.pushSyncedWorkBranch` | `boolean` | `false` | Push the synchronized work branch to `origin` after the post-merge fast-forward |
 | `scmProvider` | `string` | `"none"` | Configured SCM provider for issues, work items, and pull requests (`none`, `ado`, `github`) |
 | `requiredBuild` | `boolean` | `false` | Enforce successful build verification in Step 8 before creating delivery commit or PR |
-| `verification.buildCommand` | `string \| null` | `"npm run build"` | Command to execute for build verification; the only build command source |
-| `verification.testCommand` | `string \| null` | `"npm test"` | Command to execute for test verification pass; the only test command source |
+| `verification.buildCommand` | `string \| null` | `null` | Command to execute for build verification; the only build command source. `null` keeps the gate disabled until `requiredBuild` or an explicit command is configured |
+| `verification.testCommand` | `string \| null` | `null` | Command to execute for test verification pass; the only test command source. `null` keeps the gate disabled until `runAllTests` or an explicit command is configured |
 | `verification.timeoutMs` | `integer` | `600000` | Execution timeout for both verification gates |
 | `runAllTests` | `boolean` | `false` | Enforce passing all test suites in Step 8 before creating delivery commit or PR |
 | `prePrCommand` | `string` | `""` | Optional project-specific shell command to execute before PR preparation |
@@ -394,7 +395,7 @@ Git sequences:
 ## 3. Subcommand Reference
 
 ### 3.1 `init`
-- **Purpose**: Creates `.sdw/`, `.sdw/specs/`, `.sdw/state/`, `.sdw/config.json`, `.sdw/config.schema.json`, and `.sdw/directory-structure.md` in the target project root.
+- **Purpose**: Creates `.sdw/`, `.sdw/specs/`, `.sdw/state/`, `.sdw/config.json`, `.sdw/config.schema.json`, and `.sdw/directory-structure.md` in the target project root. `config.json` populates every property that declares a `default` in `.sdw/config.schema.json`, recursively; the schema is the single source of defaults.
 - **Flags**:
   - `--root <path>`: Explicit project root directory (defaults to current working directory).
   - `--skills-root <path>`: Explicit active skills directory; `SDW_SKILLS_ROOT` is honored when the flag is absent, and both take precedence over `.sdw/config.json` `skillsRoot`.
@@ -403,10 +404,11 @@ Git sequences:
 - **Exit Code**: Always `0` on success.
 
 ### 3.2 `check`
-- **Purpose**: Validates presence of `.sdw/`, validates `config.json` against `config.schema.json` (syntax, required keys, types, value bounds), disk existence of `specsDir`, and presence of `directory-structure.md`.
+- **Purpose**: Validates presence of `.sdw/`, validates `config.json` against `config.schema.json` (syntax, required keys, types, value bounds), disk existence of `specsDir`, canonical model names, and presence of `directory-structure.md`. Absent schema-defaulted keys are reported as a `config_defaults` warning; `check` never writes the file.
 - **Flags**:
   - `--root <path>`: Explicit project root directory.
   - `--skills-root <path>`: Optional explicit active skills directory override (falls back to `SDW_SKILLS_ROOT`, then `.sdw/config.json` `skillsRoot`, then auto-detection).
+  - `--models <path>`: Model catalog file (one ID per line) for canonical model validation; skips the host `opencode models` lookup.
   - `--json`: Emits `{ "valid": boolean, "root": string, "skillsRoot": string, "skillsMode": string, "checks": [...], "errors": [...] }`.
 - **Exit Code**: `0` when all checks pass; `1` if any check fails.
 
@@ -418,3 +420,10 @@ Git sequences:
   - `--json`: Emits pure JSON formatted output including the resolved `projectRoot`, `skillsRoot`, and `skillsMode` (`canonical`, `local`, `global`, or `unknown`).
   - `--key <name>`: Extracts a single resolved configuration key.
 - **Exit Code**: `0` on success; `1` on missing file, invalid JSON, or missing key.
+
+### 3.4 `sync`
+- **Purpose**: Reads `.sdw/config.json` and `.sdw/config.schema.json` from the target root and adds every absent property that declares a schema `default`. Present values win at every depth (including `null`, `""`, and `[]`), so `sync` never overwrites operator choices. It writes only when a key was added, making repeat runs no-ops, and reports each added dotted key.
+- **Flags**:
+  - `--root <path>`: Explicit project root directory.
+  - `--json`: Emits `{ "success": true, "root": string, "added": string[] }`.
+- **Exit Code**: `0` on success; `1` when `config.json` or `config.schema.json` is missing or invalid JSON.

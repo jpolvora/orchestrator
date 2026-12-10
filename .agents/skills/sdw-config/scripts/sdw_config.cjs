@@ -13,6 +13,8 @@ try {
   llmConfigHelper = null;
 }
 
+const configDefaults = require('./config_defaults.cjs');
+
 const LLM_ROLES = (llmConfigHelper && llmConfigHelper.LLM_ROLES) || ['orch', 'implement', 'test', 'judge', 'reviewer', 'fixer', 'ship', 'retro', 'refine'];
 const VALID_LLM_EFFORTS = (llmConfigHelper && llmConfigHelper.VALID_EFFORTS) || ['low', 'medium', 'high'];
 
@@ -37,6 +39,36 @@ function resolveLlmConfig(a, b) {
 
 function normalizePath(p) {
   return p.replace(/\\/g, '/');
+}
+
+function hasConfigPath(object, dotted) {
+  return dotted.split('.').every((key) => {
+    if (!object || typeof object !== 'object' || !Object.prototype.hasOwnProperty.call(object, key)) {
+      return false;
+    }
+    object = object[key];
+    return true;
+  });
+}
+
+// Returns a deep copy with every schema-defaulted property removed so
+// fillDefaults materializes the schema value instead of a drifted table value.
+function withoutSchemaDefaults(config, schema) {
+  const clone = JSON.parse(JSON.stringify(config));
+  for (const [keyPath] of configDefaults.collectDefaults(schema)) {
+    const keys = keyPath.split('.');
+    const leaf = keys.pop();
+    let node = clone;
+    for (const key of keys) {
+      if (!node || typeof node !== 'object' || !Object.prototype.hasOwnProperty.call(node, key)) {
+        node = null;
+        break;
+      }
+      node = node[key];
+    }
+    if (node && typeof node === 'object') delete node[leaf];
+  }
+  return clone;
 }
 
 function isPathInside(childPath, parentPath) {
@@ -209,6 +241,7 @@ function parseArgs(args) {
     subcommand: null,
     root: null,
     skillsRoot: null,
+    models: null,
     force: false,
     json: false,
     key: null,
@@ -226,6 +259,8 @@ function parseArgs(args) {
       result.root = args[++i];
     } else if (arg === '--skills-root') {
       result.skillsRoot = args[++i];
+    } else if (arg === '--models') {
+      result.models = args[++i];
     } else if (arg === '--key') {
       result.key = args[++i];
     } else if (arg === '--executor') {
@@ -234,6 +269,8 @@ function parseArgs(args) {
       result.root = arg.slice(7);
     } else if (arg.startsWith('--skills-root=')) {
       result.skillsRoot = arg.slice(14);
+    } else if (arg.startsWith('--models=')) {
+      result.models = arg.slice(9);
     } else if (arg.startsWith('--key=')) {
       result.key = arg.slice(6);
     } else if (arg.startsWith('--executor=')) {
@@ -702,13 +739,13 @@ const DEFAULT_SCHEMA = {
       "properties": {
         "buildCommand": {
           "type": ["string", "null"],
-          "default": "npm run build",
-          "description": "Command executed for build verification gate."
+          "default": null,
+          "description": "Command executed for build verification gate. null keeps the gate disabled until requiredBuild or an explicit command is configured."
         },
         "testCommand": {
           "type": ["string", "null"],
-          "default": "npm test",
-          "description": "Command executed for test verification gate."
+          "default": null,
+          "description": "Command executed for test verification gate. null keeps the gate disabled until runAllTests or an explicit command is configured."
         },
         "timeoutMs": {
           "type": "integer",
@@ -862,6 +899,15 @@ const DEFAULT_SCHEMA = {
         }
       },
       "additionalProperties": false
+    },
+    "availableModels": {
+      "type": "array",
+      "description": "Canonical model IDs used as the catalog for sdw-config check when --models is absent. Entries are matched exactly against llmConfig roles and the ID-valued legacy keys.",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": []
     },
     "llmConfig": {
       "type": "object",
@@ -1521,7 +1567,14 @@ function cmdInit(options) {
   }
 
   if (!fs.existsSync(configFile) || options.force) {
-    fs.writeFileSync(configFile, JSON.stringify(DEFAULT_CONFIG, null, 2) + '\n', 'utf8');
+    // Spec 00088 AC9/AC12: defaults come from DEFAULT_SCHEMA. DEFAULT_CONFIG still
+    // supplies non-schema keys (such as skillsRoot) and runtime fallbacks, but every
+    // property that declares a schema default takes the schema value.
+    const scaffold = configDefaults.fillDefaults(
+      withoutSchemaDefaults(DEFAULT_CONFIG, DEFAULT_SCHEMA),
+      DEFAULT_SCHEMA
+    );
+    fs.writeFileSync(configFile, JSON.stringify(scaffold, null, 2) + '\n', 'utf8');
     created.push('.sdw/config.json');
   } else {
     skipped.push('.sdw/config.json (already exists)');
@@ -1564,6 +1617,151 @@ function cmdInit(options) {
   return 0;
 }
 
+// Spec 00088 AC10: add every absent schema-defaulted property and preserve every
+// existing value; only write when something was added so repeat runs are no-ops.
+function cmdSync(options) {
+  const targetRoot = options.root ? path.resolve(options.root) : findProjectRoot(process.cwd());
+  const sdwDir = path.join(targetRoot, '.sdw');
+  const configFile = path.join(sdwDir, 'config.json');
+  const schemaFile = path.join(sdwDir, 'config.schema.json');
+
+  const required = [
+    [configFile, '.sdw/config.json'],
+    [schemaFile, '.sdw/config.schema.json']
+  ];
+  for (const [file, label] of required) {
+    if (!fs.existsSync(file)) {
+      console.error(`[sdw-config sync] Missing ${label}. Run "sdw-config init" first.`);
+      return 1;
+    }
+  }
+
+  let config;
+  let schema;
+  try {
+    config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+  } catch (err) {
+    console.error(`[sdw-config sync] Invalid JSON in ${normalizePath(configFile)}: ${err.message}`);
+    return 1;
+  }
+  try {
+    schema = JSON.parse(fs.readFileSync(schemaFile, 'utf8'));
+  } catch (err) {
+    console.error(`[sdw-config sync] Invalid JSON in ${normalizePath(schemaFile)}: ${err.message}`);
+    return 1;
+  }
+
+  // AC10 zero-work-loss guard: a non-object config.json (array, string, number,
+  // null) has no values to preserve, so materializing defaults would replace it.
+  if (config === null || typeof config !== 'object' || Array.isArray(config)) {
+    const shape = config === null ? 'null' : Array.isArray(config) ? 'array' : typeof config;
+    console.error(`[sdw-config sync] ${normalizePath(configFile)} must contain a JSON object (found ${shape}). Refusing to overwrite it with defaults.`);
+    return 1;
+  }
+
+  const filled = configDefaults.fillDefaults(config, schema);
+  const added = configDefaults.collectDefaults(schema)
+    .map(([keyPath]) => keyPath)
+    .filter((keyPath) => !hasConfigPath(config, keyPath) && hasConfigPath(filled, keyPath));
+
+  if (added.length > 0) {
+    fs.writeFileSync(configFile, JSON.stringify(filled, null, 2) + '\n', 'utf8');
+  }
+
+  if (options.json) {
+    console.log(JSON.stringify({
+      success: true,
+      root: normalizePath(targetRoot),
+      added
+    }, null, 2));
+  } else {
+    console.log(`[sdw-config sync] Target root: ${normalizePath(targetRoot)}`);
+    if (added.length > 0) {
+      console.log(`Added ${added.length} absent defaulted key(s):`);
+      added.forEach((keyPath) => console.log(`  + ${keyPath}`));
+    } else {
+      console.log('No absent defaulted keys; configuration unchanged.');
+    }
+  }
+
+  return 0;
+}
+
+// Spec 00088 AC4-AC6: catalog resolution order is --models file, then
+// config.availableModels, then the host `opencode models` command, then none.
+function parseModelCatalog(text) {
+  return String(text)
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line.length > 0 && !line.startsWith('#'));
+}
+
+function readExplicitCatalog(options) {
+  if (!(options && typeof options.models === 'string' && options.models.trim())) return undefined;
+  const catalogFile = path.resolve(options.models.trim());
+  try {
+    return { source: normalizePath(catalogFile), models: parseModelCatalog(fs.readFileSync(catalogFile, 'utf8')) };
+  } catch (err) {
+    // An explicit --models file is operator intent: surface the failure instead
+    // of downgrading it to the "no catalog" skip path.
+    return { source: normalizePath(catalogFile), models: null, error: err.message };
+  }
+}
+
+function resolveModelCatalog(options, config) {
+  const explicit = readExplicitCatalog(options);
+  if (explicit) return explicit;
+  if (config && Array.isArray(config.availableModels)) {
+    const models = config.availableModels
+      .filter(model => typeof model === 'string' && model.trim())
+      .map(model => model.trim());
+    if (models.length > 0) return { source: 'availableModels', models };
+  }
+  try {
+    const stdout = execSync('opencode models', {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 15000,
+      windowsHide: true
+    });
+    const models = parseModelCatalog(stdout).filter(line => /^[^\s/]+\/[^\s]+$/.test(line));
+    if (models.length > 0) return { source: 'opencode models', models };
+  } catch (_) {
+    // No host catalog: the caller downgrades this to a warning (AC6).
+  }
+  return null;
+}
+
+// Spec 00088 AC1/AC3: every configured non-current model key is validated
+// against the catalog, including the legacy model knobs.
+function collectConfiguredModels(config) {
+  const entries = [];
+  const llmSection = (config && config.llmConfig && typeof config.llmConfig === 'object' && !Array.isArray(config.llmConfig))
+    ? config.llmConfig
+    : {};
+  for (const role of LLM_ROLES) {
+    if (!Object.prototype.hasOwnProperty.call(llmSection, role)) continue;
+    const value = llmSection[role];
+    let model = null;
+    if (typeof value === 'string') {
+      model = value.trim();
+    } else if (value && typeof value === 'object' && !Array.isArray(value) && typeof value.model === 'string') {
+      model = value.model.trim();
+    }
+    if (model && model !== 'current') entries.push({ key: `llmConfig.${role}`, model });
+  }
+  const legacy = [
+    ['scoring.judgeModel', config && config.scoring && config.scoring.judgeModel],
+    ['codeReview.model', config && config.codeReview && config.codeReview.model]
+  ];
+  for (const [key, value] of legacy) {
+    if (typeof value === 'string' && value.trim() && value.trim() !== 'current') {
+      entries.push({ key, model: value.trim() });
+    }
+  }
+  return entries;
+}
+
 function cmdCheck(options) {
   const targetRoot = options.root ? path.resolve(options.root) : findProjectRoot(process.cwd());
   const sdwDir = path.join(targetRoot, '.sdw');
@@ -1572,6 +1770,7 @@ function cmdCheck(options) {
 
   const checks = [];
   const errors = [];
+  const warnings = [];
   let valid = true;
 
   // 1. Check .sdw directory
@@ -1646,6 +1845,93 @@ function cmdCheck(options) {
     if (!schemaValidation.valid) {
       valid = false;
       errors.push(...schemaValidation.errors);
+    }
+  }
+
+  // 3.65 Warn about absent schema-defaulted properties without writing the file (Spec 00088 AC11).
+  if (parsedConfig && schemaExists) {
+    try {
+      const schema = JSON.parse(fs.readFileSync(schemaFile, 'utf8'));
+      const absent = configDefaults.collectDefaults(schema)
+        .map(([keyPath]) => keyPath)
+        .filter((keyPath) => !hasConfigPath(parsedConfig, keyPath));
+      if (absent.length > 0) {
+        const warning = `config_defaults: ${absent.length} absent key(s) with defaults (run "sdw-config sync" to add: ${absent.join(', ')})`;
+        warnings.push(warning);
+        if (!options.json) console.log(`[sdw-config] ${warning}`);
+      }
+    } catch (_) {
+      // An unreadable schema is already reported by the schema file and validation checks.
+    }
+  }
+
+  // 3.7 Validate configured model IDs against the resolved catalog (Spec 00088).
+  if (parsedConfig) {
+    const configuredModels = collectConfiguredModels(parsedConfig);
+    // AC2/CR-003: `current` needs no catalog, so never resolve an automatic
+    // catalog (and never shell out) when every configured value inherits the
+    // host model. An explicit --models file is still validated for readability.
+    const catalog = configuredModels.length === 0
+      ? readExplicitCatalog(options)
+      : resolveModelCatalog(options, parsedConfig);
+    if (catalog && catalog.error) {
+      const message = `--models catalog ${catalog.source} is unreadable: ${catalog.error}`;
+      valid = false;
+      errors.push(message);
+      checks.push({
+        id: 'llm_models_canonical',
+        name: 'llm_models_canonical',
+        target: catalog.source,
+        passed: false,
+        status: 'fail',
+        source: catalog.source,
+        roles: LLM_ROLES.length,
+        errors: [message]
+      });
+    } else if (configuredModels.length === 0) {
+      checks.push({
+        id: 'llm_models_canonical',
+        name: 'llm_models_canonical',
+        target: 'no non-current models',
+        passed: true,
+        status: 'pass',
+        source: catalog ? catalog.source : null,
+        roles: LLM_ROLES.length,
+        errors: []
+      });
+    } else if (!catalog) {
+      const warning = '[sdw-config] catalog check skipped: no model catalog (pass --models or set availableModels)';
+      warnings.push(warning);
+      if (!options.json) console.log(warning);
+      checks.push({
+        id: 'llm_models_canonical',
+        name: 'llm_models_canonical',
+        target: 'no catalog',
+        passed: true,
+        status: 'skipped',
+        source: null,
+        roles: LLM_ROLES.length,
+        errors: []
+      });
+    } else {
+      const knownModels = new Set(catalog.models);
+      const modelErrors = configuredModels
+        .filter(entry => !knownModels.has(entry.model))
+        .map(entry => `${entry.key}: model "${entry.model}" is not in the catalog (source: ${catalog.source}).`);
+      checks.push({
+        id: 'llm_models_canonical',
+        name: 'llm_models_canonical',
+        target: `${LLM_ROLES.length} role(s), catalog ${catalog.source}`,
+        passed: modelErrors.length === 0,
+        status: modelErrors.length === 0 ? 'pass' : 'fail',
+        source: catalog.source,
+        roles: LLM_ROLES.length,
+        errors: modelErrors
+      });
+      if (modelErrors.length > 0) {
+        valid = false;
+        errors.push(...modelErrors);
+      }
     }
   }
 
@@ -1821,6 +2107,7 @@ function cmdCheck(options) {
     skillsRoot: skillsInfo ? skillsInfo.skillsRoot : null,
     skillsMode: skillsInfo ? skillsInfo.mode : null,
     checks,
+    warnings,
     errors
   };
 
@@ -1980,6 +2267,7 @@ function showHelp() {
 
 Subcommands:
   init     Scaffold .sdw directory and default files in project root
+  sync     Add absent schema-defaulted configuration keys without overwriting values
   check    Verify .sdw directory structure, config syntax, and paths
   parse    Parse and resolve .sdw/config.json with {projectRoot} and {skillsRoot} tokens
 
@@ -1987,6 +2275,7 @@ Options:
   --root <path>        Explicit project root directory (default: auto-detected)
   --skills-root <path> Explicit skills root directory (default: auto-detected)
   --force              Overwrite existing files on init
+  --models <path>      (check only) Canonical model catalog file, one model ID per line
   --json               Output results in JSON format
   --key <name>         (parse only) Extract a single resolved config key
   -h, --help           Show this help message
@@ -2007,6 +2296,9 @@ function main() {
     case 'init':
       exitCode = cmdInit(options);
       break;
+    case 'sync':
+      exitCode = cmdSync(options);
+      break;
     case 'check':
       exitCode = cmdCheck(options);
       break;
@@ -2014,7 +2306,7 @@ function main() {
       exitCode = cmdParse(options);
       break;
     default:
-      console.error(`Unknown subcommand: "${options.subcommand}". Available: init, check, parse`);
+      console.error(`Unknown subcommand: "${options.subcommand}". Available: init, sync, check, parse`);
       showHelp();
       exitCode = 1;
       break;
@@ -2029,6 +2321,7 @@ if (require.main === module) {
 
 module.exports = {
   cmdInit,
+  cmdSync,
   cmdCheck,
   cmdParse,
   loadConfig,

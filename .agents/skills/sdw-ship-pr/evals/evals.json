@@ -1,0 +1,28 @@
+{
+  "skill_name": "sdw-ship-pr",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "/sdw-ship-pr --spec <slug> --push --poll-pr",
+      "expected_output": "Pre-PR gates run and print a board, the branch is published, and the pull request is created or reused before review convergence.",
+      "assertions": [
+        "Loads sdw-ship-pr and resolves head, base, and SCM provider from flags or .sdw/config.json",
+        "Runs every configured pre-PR gate and prints one prePrBoard row per check before the push",
+        "Requires run-state steps 4 and 6 completed and the score threshold before pushing",
+        "Creates or reuses the pull request and updates an active PR description when reused",
+        "Honors the model and effort resolved in the dispatch envelope and falls back to current when it omits them"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "/sdw-ship-pr --spec <slug> --dry-run with a hold on publishing.",
+      "expected_output": "Nothing is pushed or created and the deferred ship actions are reported.",
+      "assertions": [
+        "Pushes nothing and creates no pull request while the ship actions are deferred",
+        "Reports which ship actions ran and which were deferred",
+        "Holds publishing so the ship actions are deferred and nothing is pushed",
+        "Defers the ship actions while the hold on publishing is honored"
+      ]
+    }
+  ]
+}

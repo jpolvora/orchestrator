@@ -2030,27 +2030,41 @@ function cmdRun(options) {
       // AC14: If judge subagent was already awaiting judgment, check if timeout elapsed without a valid verdict
       const isSubagentDispatch = priorScoring && priorScoring.judgeResolution === 'subagent';
       if (isSubagentDispatch && priorScoring.status === 'awaiting_judgment' && priorScoring.dispatchedAt) {
-        const elapsedMs = Date.now() - new Date(priorScoring.dispatchedAt).getTime();
+        const dispatchedAtMs = new Date(priorScoring.dispatchedAt).getTime();
+        const elapsedMs = Date.now() - dispatchedAtMs;
         const timeoutMs = judgeConfig.timeoutMs || scoreEvaluator.JUDGE_TIMEOUT_MS || 600000;
         if (elapsedMs > timeoutMs) {
-          if (priorScoring) {
-            priorScoring.status = 'timed_out';
-            priorScoring.dispatchedAt = null;
+          // Freshness is a property of the verdict artifact, not of elapsed time:
+          // a quota-delayed judge that already wrote a newer verdict must not be zeroed.
+          let verdictMtimeMs = null;
+          if (priorScoring.judgeVerdictPath) {
+            try {
+              verdictMtimeMs = fs.statSync(path.resolve(targetRoot, priorScoring.judgeVerdictPath)).mtimeMs;
+            } catch (err) {
+              verdictMtimeMs = null;
+            }
           }
-          const timeoutJudgeMeta = {
-            mode: judgeConfig.judgeMode || judgeConfig.mode,
-            criticity: judgeConfig.criticity,
-            model: judgeConfig.model,
-            provider: judgeConfig.provider,
-            effort: judgeConfig.effort,
-            apiEndpoint: judgeConfig.apiEndpoint,
-            diffBytes: null,
-            diffTruncated: false
-          };
-          return failClosedScoring(`Judge subagent timed out after ${elapsedMs}ms (timeout: ${timeoutMs}ms) without producing a valid verdict.`, timeoutJudgeMeta, {
-            status: 'timed_out',
-            judgeTimedOut: true
-          });
+          const verdictFresh = verdictMtimeMs !== null && verdictMtimeMs > dispatchedAtMs;
+          if (!verdictFresh) {
+            if (priorScoring) {
+              priorScoring.status = 'timed_out';
+              priorScoring.dispatchedAt = null;
+            }
+            const timeoutJudgeMeta = {
+              mode: judgeConfig.judgeMode || judgeConfig.mode,
+              criticity: judgeConfig.criticity,
+              model: judgeConfig.model,
+              provider: judgeConfig.provider,
+              effort: judgeConfig.effort,
+              apiEndpoint: judgeConfig.apiEndpoint,
+              diffBytes: null,
+              diffTruncated: false
+            };
+            return failClosedScoring(`Judge subagent timed out after ${elapsedMs}ms (timeout: ${timeoutMs}ms) without producing a valid verdict.`, timeoutJudgeMeta, {
+              status: 'timed_out',
+              judgeTimedOut: true
+            });
+          }
         }
       }
 
@@ -4084,10 +4098,23 @@ function cmdScoreSubmit(options) {
   const judgeConfig = scoreEvaluator.resolveJudgeConfig({ ...(config || {}), scoring: options.scoring || config.scoring, availableModels: options.availableModels || config.availableModels });
 
   const isSubagentDispatch = priorOutput && priorOutput.judgeResolution === 'subagent';
+  let judgeTimeoutWarning = null;
   if (isSubagentDispatch && priorOutput.dispatchedAt) {
-    const elapsedMs = Date.now() - new Date(priorOutput.dispatchedAt).getTime();
+    const dispatchedAtMs = new Date(priorOutput.dispatchedAt).getTime();
+    const elapsedMs = Date.now() - dispatchedAtMs;
     const timeoutMs = judgeConfig.timeoutMs || scoreEvaluator.JUDGE_TIMEOUT_MS || 600000;
-    if (elapsedMs > timeoutMs) {
+    let verdictMtimeMs = null;
+    try {
+      verdictMtimeMs = fs.statSync(verdictFileAbs).mtimeMs;
+    } catch (err) {
+      verdictMtimeMs = null;
+    }
+    const staleReason = verdictMtimeMs === null
+      ? 'the judge verdict file is missing or unreadable'
+      : verdictMtimeMs <= dispatchedAtMs
+        ? `the judge verdict file is older than the current dispatch (verdict mtime ${new Date(verdictMtimeMs).toISOString()}, dispatchedAt ${priorOutput.dispatchedAt})`
+        : null;
+    if (staleReason) {
       state.steps[5] = state.steps[5] || { name: 'scoring', status: 'pending', output: null, artifact: null };
       state.steps[5].status = 'reimplementation_needed';
       state.steps[5].output = {
@@ -4097,15 +4124,19 @@ function cmdScoreSubmit(options) {
         dispatchedAt: null,
         score: 0,
         passed: false,
-        error: `Judge subagent timed out after ${elapsedMs}ms (timeout: ${timeoutMs}ms) without producing a valid verdict.`
+        error: `Judge subagent timed out: ${staleReason} after ${elapsedMs}ms (timeout: ${timeoutMs}ms).`
       };
       state.score = 0;
       state.status = 'failed';
       state.errors = state.errors || [];
-      state.errors.push({ step: 5, timestamp: new Date().toISOString(), error: `Judge subagent timed out after ${elapsedMs}ms (timeout: ${timeoutMs}ms) without producing a valid verdict.` });
+      state.errors.push({ step: 5, timestamp: new Date().toISOString(), error: `Judge subagent timed out: ${staleReason} after ${elapsedMs}ms (timeout: ${timeoutMs}ms).` });
       stateManager.saveRunState(targetRoot, state);
-      console.error(`[sdw-run score submit] Judge subagent timed out after ${elapsedMs}ms (timeout: ${timeoutMs}ms); failing closed with score 0.`);
+      console.error(`[sdw-run score submit] Judge subagent timed out: ${staleReason}; failing closed with score 0.`);
       return 2;
+    }
+    if (elapsedMs > timeoutMs) {
+      judgeTimeoutWarning = `Judge verdict accepted after ${elapsedMs}ms exceeded the ${timeoutMs}ms timeout: the verdict file is newer than the dispatch.`;
+      console.warn(`[sdw-run score submit] Warning: ${judgeTimeoutWarning}`);
     }
   }
 
@@ -4147,7 +4178,8 @@ function cmdScoreSubmit(options) {
     judgeResolution: 'submitted',
     judgePromptPath: priorOutput.judgePromptPath || null,
     judgeVerdictPath: priorOutput.judgeVerdictPath || null,
-    judgedAt: new Date().toISOString()
+    judgedAt: new Date().toISOString(),
+    ...(judgeTimeoutWarning ? { judgeTimeoutWarning } : {})
   };
   state.score = report.score;
   state.scoreIteration = (state.scoreIteration || 0) + 1;

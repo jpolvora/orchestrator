@@ -1,0 +1,27 @@
+{
+  "skill_name": "sdw-spec",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "/sdw-spec new \"Add a retry budget to the shipping gate\"",
+      "expected_output": "A canonical draft specification is created, validated, and registered as a pending row without starting implementation.",
+      "assertions": [
+        "Loads sdw-spec and applies sdw-rules before authoring",
+        "Creates .sdw/specs/NNNNN-{slug}.md with status: draft and an autoincremented five-digit prefix",
+        "Runs validate --mode=authoring and reports PASS with exit 0",
+        "Reconciles the registry with sync and never treats authoring as an implementation order"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Use sdw-spec to move this draft specification straight to implemented.",
+      "expected_output": "The undefined transition is refused and the allowed status path is reported.",
+      "assertions": [
+        "Refuses an undefined status transition and names the allowed path",
+        "Reports the allowed status path instead of applying the transition",
+        "Keeps the order draft to awaiting-approval to ready-to-implement to implemented",
+        "States that the draft stays unapproved until the allowed status path is followed"
+      ]
+    }
+  ]
+}

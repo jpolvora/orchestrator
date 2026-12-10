@@ -1,0 +1,27 @@
+{
+  "skill_name": "sdw-config",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Initialize .sdw with sdw-config in this project and then parse the configuration.",
+      "expected_output": "The scaffold exists and parse returns the effective configuration with {projectRoot} tokens resolved.",
+      "assertions": [
+        "Loads sdw-config and applies sdw-rules before changing configuration or files",
+        "Runs node skills/sdw-config/scripts/sdw_config.cjs init with an explicit root",
+        "Reports the created .sdw/specs/, .sdw/config.json, and .sdw/directory-structure.md paths",
+        "Resolves {projectRoot} tokens and reports skillsRoot with skillsMode in parse output"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Run sdw-config check on a config.json that still carries a legacy key.",
+      "expected_output": "The check exits non-zero, names the offending key, and reports the required remediation.",
+      "assertions": [
+        "Exits 1 and presents the failing check instead of repairing files silently",
+        "Names the failing key and its replacement from the migration note",
+        "Reports the remediation needed for the legacy key",
+        "Names the offending key and the replacement the config requires"
+      ]
+    }
+  ]
+}

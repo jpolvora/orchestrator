@@ -4,7 +4,9 @@
   "title": "SDW Configuration Schema",
   "description": "Configuration schema for Spec-Driven Workflow (.sdw/config.json).",
   "type": "object",
-  "required": ["specsDir"],
+  "required": [
+    "specsDir"
+  ],
   "properties": {
     "$schema": {
       "type": "string",
@@ -20,12 +22,167 @@
       "description": "Global master toggle for testing features. When false, test generation, test execution, test runner gates, and test segregation agents are disabled.",
       "default": false
     },
+    "automation": {
+      "type": "object",
+      "description": "Opt-in autonomous delivery. When both flags are true, Step 8 ships, converges, and merges in the same invocation; any failing gate still blocks delivery.",
+      "properties": {
+        "autoShip": {
+          "type": "boolean",
+          "description": "Allow Step 8 to push and poll the pull request without an operator round trip.",
+          "default": false
+        },
+        "autoMerge": {
+          "type": "boolean",
+          "description": "Allow Step 8 to merge the pull request once every gate and review thread is clear.",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
     "scoreMin": {
       "type": "integer",
       "description": "Minimum conformance score (0-10) required before creating delivery commits.",
       "minimum": 0,
       "maximum": 10,
       "default": 8
+    },
+    "scoring": {
+      "type": "object",
+      "description": "Configuration for Step 5 LLM-judge conformance scoring (Spec 027).",
+      "properties": {
+        "judgeMode": {
+          "type": "string",
+          "enum": [
+            "subagent",
+            "command",
+            "host"
+          ],
+          "default": "subagent",
+          "description": "Execution mode for Step 5 conformance scoring judge. Allowed: subagent (default), command, host."
+        },
+        "judgeTimeoutMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": 600000,
+          "description": "Timeout in milliseconds for judge evaluation before failing closed."
+        },
+        "judgeCommand": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Optional command that judges conformance and writes the verdict JSON. Supports {promptFile}, {verdictFile}, {diffFile}, {criteriaFile}, {slug}, {targetRoot}. When null, the current agent model instance judges and submits the verdict via 'score submit'."
+        },
+        "judgeModel": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Judge model identifier passed to the judge command or the host agent."
+        },
+        "judgeProvider": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Judge provider identifier passed to the judge command or the host agent."
+        },
+        "judgeEffort": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Judge reasoning-effort hint passed to the judge command or the host agent."
+        },
+        "judgeApiEndpoint": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Judge API endpoint passed to the judge command or the host agent."
+        },
+        "judgeCriticity": {
+          "type": "string",
+          "enum": [
+            "permissive",
+            "strict",
+            "perfectionist"
+          ],
+          "default": "strict",
+          "description": "Judge strictness: permissive credits partial attempts, strict requires the demanded behaviour, perfectionist requires complete implementation with verification."
+        }
+      },
+      "additionalProperties": false
+    },
+    "retro": {
+      "type": "object",
+      "description": "Automatic retrospective after a run reaches completed (spec 00045).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, sdw-run runs sdw-retro for the completed run and records the outcome in state.retro. When false or absent, it prints the advisory retro command only."
+        },
+        "followUp": {
+          "type": "string",
+          "enum": [
+            "queue",
+            "record",
+            "none"
+          ],
+          "default": "queue",
+          "description": "sdw-batch policy for the retrospective candidates of a completed item: queue (create draft specs for critical/high candidates and append them to the batch queue), record (write .sdw/state/batch-{batchId}.followups.md and create nothing), or none (read no report). Follow-up items (followUpDepth 1) still record their candidate summary but never queue more specifications."
+        },
+        "transcripts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Explicit transcript files the retrospective scans line by line for sdw-run command signatures. Supports the {projectRoot} token; project-relative paths stay inside the project root. Empty by default: transcripts are never discovered."
+        }
+      },
+      "additionalProperties": false
+    },
+    "codeReview": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["subagent", "cli", "command"],
+          "default": "subagent",
+          "description": "Execution mode for Step 7 code review: subagent (default), cli, or command."
+        },
+        "maxIterations": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "Maximum number of review-and-fix iterations."
+        },
+        "command": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Custom command to execute when codeReview.mode is 'command'."
+        },
+        "model": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional model override for reviewer subagent."
+        },
+        "effort": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional reasoning effort hint for reviewer subagent."
+        }
+      },
+      "additionalProperties": false
     },
     "scmCodeReviewEnabled": {
       "type": "boolean",
@@ -37,10 +194,25 @@
       "description": "Automatically push the delivery commit and branch to remote origin upon workflow completion.",
       "default": false
     },
+    "changelogEnabled": {
+      "type": "boolean",
+      "description": "Enable appending delivery records to the project changelog. When false, sdw-changelog exits 0 with 'skipped: disabled' and writes nothing.",
+      "default": true
+    },
+    "changelogFile": {
+      "type": "string",
+      "description": "Path to the project changelog. Supports the {projectRoot} token; the resolved path must stay inside the project root.",
+      "default": "{projectRoot}/CHANGELOG.md"
+    },
     "stateDir": {
       "type": "string",
       "description": "Path to the directory storing run session state files. Supports tokens {projectRoot} and {skillsRoot}.",
       "default": "{projectRoot}/.sdw/state"
+    },
+    "sandboxDir": {
+      "type": "string",
+      "description": "Path to the directory that holds sandbox clones created by sdw-run --sandbox. Defaults to {projectRoot}/.sdw/sandbox; any other value must resolve outside the project root. Supports tokens {projectRoot}, {skillsRoot}, and {temp}.",
+      "default": "{projectRoot}/.sdw/sandbox"
     },
     "skillsRoot": {
       "type": "string",
@@ -66,9 +238,68 @@
       "description": "Automatically create and activate an isolated feature branch derived from specification slug.",
       "default": false
     },
+    "branching": {
+      "type": "object",
+      "description": "Branch lane model (spec 00040): the work lane is where feature branches start and where the repository returns after delivery; the integration lane is where the pull request merges. `strategy` selects a preset and every explicit key overrides that preset.",
+      "properties": {
+        "strategy": {
+          "type": "string",
+          "enum": [
+            "trunk",
+            "github",
+            "develop",
+            "gitflow",
+            "gitlab"
+          ],
+          "default": "trunk",
+          "description": "Preset: trunk (feature branches start from the checked-out branch), github (work lane mirrors the integration lane), develop (feature branches start from develop; pull requests target the auto-detected integration branch), gitflow (feature branches start from develop and pull requests merge into develop), gitlab (work lane mirrors the integration lane; promotions between environment lanes stay manual)."
+        },
+        "featurePrefix": {
+          "type": "string",
+          "default": "feature/",
+          "description": "Prefix for the feature branch name: {branching.featurePrefix}{specSlug}."
+        },
+        "workBranch": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Branch where feature branches start and where the repository returns after delivery. null uses the checked-out branch; the github and gitlab presets mirror integrationBranch."
+        },
+        "integrationBranch": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Branch that receives the pull request merge. null means auto: the repository default branch resolved from origin/HEAD."
+        },
+        "updateWorkBranch": {
+          "type": "boolean",
+          "default": false,
+          "description": "Fetch origin and fast-forward the work branch before creating the feature branch."
+        },
+        "syncWorkBranchAfterMerge": {
+          "type": "boolean",
+          "default": false,
+          "description": "After the pull request merges, fast-forward the work branch to the integration branch."
+        },
+        "pushSyncedWorkBranch": {
+          "type": "boolean",
+          "default": false,
+          "description": "Push the synchronized work branch to origin after the post-merge fast-forward."
+        }
+      },
+      "additionalProperties": false
+    },
     "scmProvider": {
       "type": "string",
-      "enum": ["none", "ado", "github"],
+      "enum": [
+        "none",
+        "ado",
+        "github"
+      ],
       "default": "none",
       "description": "Configured SCM provider for issues, work items, and pull requests. Allowed: none, ado, github."
     },
@@ -78,25 +309,58 @@
       "properties": {
         "mode": {
           "type": "string",
-          "enum": ["handoff", "command"],
-          "default": "handoff",
-          "description": "Implementation execution mode: handoff (interactive agent/human) or command (automated process execution)."
+          "enum": [
+            "subagent",
+            "command"
+          ],
+          "default": "subagent",
+          "description": "Implementation execution mode: subagent (sequential host-dispatched workers, one task at a time) or command (automated subprocess per task)."
         },
         "command": {
-          "type": ["string", "null"],
+          "type": [
+            "string",
+            "null"
+          ],
           "default": null,
-          "description": "Command to execute when implementation.mode is command. Supports {promptFile}, {taskId}, {cwd}, {slug}, {evidenceFile}."
+          "description": "Command to execute when implementation.mode is command."
         },
         "timeoutMs": {
           "type": "integer",
           "default": 1800000,
           "description": "Execution timeout in milliseconds for command mode."
         },
+        "segregateTests": {
+          "type": "boolean",
+          "default": true,
+          "description": "When true, decompose testable requirement units into paired test-authoring and implementation tasks with mutually exclusive scope fences."
+        },
+        "testPatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "tests/**",
+            "**/*.test.*",
+            "**/*.spec.*"
+          ],
+          "description": "Glob patterns identifying test files for test segregation scope fences and validation."
+        },
         "envAllowlist": {
           "type": "array",
-          "items": { "type": "string" },
-          "default": ["PATH", "HOME", "USERPROFILE", "TEMP", "TMP", "LANG", "LC_ALL"],
-          "description": "List of allowed environment variable names passed to implementation command."
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "TEMP",
+            "TMP",
+            "LANG",
+            "LC_ALL"
+          ],
+          "description": "List of allowed environment variable names."
         }
       },
       "additionalProperties": false
@@ -106,19 +370,25 @@
       "description": "Configuration for build and test gates in Step 4.",
       "properties": {
         "buildCommand": {
-          "type": ["string", "null"],
-          "default": "npm run build",
-          "description": "Command executed for build verification gate when requiredBuild is true."
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Command executed for build verification gate. null keeps the gate disabled until requiredBuild or an explicit command is configured."
         },
         "testCommand": {
-          "type": ["string", "null"],
-          "default": "npm test",
-          "description": "Command executed for test verification gate when runAllTests is true."
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Command executed for test verification gate. null keeps the gate disabled until runAllTests or an explicit command is configured."
         },
         "timeoutMs": {
           "type": "integer",
           "default": 600000,
-          "description": "Execution timeout in milliseconds for build and test verification commands."
+          "description": "Execution timeout in milliseconds."
         }
       },
       "additionalProperties": false
@@ -143,6 +413,16 @@
       "description": "Optional project-specific instructions or checklist for agents to verify prior to PR submission.",
       "default": ""
     },
+    "prePrDiscovery": {
+      "type": "string",
+      "enum": [
+        "block",
+        "warn",
+        "off"
+      ],
+      "default": "block",
+      "description": "Controls the pre-PR discovery scan of repo-root AGENTS.md, CONTRIBUTING.md, RELEASE.md, and PUBLISH.md plus prePrInstructions: block refuses the push and pull request until --ack-prepare is supplied, warn prints the discovered obligations and continues, off skips the scan. Absent resolves to block."
+    },
     "reviewFixCommand": {
       "type": "string",
       "description": "Optional command that applies review-thread fixes. When unset, sdw-ship-pr never resolves active threads automatically.",
@@ -153,6 +433,399 @@
       "minimum": 0,
       "description": "Maximum concurrent-push adaptation budget for post-PR review convergence before draining rounds.",
       "default": 3
+    },
+    "memory": {
+      "type": "object",
+      "description": "Product memory backend selection for sdw-memory (central knowledge wrapper). The ws-memo vault is the default integration; local traps file and memory files are fallbacks.",
+      "properties": {
+        "backends": {
+          "type": "object",
+          "description": "Enable or disable each memory store backend. Missing keys default to enabled.",
+          "properties": {
+            "wsMemo": {
+              "type": "boolean",
+              "description": "Use the ws-memo vault (memo CLI) as the default knowledge store.",
+              "default": true
+            },
+            "traps": {
+              "type": "boolean",
+              "description": "Use the local .sdw/memory/traps.md table backend.",
+              "default": true
+            },
+            "files": {
+              "type": "boolean",
+              "description": "Search local MEMORY.md and memory/*.md files (read-only).",
+              "default": true
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": true
+    },
+    "harness": {
+      "type": "object",
+      "description": "Configuration for agent runtime harness adapters and subagent dispatch.",
+      "properties": {
+        "adapter": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "antigravity",
+            "claude-code",
+            "opencode",
+            "cursor",
+            "generic"
+          ],
+          "default": "auto",
+          "description": "Active agent harness adapter. Defaults to auto-detection."
+        },
+        "subagent": {
+          "type": "object",
+          "description": "Defaults for subagent model and effort selection.",
+          "properties": {
+            "defaultModel": {
+              "type": "string",
+              "default": "flash",
+              "description": "Default model tier for subagent dispatch."
+            },
+            "defaultEffort": {
+              "type": "string",
+              "enum": [
+                "low",
+                "medium",
+                "high"
+              ],
+              "default": "low",
+              "description": "Default reasoning effort for subagent dispatch."
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "availableModels": {
+      "type": "array",
+      "description": "Canonical model IDs used as the catalog for sdw-config check when --models is absent. Entries are matched exactly against llmConfig roles and the ID-valued legacy keys.",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": []
+    },
+    "llmConfig": {
+      "type": "object",
+      "description": "Per-role LLM model configuration. Each role inherits the harness model with \"current\" (or null/absent). Legacy knobs (scoring.judgeModel, codeReview.model, harness.subagent.defaultModel) remain supported overrides below an explicit llmConfig value.",
+      "properties": {
+        "orch": {
+          "description": "Host orchestrator agent model.",
+          "default": "current",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "model": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "effort": {
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high"
+                  ]
+                }
+              },
+              "required": [
+                "model"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "implement": {
+          "description": "Step-4 task implementation subagent model.",
+          "default": "current",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "model": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "effort": {
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high"
+                  ]
+                }
+              },
+              "required": [
+                "model"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "test": {
+          "description": "Test-authoring subagent model (shares implement defaults when unset).",
+          "default": "current",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "model": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "effort": {
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high"
+                  ]
+                }
+              },
+              "required": [
+                "model"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "judge": {
+          "description": "Step-5 conformance judge model.",
+          "default": "current",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "model": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "effort": {
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high"
+                  ]
+                }
+              },
+              "required": [
+                "model"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "reviewer": {
+          "description": "Step-7 code reviewer model.",
+          "default": "current",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "model": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "effort": {
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high"
+                  ]
+                }
+              },
+              "required": [
+                "model"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "fixer": {
+          "description": "Step-7 remediation fixer model.",
+          "default": "current",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "model": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "effort": {
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high"
+                  ]
+                }
+              },
+              "required": [
+                "model"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "ship": {
+          "description": "Step-8 PR preparation and convergence model.",
+          "default": "current",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "model": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "effort": {
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high"
+                  ]
+                }
+              },
+              "required": [
+                "model"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "retro": {
+          "description": "Retrospective analysis model.",
+          "default": "current",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "model": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "effort": {
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high"
+                  ]
+                }
+              },
+              "required": [
+                "model"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "refine": {
+          "description": "Refinement and decomposition model.",
+          "default": "current",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "model": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "effort": {
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high"
+                  ]
+                }
+              },
+              "required": [
+                "model"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     }
   },
   "additionalProperties": true

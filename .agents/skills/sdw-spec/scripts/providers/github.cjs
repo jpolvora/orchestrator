@@ -276,6 +276,17 @@ class GitHubProvider extends ScmProvider {
         const message = execErr && execErr.message ? String(execErr.message) : '';
         if (output.trim()) {
           stdout = output;
+        } else if (/unknown (shorthand )?flag/i.test(stderr) || /unknown (shorthand )?flag/i.test(message)) {
+          // Older gh releases lack `pr checks --json`; statusCheckRollup carries the same data.
+          const rollup = this.executor(`gh pr view ${prIdentifier} --json statusCheckRollup`);
+          const parsed = JSON.parse(rollup || '{}');
+          const mapped = (Array.isArray(parsed.statusCheckRollup) ? parsed.statusCheckRollup : []).map(c => ({
+            name: c.name || c.context || 'check',
+            state: c.conclusion || c.state || 'unknown',
+            bucket: c.conclusion || c.state || 'unknown',
+            link: c.detailsUrl || c.targetUrl || ''
+          }));
+          stdout = JSON.stringify(mapped);
         } else if (/no checks reported/i.test(stderr) || /no checks reported/i.test(message)) {
           // The branch has no check runs yet (for example between a push and workflow scheduling).
           stdout = '[]';

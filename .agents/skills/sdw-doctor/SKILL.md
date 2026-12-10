@@ -85,3 +85,4 @@ node skills/sdw-doctor/scripts/sdw_doctor.cjs test [--keep] [--timeout <ms>] [--
 ## References
 
 - Full check catalog, finding codes, and remediation map: [`references/checks.md`](references/checks.md)
+- Eval location, contract, and authoring rules: [`references/evals.md`](references/evals.md)
