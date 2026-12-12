@@ -1,10 +1,10 @@
 # Product Constitution — orchestrator
 <!-- sdw-constitution:managed -->
-- Updated: 2026-12-12 · Specs folded: 6 · Areas: 4
+- Updated: 2026-12-12 · Specs folded: 7 · Areas: 5
 
 ## Project summary
 
-The product is currently delivered by 6 implemented specification(s) across 4 area(s): orchestrator-core, worker-agents, web-dashboard, development-workflow.
+The product is currently delivered by 7 implemented specification(s) across 5 area(s): orchestrator-core, worker-agents, web-dashboard, development-workflow, sdw-security-checks.
 
 ## Areas
 
@@ -40,6 +40,11 @@ The repository develops itself through SDW: specifications live in `.sdw/specs/`
 <!-- /sdw-constitution:agent-state -->
 
 
+### sdw-security-checks
+
+Worker project provisioning v0.0.1: maintainer assigns a project to a worker (POST /api/v1/projects/:id/prepare with workerId), durable worker_projects assignment pending/preparing/ready/failed with headSha and error, targeted WS project:configure wake-up plus worker pull GET /api/v1/workers/me/project-assignments reconciled each tick, worker clones/syncs the project repo (repoUrl plus optional branch) into WORKER_DATA_DIR/projects/{projectId}/clone via external git CLI with credentials kept worker-local, reports status ready/failed, dispatches offered only when assignment ready, before each run worker re-syncs canonical clone and creates isolated git worktree projects/{projectId}/worktrees/{runId} detached at HEAD for the AgentRunner adapter, filesChanged captured from git status porcelain in the worktree (runner self-report ignored), worktree removed after capture on success/failure/cancel, git/prepare failures finish the run failed without running the adapter, no backward/legacy compatibility: runs/{runId} empty workdir removed, pre-release DB schema defined directly with no migration shims
+
+
 ## Implemented specs
 
 | Order | Prefix | Slug | Title | Area |
@@ -50,4 +55,5 @@ The repository develops itself through SDW: specifications live in `.sdw/specs/`
 | 4 | 00004 | 00004-parallel-coordination-and-systemd-deploy | Parallel coordination and systemd deploy v0.0.1: multiple workers concurrent runs, single-flight per run reject double claim, systemd units orchestrator and worker, SQLite persistence across restart, E2E verify build test dispatch claim logs finish | orchestrator-core |
 | 5 | 00005 | 00005-handoffs-follow-ups-and-agent-adapters-v | Handoffs, follow-ups and agent adapters v0.0.1: structured handoff, linked follow-up tasks, orchestrator coordinator agent, configurable AgentRunner adapters opencode agy cursor custom | worker-agents |
 | 6 | 00006 | 00006-adopt-sdw-v0-6-0-configuration-and-revie | Adopt SDW v0.6.0 Configuration and Review-Loop Features | development-workflow |
+| 7 | 00007 | 00007-worker-project-provisioning-v0-0-1-maint | Worker project provisioning v0.0.1: maintainer assigns a project to a worker (POST /api/v1/projects/:id/prepare with workerId), durable worker_projects assignment pending/preparing/ready/failed with headSha and error, targeted WS project:configure wake-up plus worker pull GET /api/v1/workers/me/project-assignments reconciled each tick, worker clones/syncs the project repo (repoUrl plus optional branch) into WORKER_DATA_DIR/projects/{projectId}/clone via external git CLI with credentials kept worker-local, reports status ready/failed, dispatches offered only when assignment ready, before each run worker re-syncs canonical clone and creates isolated git worktree projects/{projectId}/worktrees/{runId} detached at HEAD for the AgentRunner adapter, filesChanged captured from git status porcelain in the worktree (runner self-report ignored), worktree removed after capture on success/failure/cancel, git/prepare failures finish the run failed without running the adapter, no backward/legacy compatibility: runs/{runId} empty workdir removed, pre-release DB schema defined directly with no migration shims | sdw-security-checks |
 <!-- /sdw-constitution:managed -->
