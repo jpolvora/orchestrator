@@ -311,10 +311,13 @@ export class WorkerDaemon {
   }
 
   /**
-   * Pull assignments and launch preparation for pending ones (and ones
-   * whose local clone vanished) without occupying a dispatch slot or
-   * blocking the poll loop (00007 AC3). Failed assignments are only
-   * retried after a maintainer re-`prepare` resets them to `pending`.
+   * Pull assignments and launch preparation for pending ones, ones stuck
+   * at `preparing` (e.g. a transient `ready` report failure or a daemon
+   * restart in that window; `launchPrepare`'s in-flight guard prevents
+   * duplicate prepares while one is already running in this process),
+   * and ones whose local clone vanished, without occupying a dispatch
+   * slot or blocking the poll loop (00007 AC3). Failed assignments are
+   * only retried after a maintainer re-`prepare` resets them to `pending`.
    */
   private async reconcileProjects(): Promise<void> {
     if (!this.identity?.workerId) {
@@ -348,6 +351,7 @@ export class WorkerDaemon {
       }
       const needsPrepare =
         assignment.status === 'pending' ||
+        assignment.status === 'preparing' ||
         (assignment.status !== 'failed' && !hasClone);
       if (needsPrepare) {
         this.launchPrepare(project);

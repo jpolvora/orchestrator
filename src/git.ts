@@ -2,11 +2,30 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-/** Run the external git CLI with credentials kept worker-local (00007). */
+const BRANCH_OK = /^(?!-)[A-Za-z0-9][A-Za-z0-9._/-]*$/;
+
+/** Whether `branch` is safe to pass as a git ref/branch argv (CR-005). */
+export function isValidBranch(branch: string): boolean {
+  return (
+    typeof branch === 'string' &&
+    BRANCH_OK.test(branch) &&
+    !branch.includes('..') &&
+    !branch.endsWith('/') &&
+    !branch.endsWith('.')
+  );
+}
+
+/**
+ * Run the external git CLI with credentials kept worker-local (00007).
+ * A command exceeding `timeoutMs` (default 10min) is SIGKILLed and the
+ * promise rejects naming the git args and the timeout (CR-002), so a
+ * hung fetch/clone/push cannot wedge the per-project queue forever.
+ */
 export function runGit(
   args: string[],
-  options: { cwd?: string } = {},
+  options: { cwd?: string; timeoutMs?: number } = {},
 ): Promise<string> {
+  const timeoutMs = options.timeoutMs ?? 600_000;
   return new Promise<string>((resolve, reject) => {
     let child;
     try {
@@ -21,6 +40,18 @@ export function runGit(
     }
     let stdout = '';
     let stderr = '';
+    let settled = false;
+    let timedOut = false;
+    const timeoutError = (): Error =>
+      new Error(`git ${args.join(' ')} timed out after ${timeoutMs}ms`);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // The close/error handler settles (as a timeout) regardless.
+      }
+    }, timeoutMs);
     child.stdout.on('data', (data: Buffer) => {
       stdout += data.toString('utf8');
     });
@@ -28,9 +59,27 @@ export function runGit(
       stderr += data.toString('utf8');
     });
     child.on('error', (error) => {
-      reject(new Error(`failed to start git: ${messageOf(error)}`));
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      reject(
+        timedOut
+          ? timeoutError()
+          : new Error(`failed to start git: ${messageOf(error)}`),
+      );
     });
     child.on('close', (code) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (timedOut) {
+        reject(timeoutError());
+        return;
+      }
       if (code === 0) {
         resolve(stdout);
         return;

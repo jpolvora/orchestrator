@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -15,6 +16,7 @@ import test from 'node:test';
 import { resolveWorkerConfig } from '../dist/worker/config.js';
 import { WorkerDaemon } from '../dist/worker/loop.js';
 import { openDatabase } from '../dist/db.js';
+import { isValidBranch, runGit } from '../dist/git.js';
 import { createOrchestratorServer } from '../dist/server.js';
 
 const ADMIN_PASSWORD = 'test-provisioning-password';
@@ -614,8 +616,8 @@ test('workspace endpoints absent + pull (AC13f/AC14)', async () => {
       branch: 'main',
       deliveryBranch: null,
       error: null,
-      createdAt: null,
-      updatedAt: null,
+      createdAt: project.createdAt,
+      updatedAt: project.updatedAt,
     });
 
     const unknownRes = await api(
@@ -649,6 +651,147 @@ test('workspace endpoints absent + pull (AC13f/AC14)', async () => {
     assert.equal(afterRes.status, 200);
     assert.equal(afterRes.body.status, 'ready');
     assert.equal(afterRes.body.headSha, sha);
+  } finally {
+    await harness.stop();
+  }
+});
+
+test('stuck preparing assignment with healthy clone reconciles to ready (CR-001)', async () => {
+  const harness = await startHarness();
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-provisioning-worker-'));
+  let daemon;
+  try {
+    const { origin, sha: mainSha } = createOrigin(harness.dir);
+    const session = await loginSession(harness);
+    const { worker, key } = await setupApprovedWorker(harness, session, 'reconcile-worker');
+    setupWorkerData(dataDir, worker, key, 'reconcile-worker');
+    const project = await createProject(harness, session, {
+      name: 'prov-reconcile',
+      repoUrl: origin,
+      branch: 'main',
+    });
+    await prepareAndWaitReady(harness, session, project, worker);
+
+    const runner = {
+      agentType: 'opencode',
+      async checkAvailable() {},
+      async run() {
+        return { exitCode: 0, summary: 'unused', filesChanged: [] };
+      },
+    };
+    daemon = new WorkerDaemon({
+      config: makeConfig(harness, { dataDir, key }),
+      runnerFactory: () => runner,
+    });
+    await daemon.start();
+    await waitFor(() => assignmentRow(harness, worker.id, project.id)?.status === 'ready');
+
+    // Simulate a lost `ready` report / daemon restart in that window: the
+    // server says `preparing` forever while the local clone is healthy.
+    harness.db
+      .prepare('UPDATE worker_projects SET status = ? WHERE workerId = ? AND projectId = ?')
+      .run('preparing', worker.id, project.id);
+    assert.equal(assignmentRow(harness, worker.id, project.id)?.status, 'preparing');
+
+    const recovered = await waitFor(() => {
+      const row = assignmentRow(harness, worker.id, project.id);
+      return row?.status === 'ready' ? row : null;
+    });
+    assert.equal(recovered.headSha, mainSha);
+    assert.ok(
+      existsSync(join(dataDir, 'projects', project.id, 'clone', '.git')),
+      'healthy clone still present',
+    );
+  } finally {
+    if (daemon) await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+    await harness.stop();
+  }
+});
+
+test('runGit rejects on timeout and isValidBranch guards refs (CR-002/CR-005)', async () => {
+  assert.equal(isValidBranch('main'), true);
+  assert.equal(isValidBranch('orchestrator/abc-123'), true);
+  assert.equal(isValidBranch('-evil'), false);
+  assert.equal(isValidBranch('--upload-pack=touch'), false);
+  assert.equal(isValidBranch('a..b'), false);
+  assert.equal(isValidBranch('a/'), false);
+  assert.equal(isValidBranch('a.'), false);
+  assert.equal(isValidBranch(''), false);
+
+  // Deterministic hang: a fake `git` (via PATH) that sleeps forever-ish;
+  // `exec` makes the shell itself the sleep process so SIGKILL reaches it.
+  const fakeBin = mkdtempSync(join(tmpdir(), 'orchestrator-fake-git-'));
+  const originalPath = process.env.PATH ?? '';
+  try {
+    writeFileSync(join(fakeBin, 'git'), '#!/bin/sh\nexec sleep 10\n');
+    chmodSync(join(fakeBin, 'git'), 0o755);
+    process.env.PATH = `${fakeBin}:${originalPath}`;
+    const startedAt = Date.now();
+    await assert.rejects(
+      runGit(['fetch', 'origin'], { timeoutMs: 100 }),
+      /git fetch origin timed out after 100ms/,
+    );
+    assert.ok(Date.now() - startedAt < 5000, 'timeout must kill promptly');
+  } finally {
+    process.env.PATH = originalPath;
+    rmSync(fakeBin, { recursive: true, force: true });
+  }
+});
+
+test('invalid branches rejected at create/pull/finish boundaries (CR-005)', async () => {
+  const harness = await startHarness();
+  try {
+    const { origin } = createOrigin(harness.dir);
+    const session = await loginSession(harness);
+    const { key } = await setupApprovedWorker(harness, session, 'branch-worker');
+
+    const badCreate = await api(
+      harness.base,
+      'POST',
+      '/api/v1/projects',
+      { name: 'prov-bad-branch', repoUrl: origin, branch: '-evil' },
+      { cookie: session.cookie },
+    );
+    assert.equal(badCreate.status, 400, JSON.stringify(badCreate.body));
+    assert.equal(badCreate.body.error, 'invalid_branch');
+
+    const project = await createProject(harness, session, {
+      name: 'prov-branch',
+      repoUrl: origin,
+      branch: 'main',
+    });
+
+    const badPull = await api(
+      harness.base,
+      'POST',
+      `/api/v1/projects/${project.id}/workspace/pull`,
+      { branch: 'bad..branch' },
+      { cookie: session.cookie },
+    );
+    assert.equal(badPull.status, 400, JSON.stringify(badPull.body));
+    assert.equal(badPull.body.error, 'invalid_branch');
+
+    const badFinish = await api(
+      harness.base,
+      'POST',
+      '/api/v1/dispatches/nonexistent-dispatch/finish',
+      {
+        summary: 'x',
+        filesChanged: [],
+        exitCode: 0,
+        delivery: { branch: '-evil', commitSha: 'abc', pushed: true },
+      },
+      { authorization: `Bearer ${key}` },
+    );
+    assert.equal(badFinish.status, 422, JSON.stringify(badFinish.body));
+    assert.equal(badFinish.body.error, 'invalid_evidence');
+    assert.ok(
+      badFinish.body.errors?.some((entry) =>
+        entry.includes('delivery.branch must be a valid branch name'),
+      ),
+      JSON.stringify(badFinish.body),
+    );
   } finally {
     await harness.stop();
   }

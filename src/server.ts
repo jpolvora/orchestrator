@@ -22,6 +22,7 @@ import {
   type CoordinatorConfig,
 } from './coordinator.js';
 import { createEventHub, type EventHub } from './events.js';
+import { isValidBranch } from './git.js';
 import type { AgentRunner } from './worker/agent-runner.js';
 import type {
   AgentDescriptor,
@@ -697,6 +698,14 @@ async function createProject(
   const name = requireString(body, 'name');
   const repoUrl = optionalString(body, 'repoUrl');
   const branch = optionalString(body, 'branch')?.trim() || null;
+  if (branch !== null && !isValidBranch(branch)) {
+    throw new HttpError(
+      400,
+      'invalid_branch',
+      '"branch" must be a valid branch name',
+      { branch },
+    );
+  }
   const id = randomUUID();
   const ts = now();
   db.prepare(
@@ -779,8 +788,8 @@ function getProjectWorkspace(
     branch: project.branch ?? null,
     deliveryBranch: null,
     error: null,
-    createdAt: null as unknown as string,
-    updatedAt: null as unknown as string,
+    createdAt: project.createdAt,
+    updatedAt: project.updatedAt,
   };
   json(res, 200, absent);
 }
@@ -799,6 +808,14 @@ async function pullProjectWorkspace(
   const body = await readJsonBody(req);
   const branchRaw = optionalString(body, 'branch');
   const branch = branchRaw?.trim() ? branchRaw.trim() : null;
+  if (branch !== null && !isValidBranch(branch)) {
+    throw new HttpError(
+      400,
+      'invalid_branch',
+      '"branch" must be a valid branch name',
+      { branch },
+    );
+  }
   try {
     const workspace = await workspaces.pullBranch(project, branch, {
       delivery: false,
@@ -1354,7 +1371,10 @@ async function finishDispatch(
     ...(handoff ? { handoff } : {}),
     ...(followUpTask ? { followUpTask } : {}),
   });
-  if (evidence.delivery?.pushed === true && evidence.delivery.branch) {
+  if (
+    evidence.delivery?.pushed === true &&
+    evidence.delivery.branch === `orchestrator/${dispatchId}`
+  ) {
     const taskForDelivery = getTask(db, existing.taskId);
     const projectForDelivery = taskForDelivery
       ? getProject(db, taskForDelivery.projectId)
@@ -1812,6 +1832,11 @@ function validateEvidence(input: Record<string, unknown>): {
       const pushedOk = typeof candidate.pushed === 'boolean';
       if (!branchOk) {
         errors.push('delivery.branch must be a string or null');
+      } else if (
+        candidate.branch !== null &&
+        !isValidBranch(candidate.branch as string)
+      ) {
+        errors.push('delivery.branch must be a valid branch name');
       }
       if (!commitShaOk) {
         errors.push('delivery.commitSha must be a string or null');
@@ -1819,7 +1844,13 @@ function validateEvidence(input: Record<string, unknown>): {
       if (!pushedOk) {
         errors.push('delivery.pushed must be a boolean');
       }
-      if (branchOk && commitShaOk && pushedOk) {
+      if (
+        branchOk &&
+        (candidate.branch === null ||
+          isValidBranch(candidate.branch as string)) &&
+        commitShaOk &&
+        pushedOk
+      ) {
         delivery = {
           branch: candidate.branch as string | null,
           commitSha: candidate.commitSha as string | null,

@@ -127,12 +127,25 @@ export class GitProjectManager implements ProjectManager {
   ): Promise<{ workdir: string; headSha: string }> {
     const worktree = this.worktreeDir(project, runId);
     const cloneDir = this.cloneDir(project);
-    const { headSha: sha } = await this.prepareProject(project);
-    await this.enqueue(project.id, async () => {
+    // One enqueue across sync + worktree-add (CR-006): inline cloneOrSync
+    // here rather than calling prepareProject inside the enqueue (a nested
+    // enqueue on the same chain would deadlock), and add the worktree at
+    // the explicit synced sha so the reported baseSha cannot go stale.
+    const sha = await this.enqueue(project.id, async () => {
+      const repoUrl = project.repoUrl;
+      if (!repoUrl || !repoUrl.trim()) {
+        throw new Error(`project ${project.id} has no repoUrl to clone`);
+      }
+      const synced = await cloneOrSync(
+        cloneDir,
+        repoUrl,
+        project.branch ?? null,
+      );
       mkdirSync(dirname(worktree), { recursive: true });
-      await runGit(['worktree', 'add', '--detach', worktree, 'HEAD'], {
+      await runGit(['worktree', 'add', '--detach', worktree, synced], {
         cwd: cloneDir,
       });
+      return synced;
     });
     return { workdir: worktree, headSha: sha };
   }
@@ -175,10 +188,16 @@ export class GitProjectManager implements ProjectManager {
         ],
         { cwd: input.workdir },
       );
-      await runGit(['push', 'origin', branch], { cwd: input.workdir });
       const commitSha = await headSha(input.workdir);
-      await runGit(['checkout', '--detach', 'HEAD'], { cwd: input.workdir });
-      await runGit(['branch', '-D', branch], { cwd: input.workdir });
+      await runGit(['push', 'origin', branch], { cwd: input.workdir });
+      // Push already succeeded (CR-003): local cleanup is best-effort and
+      // must never turn a pushed delivery into a reported failure.
+      try {
+        await runGit(['checkout', '--detach', 'HEAD'], { cwd: input.workdir });
+        await runGit(['branch', '-D', branch], { cwd: input.workdir });
+      } catch {
+        // Push already succeeded; local branch cleanup is best-effort.
+      }
       return { branch, commitSha, pushed: true };
     } catch (error) {
       try {
