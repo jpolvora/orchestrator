@@ -108,6 +108,33 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
       "description": "Path to the project changelog. Supports the {projectRoot} token; the resolved path must stay inside the project root.",
       "default": "{projectRoot}/CHANGELOG.md"
     },
+    "constitution": {
+      "type": "object",
+      "description": "Optional auto-maintained Product Constitution (spec 00089), owned by the sdw-project skill. Off by default; while disabled every entry point is a no-op exit 0.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Master toggle for the Product Constitution. When false or absent, sdw-project update/bootstrap/check and the delivery hook write nothing and exit 0.",
+          "default": false
+        },
+        "file": {
+          "type": "string",
+          "description": "Path to the constitution router file. Supports {projectRoot}, {specsDir} and {fileDir} tokens; the resolved path must stay inside the project root.",
+          "default": "{specsDir}/constitution.md"
+        },
+        "areasDir": {
+          "type": "string",
+          "description": "Directory of area-<slug>.md subfiles. Supports {projectRoot}, {specsDir} and {fileDir} tokens ({fileDir} is the router file directory); the resolved path must stay inside the project root. When absent it derives from the router file directory.",
+          "default": "{fileDir}/constitution"
+        },
+        "splitLines": {
+          "type": "integer",
+          "description": "Router line count above which full area content moves to area subfiles and only summaries and links stay in the router.",
+          "default": 300
+        }
+      },
+      "additionalProperties": false
+    },
     "stateDir": {
       "type": "string",
       "description": "Path to the directory storing run session state files. Supports tokens {projectRoot} and {skillsRoot}.",
@@ -279,6 +306,10 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
 | `pushDelivery` | `boolean` | `false` | Whether to automatically push delivery commits to remote origin |
 | `changelogEnabled` | `boolean` | `true` | Enable appending delivery records to the project changelog; `false` skips the append with exit `0` and writes nothing |
 | `changelogFile` | `string` | `"{projectRoot}/CHANGELOG.md"` | Changelog path; supports `{projectRoot}` and must resolve inside the project root |
+| `constitution.enabled` | `boolean` | `false` | Master toggle for the optional Product Constitution (`sdw-project`). When `false` or absent, `sdw-project update`/`bootstrap`/`check` and the delivery hook exit `0` writing nothing |
+| `constitution.file` | `string` | `"{specsDir}/constitution.md"` | Constitution router file path; supports `{projectRoot}`, `{specsDir}` and `{fileDir}` and must resolve inside the project root |
+| `constitution.areasDir` | `string` | `"{fileDir}/constitution"` | Directory of `area-<slug>.md` subfiles; supports `{projectRoot}`, `{specsDir}` and `{fileDir}` (the router file directory) and must resolve inside the project root. Absent derives from the router file directory |
+| `constitution.splitLines` | `integer` | `300` | Router line count above which full area content moves to area subfiles, keeping only summaries and links in the router |
 | `stateDir` | `string` | `"{projectRoot}/.sdw/state"` | Path to isolated execution run state directory (supports `{projectRoot}` and `{skillsRoot}`) |
 | `sandboxDir` | `string` | `"{projectRoot}/.sdw/sandbox"` | Root directory for `sdw-run --sandbox` clones; each run creates `{sandboxDir}/{runId}/repo`. Supports `{projectRoot}`, `{skillsRoot}`, and `{temp}` (OS temp directory). A custom value must resolve **outside** the project root; only the default may live inside it |
 | `skillsRoot` | `string` | — | Path to the active skills directory (supports `{projectRoot}` and `{skillsRoot}`) |
@@ -312,6 +343,8 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
 
 - `{projectRoot}`: Replaced by the absolute, forward-slash normalized path of the consumer project root (e.g., `C:/projects/my-app` or `/home/user/my-app`).
 - `{skillsRoot}`: Replaced by the absolute, forward-slash normalized path of the resolved active skills directory.
+- `{specsDir}`: Replaced by the resolved specifications directory (`constitution.file` / `constitution.areasDir` only).
+- `{fileDir}`: Replaced by the directory of the resolved `constitution.file` (`constitution.areasDir` only).
 
 ### 2.3 Default Configuration Baseline
 
@@ -324,6 +357,12 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
   "pushDelivery": false,
   "changelogEnabled": true,
   "changelogFile": "{projectRoot}/CHANGELOG.md",
+  "constitution": {
+    "enabled": false,
+    "file": "{specsDir}/constitution.md",
+    "areasDir": "{fileDir}/constitution",
+    "splitLines": 300
+  },
   "stateDir": "{projectRoot}/.sdw/state",
   "sandboxDir": "{projectRoot}/.sdw/sandbox",
   "autoResolveGaps": true,

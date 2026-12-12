@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { execSync, spawnSync } = require('child_process');
 const { parseAcceptanceCriteria } = require('./dag_planner.cjs');
+const { followUpRootFlag } = require('./harness_adapters.cjs');
 
 const CRITICITY_LEVELS = ['permissive', 'strict', 'perfectionist'];
 const DEFAULT_CRITICITY = 'strict';
@@ -134,6 +135,20 @@ function normOpt(value) {
   return str ? str : null;
 }
 
+function sandboxFenceFor(options = {}) {
+  const cloneRaw = options.fenceRoot || options.cloneRoot || options.sandboxRoot || null;
+  if (!cloneRaw) return null;
+  try {
+    const sandboxMod = require('./sandbox.cjs');
+    return sandboxMod.sandboxFenceOptions({
+      fenceRoot: cloneRaw,
+      sourceRoot: options.sourceRoot || null
+    });
+  } catch (e) {
+    return null;
+  }
+}
+
 /**
  * Resolves judge artifact paths under the run directory.
  */
@@ -219,7 +234,7 @@ function buildJudgeEnvelope(options) {
   } catch (_) {
     // fallback must never fail the run
   }
-  return {
+  const envelope = {
     type: 'judge',
     role: 'conformance_judge',
     slug,
@@ -229,8 +244,17 @@ function buildJudgeEnvelope(options) {
     skillsRoot: resolvedSkillsRoot,
     promptFile: paths.promptFileRel,
     verdictFile: paths.verdictFileRel,
-    submitCommand: `node "${resolvedSkillsRoot}/sdw-run/scripts/sdw_run.cjs" score submit --run-id ${runId} --verdict ${paths.verdictFileRel}`
+    submitCommand: `node "${resolvedSkillsRoot}/sdw-run/scripts/sdw_run.cjs" score submit --run-id ${runId} --verdict ${paths.verdictFileRel}${followUpRootFlag(targetRoot)}`
   };
+  const fenceOpts = sandboxFenceFor(options);
+  if (fenceOpts) {
+    envelope.fenceRoot = fenceOpts.fenceRoot;
+    envelope.sandboxRoot = fenceOpts.sandboxRoot;
+    envelope.cwd = fenceOpts.fenceRoot;
+    envelope.workingDir = fenceOpts.fenceRoot;
+    envelope.sandboxFence = fenceOpts.fenceText;
+  }
+  return envelope;
 }
 
 /**
@@ -290,6 +314,10 @@ function buildJudgePrompt(options) {
   lines.push('');
   lines.push('You are an independent acceptance-criteria judge. Decide, for every criterion below, whether the provided diff satisfies it.');
   lines.push('');
+  const fenceOpts = sandboxFenceFor(options);
+  if (fenceOpts) {
+    lines.push(fenceOpts.fenceText);
+  }
   lines.push(`## Criticity: ${criticityLevel}`);
   lines.push(CRITICITY_RUBRIC[criticityLevel]);
   lines.push('');

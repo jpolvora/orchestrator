@@ -292,7 +292,10 @@ function scanSpecsDir(options = {}) {
     return [];
   }
 
-  const files = fs.readdirSync(specsDir).filter(f => f.endsWith('.md') && f !== 'index.specs.md');
+  // Only specification filenames (`NNNNN-<slug>.md`, incl. `-vNN` revisions)
+  // are specifications: `index.specs.md`, the Product Constitution router
+  // (`constitution.md`), and any other root markdown are never scanned as specs.
+  const files = fs.readdirSync(specsDir).filter(f => parseSpecFilename(f));
   // Group original + versioned revisions by prefix+slug; the index tracks
   // only the latest file per group while history stays on disk.
   const groups = new Map();

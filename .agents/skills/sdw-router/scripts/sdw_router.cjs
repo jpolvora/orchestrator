@@ -211,6 +211,11 @@ const INTENT_RULES = {
     primaryKeywords: ['code-review', 'code review', 'review code', 'sdw-code-review', 'deep review'],
     secondaryKeywords: ['review findings', 'fix review', 'review fix plan', 'run review', 'review working tree', 'blocking findings', 'code review report'],
     recommendedOption: 'Run deep working-tree code review and fix planning using sdw-code-review'
+  },
+  'sdw-project': {
+    primaryKeywords: ['constitution', 'product constitution', 'current-state', 'current state', 'project rollup'],
+    secondaryKeywords: ['update constitution', 'bootstrap constitution', 'constitution check', 'constitution update', 'sdw-project'],
+    recommendedOption: 'Update, bootstrap, or check the product constitution using sdw-project'
   }
 };
 

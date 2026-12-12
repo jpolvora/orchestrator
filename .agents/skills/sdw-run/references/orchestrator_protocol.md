@@ -151,7 +151,7 @@ Step 4 turns each DAG task into a dispatched worker. Exactly one task is in flig
   - Rejects a second dispatch while one is in flight, naming the active task.
   - Rejects dispatch when every pending task is blocked, naming the missing dependency.
   - Reports exhaustion (and prints the `resume` command) once every task is `completed`.
-- **Envelope:** `runId`, `specSlug`, `taskId`, `title`, `status`, `sequence`, `promptFile`, `promptBytes`, `evidenceFile`, `specPath`, `workingDir`, `acIds`, `dependencies`, `subagentBrief`, `finishCommand`.
+- **Envelope:** `runId`, `specSlug`, `taskId`, `title`, `status`, `sequence`, `promptFile`, `promptBytes`, `evidenceFile`, `specPath`, `workingDir`, `acIds`, `dependencies`, `harness` (adapter, resolved model, resolved effort), `subagentBrief`, `finishCommand`.
 - **Abandon:** `node skills/sdw-run/scripts/sdw_run.cjs task abandon --run-id <runId> --task <taskId> --reason "<why>"`
   - Returns the task to `pending`, appends to `steps["4"].dispatch.abandonments`, clears the active dispatch.
 
@@ -163,7 +163,7 @@ Step 4 turns each DAG task into a dispatched worker. Exactly one task is in flig
   - `status`: Required; `success`, `partial`, `failed`, or `blocked`. Only `success` is accepted.
   - `acIds`: Non-empty subset of specification ACs.
   - `filesChanged`: Non-empty array of project-relative paths (no absolute paths, no `..` traversal, no `.git/`), files must exist on disk or be git-tracked deletions.
-  - `tests`: Optional or empty array `[]` for non-testable tasks (e.g. docs, configs).
+  - `tests`: Optional or empty array `[]` for non-testable tasks (e.g. docs, configs). Each entry is `{ name, status, command, result }`; `name` must be a non-empty string and `status` must be one of `passed`, `failed`, `skipped`.
   - `summary`: Non-empty string.
 - **Change Corroboration:** Dispatch records a baseline of the already-dirty paths with a SHA-256 of each. In the primary tree, at least one `filesChanged` path must be dirty now and either clean at dispatch or with different content, so edits inherited from an earlier task never corroborate. Non-git workspaces fall back to existence. Empty worktrees in worktree mode are rejected with code 1.
 - **DAG Dependency Gate:** Rejects completion if upstream DAG dependencies are not yet completed.
@@ -230,6 +230,7 @@ Step 8 delegates all final PR verification gates, remote publishing, SCM submiss
   `node skills/sdw-ship-pr/scripts/sdw_ship_pr.cjs --run-id <runId> --spec <slug> --root <targetRoot> [options]`
 - **Responsibilities Delegated to `sdw-ship-pr`:**
   - Evaluation of pre-PR instructions and lifecycle commands (`prePrCommand`, `prePrInstructions`).
+  - Constitution hook (when `constitution.enabled` is true): runs `sdw-project update --spec <slug>` in the pre-PR gates and includes the changed constitution files in the delivery commit before push; a failed update is recorded on the board and delivery continues.
   - Pre-PR build and test verification gates (`requiredBuild`, `runAllTests`).
   - Remote branch pushing (`pushDelivery` or `--push`).
   - Pull request creation and idempotent reuse across SCM providers (`github`, `ado`, `none`). The PR base is `branching.integrationBranch`; an explicit `--base` and the legacy fallbacks keep lower priority.
@@ -293,8 +294,10 @@ Re-executes an already delivered specification in refinement mode instead of imp
 - **Execution:** every step runs with the clone as project root. Run state and artifacts live in the clone, so the source `.sdw/state` is untouched and `status`/`resume` on the source never see sandbox runs.
 - **Delivery isolation:** `pushDelivery` and `scmProvider` are forced off in memory, Step 8 invokes `sdw-ship-pr --dry-run` without `--push`, and the removed `origin` blocks accidental pushes. Real verification comes from the Step 4 gates; `sdw-ship-pr` simulates its own pre-PR command/build/test gates under `--dry-run`.
 - **Dirty source:** the clone is cut from the commit, so uncommitted work is excluded; the CLI warns and records `baselineDirty: true`.
-- **Paths:** dispatch envelopes and task prompts print absolute sandbox paths, the working directory is the clone root, and `task finish` / `resume` commands carry `--root <clonePath>`.
+- **Paths:** dispatch envelopes and task prompts print absolute sandbox paths, the working directory is the clone root, and every follow-up command (`task finish`, `resume`, `score submit`, `review submit`, `review fix-finish`) carries `--root <clonePath>`.
 - **Lifecycle:** `sandbox list`, `sandbox report --run-id`, `sandbox clean --run-id`. The report is refreshed after `run`, `resume`, and `task finish`; cleanup is always proposed, never automatic, and keeps `sandbox.json` plus `report.md`. Creation halts when the resolved target directory already exists, naming the `sandbox clean --run-id` command; `sandbox clean` also removes an orphaned target left by an interrupted creation (no metadata).
+- **Promote:** `sandbox promote --run-id <id>` (add `--dry-run` for the plan only) fails closed on unknown/cleaned runs, incomplete clone verdicts, dirty or detached real trees, non-ancestor bases, excluded paths, and divergent local `sdw-sandbox/{runId}` branches. Eligible runs fetch `sdw-sandbox/{runId}` from the clone and merge it into `<featurePrefix><slug>` (created from the local work lane or `HEAD` when absent); conflicts abort, restore the original branch, and keep the clone. A clean merge is recorded `pending-eval` before configured gates, the Step 5 judge, and Step 7 review re-evaluate the merged delta; only all-pass records `ship-ready` (`status: promoted`) in `sandbox.json` and a `## Promotion` report section. Re-promoting `ship-ready` reports the existing promotion; re-promoting `pending-eval` resumes evaluation without re-merging. Promotion never pushes, opens a pull request, or copies clone run state. Non-command judge and review modes pause with exit 5 and write `promote-judge.envelope.json` / `promote-review.envelope.json` under the run's `promote-eval` directory, naming the expected `promote-judge.verdict.json` / `promote-review.report.json` paths; writing those artifacts and re-running `sandbox promote` resumes evaluation on the same tip, while a moved tip invalidates the verdict/report bound to the previous tip (the stale artifacts are discarded and a fresh verdict/report for the new tip is required).
+- **Fence:** every sandbox-mode dispatch prompt and envelope names the absolute clone root (`--root`) as the exclusive write directory and working directory, prohibiting writes to the source workspace, OS/home locations, or through the linked `node_modules` junction. Sandbox evidence whose `filesChanged` resolves outside that fence (absolute-outside, `..` traversal, or junction escape) is rejected at `task finish` before any checkpoint commit.
 - **Limits:** a clone is a filesystem and git boundary, not a security sandbox. Worker commands still run with the host credentials and network.
 
 ## 11. Harness Adapter Layer & Multi-Harness Dispatch Protocol (Spec 00078)
@@ -303,20 +306,23 @@ The Harness Adapter Layer (`skills/sdw-run/scripts/harness_adapters.cjs`) abstra
 
 - **Auto-Detection (`adapter: "auto"`):** Evaluates environment markers:
   - `antigravity`: `ANTIGRAVITY_APP` or `AGY_SESSION_ID`
+  - `dsh`: `DSH_USER_AGENT_SUFFIX` starting with `dsh-profile/` (env-only; no filesystem fallback)
   - `claude-code`: `CLAUDE_CODE` or `CLAUDE_PROJECT_DIR`
   - `opencode`: `OPENCODE_API_KEY` or `OPENCODE_RUN`
   - `cursor`: `CURSOR_PROJECT_DIR`
   - `generic`: Default fallback when no specific markers match
-- **Dispatch Formatting:**
-  - `antigravity`: Emits `invoke_subagent` envelope with `TypeName`, `Role`, `Prompt`, and `Model`.
-  - `opencode`: Emits `opencode run -m <model>` CLI execution command.
-  - `claude-code`: Emits Claude Code subagent execution prompt instruction.
-  - `generic`: Emits generic child process execution command.
+- **Dispatch Formatting:** CLI adapters embed the shared prompt instruction text (shell-escaped) and omit model flags for the `current` sentinel:
+  - `antigravity`: Emits `agy -p "<promptText>" [--model <model>] [--effort <effort>]` CLI execution command.
+  - `dsh`: Emits `dsh headless "<promptText>"` CLI execution command; model/effort stay envelope metadata.
+  - `opencode`: Emits `opencode run [-m <model>] [--variant <effort>] "<promptText>"` CLI execution command.
+  - `claude-code`: Emits `claude -p "<promptText>" [--model <model>]` CLI execution command.
+  - `cursor`: Emits `agent -p --trust --force [--model <model>] "<promptText>"` CLI execution command.
+  - `generic`: Emits generic child process execution instruction.
 - **Model & Effort Precedence:**
   1. Specification frontmatter overrides (`model: ...`, `effort: ...`).
   2. Project configuration defaults (`harness.subagent.defaultModel`, `harness.subagent.defaultEffort`).
   3. Built-in defaults (`model: "flash"`, `effort: "low"`).
-- **Confirmation Modality:** Maps to `ask_question` in Antigravity and interactive `readline` in generic/terminal environments.
+- **Confirmation Modality:** Maps to `ask_question` in Antigravity and interactive `readline` in generic/terminal environments (including `dsh`, `claude-code`, `opencode`, and `cursor`).
 
 
 

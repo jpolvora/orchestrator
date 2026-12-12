@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { followUpRootFlag } = require('./harness_adapters.cjs');
 
 const DEFAULT_MODE = 'subagent';
 const DEFAULT_MAX_ITERATIONS = 5;
@@ -23,6 +24,20 @@ function normOpt(val) {
   if (val === undefined || val === null) return null;
   const s = String(val).trim();
   return s.length > 0 ? s : null;
+}
+
+function sandboxFenceFor(options = {}) {
+  const cloneRaw = options.fenceRoot || options.cloneRoot || options.sandboxRoot || null;
+  if (!cloneRaw) return null;
+  try {
+    const sandboxMod = require('./sandbox.cjs');
+    return sandboxMod.sandboxFenceOptions({
+      fenceRoot: cloneRaw,
+      sourceRoot: options.sourceRoot || null
+    });
+  } catch (e) {
+    return null;
+  }
 }
 
 /**
@@ -162,7 +177,7 @@ function buildReviewerEnvelope(options = {}) {
     // fallback must never fail the run
   }
 
-  return {
+  const envelope = {
     type: 'review',
     role: 'code_reviewer',
     permissions: 'read_only',
@@ -174,8 +189,17 @@ function buildReviewerEnvelope(options = {}) {
     skillsRoot: resolvedSkillsRoot,
     promptFile: paths.promptFileRel,
     reportFile: paths.reportFileRel,
-    submitCommand: `node "${resolvedSkillsRoot}/sdw-run/scripts/sdw_run.cjs" review submit --run-id ${runId} --report ${paths.reportFileRel}`
+    submitCommand: `node "${resolvedSkillsRoot}/sdw-run/scripts/sdw_run.cjs" review submit --run-id ${runId} --report ${paths.reportFileRel}${followUpRootFlag(targetRoot)}`
   };
+  const fenceOpts = sandboxFenceFor(options);
+  if (fenceOpts) {
+    envelope.fenceRoot = fenceOpts.fenceRoot;
+    envelope.sandboxRoot = fenceOpts.sandboxRoot;
+    envelope.cwd = fenceOpts.fenceRoot;
+    envelope.workingDir = fenceOpts.fenceRoot;
+    envelope.sandboxFence = fenceOpts.fenceText;
+  }
+  return envelope;
 }
 
 /**
@@ -202,6 +226,10 @@ function buildReviewerPrompt(options = {}) {
   lines.push('- **Review Mode:** fresh_context_subagent');
   lines.push('- **Access Level:** strictly read-only (zero file mutations permitted)');
   lines.push('');
+  const fenceOpts = sandboxFenceFor(options);
+  if (fenceOpts) {
+    lines.push(fenceOpts.fenceText);
+  }
   lines.push('## Fenced Context & Security Guardrails');
   lines.push('You are an impartial, fresh-context code reviewer. You have no prior conversation turns or implementation transcript.');
   lines.push('- **PROHIBITION:** You are strictly forbidden from modifying, creating, or deleting files in the workspace.');
@@ -432,7 +460,7 @@ function buildFixerEnvelope(options = {}) {
   });
   const targetFiles = Array.from(targetFilesSet);
 
-  return {
+  const envelope = {
     type: 'fix',
     role: 'review_fixer',
     slug,
@@ -444,8 +472,17 @@ function buildFixerEnvelope(options = {}) {
     skillsRoot: resolvedSkillsRoot,
     promptFile: paths.fixPromptFileRel,
     evidenceFile: paths.fixEvidenceFileRel,
-    finishCommand: `node "${resolvedSkillsRoot}/sdw-run/scripts/sdw_run.cjs" review fix-finish --run-id ${runId} --evidence ${paths.fixEvidenceFileRel}`
+    finishCommand: `node "${resolvedSkillsRoot}/sdw-run/scripts/sdw_run.cjs" review fix-finish --run-id ${runId} --evidence ${paths.fixEvidenceFileRel}${followUpRootFlag(targetRoot)}`
   };
+  const fenceOpts = sandboxFenceFor(options);
+  if (fenceOpts) {
+    envelope.fenceRoot = fenceOpts.fenceRoot;
+    envelope.sandboxRoot = fenceOpts.sandboxRoot;
+    envelope.cwd = fenceOpts.fenceRoot;
+    envelope.workingDir = fenceOpts.fenceRoot;
+    envelope.sandboxFence = fenceOpts.fenceText;
+  }
+  return envelope;
 }
 
 /**
@@ -469,6 +506,10 @@ function buildFixerPrompt(options = {}) {
   lines.push(`- **Run ID:** ${runId || 'unknown'}`);
   lines.push('- **Role:** review_fixer (surgical remediation subagent)');
   lines.push('');
+  const fixerFenceOpts = sandboxFenceFor(options);
+  if (fixerFenceOpts) {
+    lines.push(fixerFenceOpts.fenceText);
+  }
   lines.push('## Scope Fence & Target Files');
   lines.push('Your modifications are strictly enclosed by the scope fence below:');
   lines.push('- **Permitted target files:**');

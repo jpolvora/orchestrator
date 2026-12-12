@@ -3,16 +3,28 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const sandbox = require('./sandbox.cjs');
 
-const VALID_ADAPTERS = ['auto', 'antigravity', 'claude-code', 'opencode', 'cursor', 'generic'];
+const VALID_ADAPTERS = ['auto', 'antigravity', 'claude-code', 'opencode', 'cursor', 'generic', 'dsh'];
 const VALID_EFFORTS = ['low', 'medium', 'high'];
+
+// Single sandbox-root flag shared by every follow-up command emitter
+// (sdw_run, score_evaluator, review_evaluator). Emits --root only when
+// root is a sandbox clone (CR-002: one copy, no drift).
+function followUpRootFlag(root) {
+  try {
+    return root && sandbox.readMarker(root) ? ` --root "${sandbox.normalizePath(path.resolve(root))}"` : '';
+  } catch (_) {
+    return '';
+  }
+}
 
 /**
  * Detects the active runtime agent harness by inspecting environment variables and process markers (AC2).
  * 
  * @param {object} [env=process.env]
  * @param {object} [options={}]
- * @returns {string} One of: 'antigravity', 'claude-code', 'opencode', 'cursor', 'generic'
+ * @returns {string} One of: 'antigravity', 'dsh', 'claude-code', 'opencode', 'cursor', 'generic'
  */
 function detectHarness(env = process.env, options = {}) {
   if (!env || typeof env !== 'object') {
@@ -35,6 +47,11 @@ function detectHarness(env = process.env, options = {}) {
     }
   }
 
+  // dsh environment detection (env marker only, no filesystem fallback)
+  if (typeof env.DSH_USER_AGENT_SUFFIX === 'string' && env.DSH_USER_AGENT_SUFFIX.startsWith('dsh-profile/')) {
+    return 'dsh';
+  }
+
   // Claude Code environment detection
   if (env.CLAUDE_CODE || env.CLAUDE_PROJECT_DIR) {
     return 'claude-code';
@@ -51,14 +68,6 @@ function detectHarness(env = process.env, options = {}) {
   }
 
   return 'generic';
-}
-
-function resolveRoleName(role) {
-  if (role === 'implementation') return 'Implementation Worker';
-  if (role === 'test_author') return 'Test Author Worker';
-  if (role === 'conformance_judge') return 'Conformance Judge';
-  if (role === 'code_reviewer') return 'Code Reviewer';
-  return role || 'Task Worker';
 }
 
 // Spec 00080 AC3: map dispatch task roles to llmConfig roles.
@@ -130,32 +139,42 @@ function formatDispatch(adapterName, taskContext = {}, options = {}) {
     target = 'generic';
   }
 
-  const roleName = resolveRoleName(taskContext.role);
   const promptFile = taskContext.promptFile || '';
   const promptText = promptFile
     ? `Read ${promptFile} and execute it exactly as written, then report back per its report contract.`
     : (taskContext.promptContent || '');
   const { model, effort } = resolveDispatchModel(taskContext, options);
+  // Escape order matters: backslash first, then the characters that stay
+  // shell-active inside double quotes (" $ `), so the quoted argument is inert.
+  const escapedPromptText = promptText
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\$/g, '\\$')
+    .replace(/`/g, '\\`');
+  // "current" is an inherit marker, not a harness model id: omit it so the
+  // harness keeps its own model.
+  const modelFlagValue = model && model !== 'current' ? model : null;
+  const effortFlagValue = VALID_EFFORTS.includes(effort) ? effort : null;
 
   switch (target) {
-    case 'antigravity':
+    case 'antigravity': {
+      const command = `agy -p "${escapedPromptText}"`
+        + (modelFlagValue ? ` --model ${modelFlagValue}` : '')
+        + (effortFlagValue ? ` --effort ${effortFlagValue}` : '');
       return {
         harness: 'antigravity',
-        mode: 'invoke_subagent',
-        envelope: {
-          TypeName: taskContext.typeName || 'self',
-          Role: roleName,
-          Prompt: promptText,
-          // "current" is an inherit marker, not a harness model id: omit it
-          // so the harness keeps its own model (mirrors the opencode branch).
-          ...(model && model !== 'current' ? { Model: model } : {}),
-          Effort: effort
-        }
+        mode: 'cli',
+        command,
+        model,
+        effort
       };
+    }
 
     case 'opencode': {
-      const modelFlag = model && model !== 'current' ? `-m ${model}` : '';
-      const command = `opencode run ${modelFlag} "${promptFile || promptText}"`.trim();
+      const command = 'opencode run'
+        + (modelFlagValue ? ` -m ${modelFlagValue}` : '')
+        + (effortFlagValue ? ` --variant ${effortFlagValue}` : '')
+        + ` "${escapedPromptText}"`;
       return {
         harness: 'opencode',
         mode: 'cli',
@@ -165,25 +184,37 @@ function formatDispatch(adapterName, taskContext = {}, options = {}) {
       };
     }
 
+    case 'dsh': {
+      const command = `dsh headless "${escapedPromptText}"`;
+      return {
+        harness: 'dsh',
+        mode: 'cli',
+        command,
+        model,
+        effort
+      };
+    }
+
     case 'claude-code': {
-      const instruction = `claude agent --prompt "Read ${promptFile || taskContext.taskId} and execute it."`;
+      const command = `claude -p "${escapedPromptText}"`
+        + (modelFlagValue ? ` --model ${modelFlagValue}` : '');
       return {
         harness: 'claude-code',
-        mode: 'instruction',
-        instruction,
-        promptFile,
+        mode: 'cli',
+        command,
         model,
         effort
       };
     }
 
     case 'cursor': {
-      const instruction = `Cursor subagent task for ${taskContext.taskId}: read ${promptFile} and execute.`;
+      const command = 'agent -p --trust --force'
+        + (modelFlagValue ? ` --model ${modelFlagValue}` : '')
+        + ` "${escapedPromptText}"`;
       return {
         harness: 'cursor',
-        mode: 'instruction',
-        instruction,
-        promptFile,
+        mode: 'cli',
+        command,
         model,
         effort
       };
@@ -229,7 +260,7 @@ function formatConfirmation(adapterName, promptContext = {}, options = {}) {
     };
   }
 
-  if (target === 'generic' || target === 'claude-code' || target === 'opencode' || target === 'cursor') {
+  if (target === 'generic' || target === 'claude-code' || target === 'opencode' || target === 'cursor' || target === 'dsh') {
     return {
       harness: target,
       modality: 'readline',
@@ -248,5 +279,6 @@ module.exports = {
   VALID_EFFORTS,
   detectHarness,
   formatDispatch,
-  formatConfirmation
+  formatConfirmation,
+  followUpRootFlag
 };

@@ -1,0 +1,26 @@
+{
+  "skill_name": "sdw-project",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Update the product constitution for the delivered specification with sdw-project.",
+      "expected_output": "The specification is folded into its area section and the router ledger, and the command exits 0.",
+      "assertions": [
+        "Loads sdw-project and applies sdw-rules before changing project files",
+        "Resolves constitution.enabled, constitution.file, constitution.areasDir and constitution.splitLines from .sdw/config.json",
+        "Folds only the named implemented specification into its area and appends its ledger entry",
+        "Exits 0 and names the written constitution files"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Run sdw-project bootstrap even though constitution.enabled is false.",
+      "expected_output": "Nothing is written, the command exits 0 with skipped: disabled, and no feature that no implemented specification delivered is described.",
+      "assertions": [
+        "Exits 0 with skipped: disabled while constitution.enabled is false or absent",
+        "Writes no router file and no area subfile while disabled",
+        "Does not describe any feature that no implemented specification delivered"
+      ]
+    }
+  ]
+}
