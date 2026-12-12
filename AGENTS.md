@@ -105,6 +105,14 @@ npm ci && npm run build && npm test
   hash routes `#/` + `#/projects/:id` + `#/runs/:dispatchId`); session cookie
   auth, API-gated reads, `run:log` WS tail with 5s polling fallback.
 - Surgical diffs, portable relative paths, no secrets/DBs in repo, tokens per §6.
+- **No backward/legacy compatibility:** this is a new project with no released
+  consumers to protect. Specs and implementations must always choose the best
+  current design — replace old behavior outright instead of adding shims, dual
+  paths, migrations for pre-release databases, or deprecation layers. Breaking
+  API/schema/behavior changes are expected; update tests, docs (§9), and specs
+  in the same delivery, and recreate early databases/worker state from scratch
+  when needed. If a design choice exists only to preserve an old behavior,
+  delete the old behavior instead.
 
 ## 6. Deployment topology & placeholder tokens
 
