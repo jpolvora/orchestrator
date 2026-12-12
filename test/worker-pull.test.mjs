@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -149,6 +149,45 @@ async function dispatchStatus(harness, session, dispatchId) {
   return response.body.find((entry) => entry.id === dispatchId)?.status ?? null;
 }
 
+function markProjectReady(harness, workerId, projectId) {
+  const ts = new Date().toISOString();
+  harness.db
+    .prepare(
+      `INSERT INTO worker_projects (workerId, projectId, status, headSha, error, createdAt, updatedAt)
+       VALUES (?, ?, 'ready', 'fake-head-sha', NULL, ?, ?)
+       ON CONFLICT(workerId, projectId) DO UPDATE SET status = 'ready', headSha = 'fake-head-sha', updatedAt = excluded.updatedAt`,
+    )
+    .run(workerId, projectId, ts, ts);
+}
+
+function makeFakeProjectManager(dataDir) {
+  return {
+    async prepareProject() {
+      return { headSha: 'fake-head-sha' };
+    },
+    hasClone() {
+      return true;
+    },
+    async prepareRunWorktree(project, runId) {
+      const workdir = join(dataDir, 'projects', project.id, 'worktrees', runId);
+      mkdirSync(workdir, { recursive: true });
+      return { workdir, headSha: 'fake-head-sha' };
+    },
+    async captureFilesChanged() {
+      return [];
+    },
+    async deliverWorktree(_project, { baseSha }) {
+      return { branch: null, commitSha: baseSha, pushed: false };
+    },
+    async removeWorktree(project, runId) {
+      rmSync(join(dataDir, 'projects', project.id, 'worktrees', runId), {
+        recursive: true,
+        force: true,
+      });
+    },
+  };
+}
+
 function makeConfig(harness, { dataDir, key = null, name = 'test-worker', poll = 150, heartbeat = 200 }) {
   const base = resolveWorkerConfig({
     ORCHESTRATOR_URL: harness.base,
@@ -207,6 +246,7 @@ test('worker poll/claim/runner-handoff/heartbeat/log/finish against the real ser
     socket.on('message', (raw) => messages.push(JSON.parse(raw.toString())));
 
     const project = await createProject(harness, session);
+    markProjectReady(harness, worker.id, project.id);
     const agyTask = await createTask(harness, session, project.id, 'agy-work');
     const agyDispatch = await dispatchTask(harness, session, agyTask.id, { agentType: 'agy' });
     const task = await createTask(harness, session, project.id, 'opencode-work');
@@ -216,6 +256,7 @@ test('worker poll/claim/runner-handoff/heartbeat/log/finish against the real ser
     daemon = new WorkerDaemon({
       config: makeConfig(harness, { dataDir, key }),
       runnerFactory: () => runner,
+      projectManager: makeFakeProjectManager(dataDir),
     });
     await daemon.start();
 
@@ -230,16 +271,22 @@ test('worker poll/claim/runner-handoff/heartbeat/log/finish against the real ser
       .get(dispatch.id);
     assert.equal(runRow.status, 'succeeded');
     assert.equal(runRow.exitCode, 0);
+    // Runner self-reported filesChanged is ignored; the (empty) git capture wins.
     assert.deepEqual(JSON.parse(runRow.evidenceJson), {
       summary: 'did the thing',
-      filesChanged: ['src/a.ts'],
+      filesChanged: [],
       exitCode: 0,
+      delivery: { branch: null, commitSha: 'fake-head-sha', pushed: false },
     });
 
-    // Runner handoff: prompt carries task title/spec, workdir is runs/{runId}.
+    // Runner handoff: prompt carries task title/spec, workdir is the per-run worktree.
     assert.match(runner.record.prompt, /opencode-work/);
     assert.match(runner.record.prompt, /# opencode-work spec/);
-    assert.ok(runner.record.workdir.startsWith(join(dataDir, 'runs')));
+    assert.ok(
+      runner.record.workdir.startsWith(
+        join(dataDir, 'projects', project.id, 'worktrees'),
+      ),
+    );
     assert.ok(runner.record.workdir.endsWith(runRow.id));
 
     // Log streaming persisted server-side.
@@ -294,6 +341,7 @@ test('heartbeat failing three times terminates the agent and marks the run faile
       JSON.stringify({ workerId: worker.id, workerKey: key, name: 'kill-worker' }),
     );
     const project = await createProject(harness, session);
+    markProjectReady(harness, worker.id, project.id);
     const task = await createTask(harness, session, project.id, 'doomed');
     const dispatch = await dispatchTask(harness, session, task.id);
 
@@ -328,6 +376,7 @@ test('heartbeat failing three times terminates the agent and marks the run faile
       config: makeConfig(harness, { dataDir, key, poll: 100, heartbeat: 100 }),
       client: flakyClient,
       runnerFactory: () => slowRunner,
+      projectManager: makeFakeProjectManager(dataDir),
     });
     await daemon.start();
 
@@ -409,11 +458,13 @@ test('worker identity persists across restarts without duplicate subscribe', asy
     assert.equal(task.status, 201);
     const dispatch = await api(harness.base, 'POST', `/api/v1/tasks/${task.body.id}/dispatch`, {});
     assert.equal(dispatch.status, 201);
+    markProjectReady(harness, identity.workerId, project.body.id);
 
     const runner = new FakeSuccessRunner(0);
     third = new WorkerDaemon({
       config: makeConfig(harness, { dataDir, name: 'reuse-worker', poll: 100, heartbeat: 200 }),
       runnerFactory: () => runner,
+      projectManager: makeFakeProjectManager(dataDir),
     });
     await third.start();
     await waitFor(async () => {

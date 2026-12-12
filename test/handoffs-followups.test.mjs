@@ -70,6 +70,17 @@ async function api(base, method, path, body, headers = {}) {
   };
 }
 
+function markProjectReady(harness, workerId, projectId) {
+  const ts = new Date().toISOString();
+  harness.db
+    .prepare(
+      `INSERT INTO worker_projects (workerId, projectId, status, headSha, error, createdAt, updatedAt)
+       VALUES (?, ?, 'ready', 'fake-head-sha', NULL, ?, ?)
+       ON CONFLICT(workerId, projectId) DO UPDATE SET status = 'ready', headSha = 'fake-head-sha', updatedAt = excluded.updatedAt`,
+    )
+    .run(workerId, projectId, ts, ts);
+}
+
 function handoffPayload(status = 'failed', extra = {}) {
   return {
     status,
@@ -535,6 +546,10 @@ test('AC8 unknown adapter and missing command fail fast with a clear error', asy
       async postHeartbeat() {},
       async postRunLog() {},
       async finishDispatch() {},
+      async listProjectAssignments() {
+        return [];
+      },
+      async reportProjectStatus() {},
     };
     const base = resolveWorkerConfig({
       ORCHESTRATOR_URL: harness.base,
@@ -718,6 +733,7 @@ test('AC10 heartbeat re-advertises capabilities and next matches only those', as
         { cookie },
       )
     ).body;
+    markProjectReady(harness, agy.worker.id, project.id);
     const mkTask = async (title, agentType) => {
       const task = (
         await api(

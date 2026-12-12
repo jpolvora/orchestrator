@@ -16,6 +16,8 @@ import {
 } from './client.js';
 import type { WorkerConfig } from './config.js';
 import { loadIdentity, saveIdentity, type WorkerIdentity } from './identity.js';
+import { GitProjectManager, type ProjectManager } from './project.js';
+import type { DeliveryInfo, ProjectSummary } from '../types.js';
 
 /** Local record of the most recent job outcome (survives as last-run.json). */
 export interface LocalRunRecord {
@@ -30,7 +32,14 @@ export interface DaemonOptions {
   config: WorkerConfig;
   client?: WorkerClient;
   runnerFactory?: (agentType: string) => AgentRunner;
+  projectManager?: ProjectManager;
 }
+
+const NO_DELIVERY: DeliveryInfo = {
+  branch: null,
+  commitSha: null,
+  pushed: false,
+};
 
 const LOG_CHUNK_CHARS = 16000;
 /** AC6: three consecutive heartbeat failures terminate the agent process. */
@@ -106,6 +115,8 @@ export class WorkerDaemon {
   private readonly config: WorkerConfig;
   private readonly client: WorkerClient;
   private readonly runnerFactory: (agentType: string) => AgentRunner;
+  private readonly projectManager: ProjectManager;
+  private readonly preparingProjects = new Map<string, Promise<void>>();
   private identity: WorkerIdentity | null = null;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
@@ -120,6 +131,9 @@ export class WorkerDaemon {
     this.config = options.config;
     this.client = options.client ?? realWorkerClient;
     this.runnerFactory = options.runnerFactory ?? createRunner;
+    this.projectManager =
+      options.projectManager ??
+      new GitProjectManager(options.config.projectsDir);
   }
 
   /** Current slot occupancy for heartbeats, logs, and tests. */
@@ -260,6 +274,13 @@ export class WorkerDaemon {
         return;
       }
     }
+    try {
+      await this.reconcileProjects();
+    } catch (error) {
+      logEvent('warn', 'project_reconcile_failed', {
+        message: messageOf(error),
+      });
+    }
     if (this.activeJobs.size >= this.config.slotsTotal) {
       return;
     }
@@ -286,6 +307,126 @@ export class WorkerDaemon {
       }
     } finally {
       this.pollInFlight = false;
+    }
+  }
+
+  /**
+   * Pull assignments and launch preparation for pending ones (and ones
+   * whose local clone vanished) without occupying a dispatch slot or
+   * blocking the poll loop (00007 AC3). Failed assignments are only
+   * retried after a maintainer re-`prepare` resets them to `pending`.
+   */
+  private async reconcileProjects(): Promise<void> {
+    if (!this.identity?.workerId) {
+      return;
+    }
+    let assignments;
+    try {
+      assignments = await this.client.listProjectAssignments(
+        this.config.orchestratorUrl,
+        this.effectiveKey(),
+      );
+    } catch (error) {
+      logEvent('warn', 'project_assignments_failed', {
+        message: messageOf(error),
+      });
+      return;
+    }
+    if (!Array.isArray(assignments)) {
+      return;
+    }
+    for (const assignment of assignments) {
+      const project = assignment?.project;
+      if (!project?.id) {
+        continue;
+      }
+      let hasClone = false;
+      try {
+        hasClone = this.projectManager.hasClone(project);
+      } catch {
+        hasClone = false;
+      }
+      const needsPrepare =
+        assignment.status === 'pending' ||
+        (assignment.status !== 'failed' && !hasClone);
+      if (needsPrepare) {
+        this.launchPrepare(project);
+      }
+    }
+  }
+
+  private launchPrepare(project: ProjectSummary): void {
+    if (this.preparingProjects.has(project.id)) {
+      return;
+    }
+    const job = this.prepareProject(project);
+    this.preparingProjects.set(project.id, job);
+    void job
+      .catch(() => {})
+      .finally(() => {
+        if (this.preparingProjects.get(project.id) === job) {
+          this.preparingProjects.delete(project.id);
+        }
+      });
+  }
+
+  private async prepareProject(project: ProjectSummary): Promise<void> {
+    logEvent('info', 'project_prepare_started', {
+      projectId: project.id,
+      workerId: this.identity?.workerId ?? null,
+    });
+    try {
+      try {
+        await this.client.reportProjectStatus(
+          this.config.orchestratorUrl,
+          this.effectiveKey(),
+          project.id,
+          'preparing',
+        );
+      } catch (error) {
+        logEvent('warn', 'project_status_report_failed', {
+          projectId: project.id,
+          status: 'preparing',
+          message: messageOf(error),
+        });
+      }
+      const { headSha } = await this.projectManager.prepareProject(project);
+      try {
+        await this.client.reportProjectStatus(
+          this.config.orchestratorUrl,
+          this.effectiveKey(),
+          project.id,
+          'ready',
+          { headSha },
+        );
+      } catch (error) {
+        logEvent('warn', 'project_status_report_failed', {
+          projectId: project.id,
+          status: 'ready',
+          message: messageOf(error),
+        });
+      }
+      logEvent('info', 'project_prepared', {
+        projectId: project.id,
+        headSha,
+      });
+    } catch (error) {
+      const message = messageOf(error);
+      try {
+        await this.client.reportProjectStatus(
+          this.config.orchestratorUrl,
+          this.effectiveKey(),
+          project.id,
+          'failed',
+          { error: message },
+        );
+      } catch {
+        // Best-effort status report; the failure is logged below.
+      }
+      logEvent('warn', 'project_prepare_failed', {
+        projectId: project.id,
+        message,
+      });
     }
   }
 
@@ -400,8 +541,12 @@ export class WorkerDaemon {
     entry: ActiveJobEntry,
   ): Promise<void> {
     const { dispatch, run, task } = claimed;
-    mkdirSync(join(this.config.runsDir, run.id), { recursive: true });
-    const workdir = join(this.config.runsDir, run.id);
+    const project: ProjectSummary = claimed.project ?? {
+      id: task.projectId,
+      name: task.projectId,
+      repoUrl: null,
+      branch: null,
+    };
     const prompt = buildPrompt({
       title: task.title,
       specMarkdown: task.specMarkdown,
@@ -459,20 +604,76 @@ export class WorkerDaemon {
       runId: run.id,
       agentType: dispatch.agentType,
     });
+    let workdir: string | null = null;
+    let baseSha: string | null = null;
+    let prepareAttempted = false;
     try {
-      const result = await runner.run(prompt, workdir, onChunk, controller.signal);
-      await logChain;
+      let prepared: { workdir: string; headSha: string };
+      try {
+        prepareAttempted = true;
+        prepared = await this.projectManager.prepareRunWorktree(project, run.id);
+      } catch (error) {
+        await this.finishFailed(
+          claimed,
+          `git preparation failed: ${messageOf(error)}`,
+          [],
+          NO_DELIVERY,
+        );
+        return;
+      }
+      workdir = prepared.workdir;
+      baseSha = prepared.headSha ?? null;
+      logEvent('info', 'run_worktree_created', {
+        dispatchId: dispatch.id,
+        runId: run.id,
+        projectId: project.id,
+        workdir,
+        headSha: baseSha,
+      });
+      if (baseSha) {
+        try {
+          await this.client.reportProjectStatus(baseUrl, key, project.id, 'ready', {
+            headSha: baseSha,
+          });
+        } catch (error) {
+          logEvent('warn', 'project_status_report_failed', {
+            projectId: project.id,
+            status: 'ready',
+            message: messageOf(error),
+          });
+        }
+      }
+      let result: Awaited<ReturnType<AgentRunner['run']>> | null = null;
+      let runError: unknown = null;
+      try {
+        result = await runner.run(prompt, workdir, onChunk, controller.signal);
+        await logChain;
+      } catch (error) {
+        runError = error;
+        await logChain;
+      }
+      let filesChanged: string[] = [];
+      try {
+        filesChanged = await this.projectManager.captureFilesChanged(workdir);
+      } catch (error) {
+        logEvent('warn', 'files_changed_capture_failed', {
+          dispatchId: dispatch.id,
+          runId: run.id,
+          message: messageOf(error),
+        });
+        filesChanged = [];
+      }
       if (entry.cancelled) {
         this.recordLocal({
           dispatchId: dispatch.id,
           runId: run.id,
           status: 'cancelled',
-          exitCode: result.exitCode,
+          exitCode: result?.exitCode ?? 1,
         });
         logEvent('info', 'run_cancelled', {
           dispatchId: dispatch.id,
           runId: run.id,
-          exitCode: result.exitCode,
+          exitCode: result?.exitCode ?? 1,
         });
         return;
       }
@@ -480,27 +681,77 @@ export class WorkerDaemon {
         await this.finishFailed(
           claimed,
           'heartbeat failed three times in a row; agent process terminated',
+          filesChanged,
+          NO_DELIVERY,
         );
         return;
       }
-      const status = result.exitCode === 0 ? 'succeeded' : 'failed';
-      try {
-        await this.client.finishDispatch(baseUrl, key, dispatch.id, {
-          summary: result.summary,
-          filesChanged: result.filesChanged,
-          exitCode: result.exitCode,
-        });
-      } catch (error) {
-        logEvent('warn', 'finish_failed', {
+      if (runError !== null || result === null) {
+        logEvent('warn', 'agent_run_failed', {
           dispatchId: dispatch.id,
           runId: run.id,
-          message: messageOf(error),
+          message: messageOf(runError),
         });
+        await this.finishFailed(
+          claimed,
+          `agent runner failed: ${messageOf(runError)}`,
+          filesChanged,
+          NO_DELIVERY,
+        );
+        return;
+      }
+      if (result.exitCode === 0) {
+        let delivery: DeliveryInfo;
+        try {
+          delivery = await this.projectManager.deliverWorktree(project, {
+            dispatchId: dispatch.id,
+            workdir,
+            baseSha,
+            message: result.summary?.trim() || task.title,
+          });
+        } catch (error) {
+          await this.finishFailed(
+            claimed,
+            `git delivery failed: ${messageOf(error)}`,
+            filesChanged,
+            NO_DELIVERY,
+          );
+          return;
+        }
+        try {
+          await this.client.finishDispatch(baseUrl, key, dispatch.id, {
+            summary: result.summary,
+            filesChanged,
+            exitCode: result.exitCode,
+            delivery,
+          });
+        } catch (error) {
+          logEvent('warn', 'finish_failed', {
+            dispatchId: dispatch.id,
+            runId: run.id,
+            message: messageOf(error),
+          });
+        }
+      } else {
+        try {
+          await this.client.finishDispatch(baseUrl, key, dispatch.id, {
+            summary: result.summary,
+            filesChanged,
+            exitCode: result.exitCode,
+            delivery: { branch: null, commitSha: baseSha, pushed: false },
+          });
+        } catch (error) {
+          logEvent('warn', 'finish_failed', {
+            dispatchId: dispatch.id,
+            runId: run.id,
+            message: messageOf(error),
+          });
+        }
       }
       this.recordLocal({
         dispatchId: dispatch.id,
         runId: run.id,
-        status,
+        status: result.exitCode === 0 ? 'succeeded' : 'failed',
         exitCode: result.exitCode,
       });
       logEvent('info', 'run_finished', {
@@ -508,40 +759,25 @@ export class WorkerDaemon {
         runId: run.id,
         exitCode: result.exitCode,
       });
-    } catch (error) {
-      await logChain;
-      if (entry.cancelled) {
-        this.recordLocal({
-          dispatchId: dispatch.id,
-          runId: run.id,
-          status: 'cancelled',
-          exitCode: 1,
-        });
-        logEvent('info', 'run_cancelled', {
-          dispatchId: dispatch.id,
-          runId: run.id,
-          exitCode: 1,
-        });
-        return;
-      }
-      if (killedByHeartbeat || controller.signal.aborted) {
-        await this.finishFailed(
-          claimed,
-          'heartbeat failed three times in a row; agent process terminated',
-        );
-        return;
-      }
-      logEvent('warn', 'agent_run_failed', {
-        dispatchId: dispatch.id,
-        runId: run.id,
-        message: messageOf(error),
-      });
-      await this.finishFailed(
-        claimed,
-        `agent runner failed: ${messageOf(error)}`,
-      );
     } finally {
       clearInterval(heartbeatTimer);
+      if (workdir !== null || prepareAttempted) {
+        try {
+          await this.projectManager.removeWorktree(project, run.id);
+          logEvent('info', 'run_worktree_removed', {
+            dispatchId: dispatch.id,
+            runId: run.id,
+            projectId: project.id,
+            workdir,
+          });
+        } catch (error) {
+          logEvent('warn', 'run_worktree_remove_failed', {
+            dispatchId: dispatch.id,
+            runId: run.id,
+            message: messageOf(error),
+          });
+        }
+      }
     }
   }
 
@@ -577,14 +813,17 @@ export class WorkerDaemon {
   private async finishFailed(
     claimed: ClaimedJob,
     summary: string,
+    filesChanged: string[] = [],
+    delivery: DeliveryInfo = NO_DELIVERY,
   ): Promise<void> {
     const baseUrl = this.config.orchestratorUrl;
     const key = this.effectiveKey();
     try {
       await this.client.finishDispatch(baseUrl, key, claimed.dispatch.id, {
         summary,
-        filesChanged: [],
+        filesChanged,
         exitCode: 1,
+        delivery,
       });
     } catch (error) {
       logEvent('warn', 'finish_failed', {
@@ -711,6 +950,17 @@ export class WorkerDaemon {
         payload?: Record<string, unknown> | null;
       };
     } catch {
+      return;
+    }
+    if (event.type === 'project:configure') {
+      const configurePayload = event.payload ?? {};
+      if (configurePayload['workerId'] === this.identity?.workerId) {
+        void this.reconcileProjects().catch((error: unknown) => {
+          logEvent('warn', 'project_reconcile_failed', {
+            message: messageOf(error),
+          });
+        });
+      }
       return;
     }
     if (event.type !== 'dispatch:cancel') {
