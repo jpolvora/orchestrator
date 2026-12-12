@@ -7,7 +7,6 @@ import {
 } from 'node:http';
 import type Database from 'better-sqlite3';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -35,6 +34,7 @@ import type {
   HandoffTestEntry,
   Project,
   ProjectSummary,
+  ProjectWorkspace,
   Run,
   RunLog,
   Task,
@@ -42,6 +42,12 @@ import type {
   WorkerProjectStatus,
   WorkerRecord,
 } from './types.js';
+import {
+  OrchestratorWorkspaces,
+  resolveWorkspaceDir,
+} from './workspace.js';
+
+export { resolveWorkspaceDir };
 
 const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -85,32 +91,21 @@ export interface OrchestratorOptions {
   workspaceDir?: string;
 }
 
-/** Resolve the tracking-workspace root for this server (00007 AC14). */
-export function resolveWorkspaceDir(
-  db: Database.Database,
-  options: OrchestratorOptions = {},
-): string {
-  if (options.workspaceDir?.trim()) {
-    return options.workspaceDir.trim();
-  }
-  const name = db.name;
-  if (name && name !== ':memory:') {
-    return join(dirname(name), 'workspaces');
-  }
-  return join(tmpdir(), 'orchestrator-workspaces');
-}
-
 export function createOrchestratorServer(
   db: Database.Database,
   options: OrchestratorOptions = {},
 ): OrchestratorServer {
   const auth = createAuth(options);
+  const workspaces = new OrchestratorWorkspaces(
+    db,
+    resolveWorkspaceDir(db, options.workspaceDir),
+  );
   const httpServer = createServer();
   const hub = createEventHub(httpServer, {
     authorize: auth.enabled ? (req) => auth.isWsAuthorized(db, req) : undefined,
   });
   httpServer.on('request', (req, res) => {
-    void handleRequest(db, hub, auth, options, req, res);
+    void handleRequest(db, hub, auth, options, workspaces, req, res);
   });
   return { httpServer, hub };
 }
@@ -120,11 +115,12 @@ async function handleRequest(
   hub: EventHub,
   auth: AuthService,
   options: OrchestratorOptions,
+  workspaces: OrchestratorWorkspaces,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
   try {
-    await route(db, hub, auth, options, req, res);
+    await route(db, hub, auth, options, workspaces, req, res);
   } catch (error) {
     if (error instanceof HttpError) {
       json(res, error.status, {
@@ -153,6 +149,7 @@ async function route(
   hub: EventHub,
   auth: AuthService,
   options: OrchestratorOptions,
+  workspaces: OrchestratorWorkspaces,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
@@ -233,9 +230,35 @@ async function route(
     await prepareProject(
       db,
       hub,
+      workspaces,
       req,
       res,
       decodeURIComponent(projectPrepare[1]!),
+    );
+    return;
+  }
+  const projectWorkspace =
+    /^\/api\/v1\/projects\/([^/]+)\/workspace$/.exec(path);
+  if (method === 'GET' && projectWorkspace) {
+    requireMaintainer(auth, req);
+    getProjectWorkspace(
+      db,
+      workspaces,
+      res,
+      decodeURIComponent(projectWorkspace[1]!),
+    );
+    return;
+  }
+  const projectWorkspacePull =
+    /^\/api\/v1\/projects\/([^/]+)\/workspace\/pull$/.exec(path);
+  if (method === 'POST' && projectWorkspacePull) {
+    requireMaintainer(auth, req);
+    await pullProjectWorkspace(
+      db,
+      workspaces,
+      req,
+      res,
+      decodeURIComponent(projectWorkspacePull[1]!),
     );
     return;
   }
@@ -286,6 +309,7 @@ async function route(
       decodeURIComponent(finish[1]!),
       worker,
       options,
+      workspaces,
     );
     return;
   }
@@ -692,6 +716,7 @@ async function createProject(
 async function prepareProject(
   db: Database.Database,
   hub: EventHub,
+  workspaces: OrchestratorWorkspaces,
   req: IncomingMessage,
   res: ServerResponse,
   projectId: string,
@@ -728,7 +753,65 @@ async function prepareProject(
     projectId,
     project: summary,
   });
+  void workspaces.ensure(project).catch(() => {});
   json(res, 200, { ...assignment, project: summary });
+}
+
+function getProjectWorkspace(
+  db: Database.Database,
+  workspaces: OrchestratorWorkspaces,
+  res: ServerResponse,
+  projectId: string,
+): void {
+  const project = getProject(db, projectId);
+  if (!project) {
+    throw new HttpError(404, 'project_not_found', `Project ${projectId} not found`);
+  }
+  const row = workspaces.get(projectId);
+  if (row) {
+    json(res, 200, row);
+    return;
+  }
+  const absent: ProjectWorkspace = {
+    projectId,
+    status: 'absent',
+    headSha: null,
+    branch: project.branch ?? null,
+    deliveryBranch: null,
+    error: null,
+    createdAt: null as unknown as string,
+    updatedAt: null as unknown as string,
+  };
+  json(res, 200, absent);
+}
+
+async function pullProjectWorkspace(
+  db: Database.Database,
+  workspaces: OrchestratorWorkspaces,
+  req: IncomingMessage,
+  res: ServerResponse,
+  projectId: string,
+): Promise<void> {
+  const project = getProject(db, projectId);
+  if (!project) {
+    throw new HttpError(404, 'project_not_found', `Project ${projectId} not found`);
+  }
+  const body = await readJsonBody(req);
+  const branchRaw = optionalString(body, 'branch');
+  const branch = branchRaw?.trim() ? branchRaw.trim() : null;
+  try {
+    const workspace = await workspaces.pullBranch(project, branch, {
+      delivery: false,
+    });
+    json(res, 200, workspace);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    json(res, 502, {
+      error: 'workspace_pull_failed',
+      message,
+      workspace: workspaces.get(projectId),
+    });
+  }
 }
 
 function listMyProjectAssignments(
@@ -1075,6 +1158,7 @@ async function finishDispatch(
   dispatchId: string,
   authWorker: WorkerRecord | null,
   options: OrchestratorOptions,
+  workspaces: OrchestratorWorkspaces,
 ): Promise<void> {
   const body = await readJsonBody(req);
   const validation = validateEvidence(body);
@@ -1270,6 +1354,19 @@ async function finishDispatch(
     ...(handoff ? { handoff } : {}),
     ...(followUpTask ? { followUpTask } : {}),
   });
+  if (evidence.delivery?.pushed === true && evidence.delivery.branch) {
+    const taskForDelivery = getTask(db, existing.taskId);
+    const projectForDelivery = taskForDelivery
+      ? getProject(db, taskForDelivery.projectId)
+      : undefined;
+    if (projectForDelivery) {
+      void workspaces
+        .pullBranch(projectForDelivery, evidence.delivery.branch, {
+          delivery: true,
+        })
+        .catch(() => {});
+    }
+  }
   if (handoff) {
     triggerCoordinatorBestEffort(db, hub, handoff, followUpTask, options);
   }

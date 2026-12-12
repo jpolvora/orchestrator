@@ -38,16 +38,37 @@ orchestrator/
   subscribes once, waits for approval, stores the issued key, then polls (5s),
   claims (single-flight, 409 on double-claim), runs `AgentRunner`, heartbeats (15s,
   including `slots`), streams `run:log`, posts finish with evidence
-  `{summary, filesChanged, exitCode}`. Each worker runs up to `WORKER_SLOTS`
+  `{summary, filesChanged, exitCode, delivery?}`. Each worker runs up to `WORKER_SLOTS`
   concurrent jobs (default 2); dispatches stay queued while every worker is full
   and release oldest-first as slots free. `POST /api/v1/dispatches/:id/cancel`
   dequeues queued work or stops a running agent and frees its slot.
+- Project provisioning & delivery (00007): a maintainer assigns a project to a
+  worker with `POST /api/v1/projects/:id/prepare {workerId}` (durable
+  `worker_projects` assignment, WS `project:configure` wake-up; workers also
+  pull `GET /api/v1/workers/me/project-assignments` every tick and report
+  `preparing|ready|failed`). Workers clone/sync into
+  `$WORKER_DATA_DIR/projects/{projectId}/clone` and run each adapter in a
+  per-run worktree; dispatches are offered/claimable only when ready, and
+  `next`/`claim` carry `project {id, name, repoUrl, branch}`. `filesChanged`
+  is captured from git porcelain, and a successful dirty run is committed to
+  `orchestrator/{dispatchId}` and pushed to origin (clean trees report
+  `pushed: false`; failed/cancelled runs never push). The orchestrator keeps a
+  tracking clone per project (`$ORCH_WORKSPACE_DIR/{projectId}/clone`,
+  `project_workspaces` metadata; ensured on `prepare`, pulled to delivery
+  branches after pushed finishes) exposed via
+  `GET /api/v1/projects/:id/workspace` and
+  `POST /api/v1/projects/:id/workspace/pull`. Persistence: assignments and
+  tracking-workspace metadata live in SQLite (`worker_projects`,
+  `project_workspaces`); clones/worktrees live on the worker/orchestrator
+  hosts per the paths above.
 - Handoffs & adapters: finish carries a structured handoff; non-success creates a
   linked follow-up Task that inherits the prior handoff + evidence. `AgentRunner`
   adapters (`opencode`, `agy`, `cursor`, `custom`) are selected by `agentType`;
   the orchestrator can run an optional coordinator agent through the same registry.
 - `web/`: minimal dashboard (projects, backlog + spec preview, dispatch, live run view), served as static files by the orchestrator (`GET /` SPA shell, hash routes `#/`, `#/projects/:id`, `#/runs/:dispatchId`; session cookie auth, API under `/api/v1/*`, live events on `/ws`).
-- Deferred: MCP server (v0.0.2), TUI (roadmap), DAG/scoring/auto-PR.
+- Deferred: MCP server (v0.0.2), TUI (roadmap), DAG/scoring/auto-PR (worker
+  delivery branches are pushed and pulled into the orchestrator tracking clone
+  in v0.0.1; merging them into the project branch / auto-PR stays deferred).
 
 ## Prerequisites
 
@@ -95,6 +116,8 @@ Docs and specs never hardcode LAN addresses, ports, URLs, or credentials. Tokens
 | `$WORKER_KEY` | Issued key from one-time approval (stored on worker, never committed) |
 | `$WORKER_SLOTS` | Concurrent jobs per worker (default 2, manually sized) |
 | `$ORCH_ADMIN_PASSWORD` | Maintainer admin password for orchestrator mode (via `ORCHESTRATOR_ADMIN_PASSWORD`, never committed) |
+| `$ORCH_WORKSPACE_DIR` | Orchestrator tracking-workspace root (via `ORCH_WORKSPACE_DIR`; default beside the SQLite DB) |
+| `$WORKER_DATA_DIR` | Worker data root (via `WORKER_DATA_DIR`; holds `projects/{projectId}/clone` + per-run worktrees) |
 
 Real values live in the local `.env` / systemd environment only.
 
