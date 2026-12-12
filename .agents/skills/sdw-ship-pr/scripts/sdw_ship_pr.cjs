@@ -24,6 +24,22 @@ try {
   sdwConfig = null;
 }
 
+// Constitution path resolution from sdw-project (spec 00089): one shared
+// token-expansion implementation, so ship-pr resolves constitution.file /
+// constitution.areasDir exactly as the writer does. Null only when the
+// sibling skill is not installed; constitutionDeliveryFiles then falls back
+// to a local mirror of sdw_project.cjs expandTokens().
+let sdwProject;
+try {
+  sdwProject = require('../../sdw-project/scripts/sdw_project.cjs');
+} catch (e) {
+  try {
+    sdwProject = require(path.join(__dirname, '../../sdw-project/scripts/sdw_project.cjs'));
+  } catch (err) {
+    sdwProject = null;
+  }
+}
+
 function assertSafeSlug(specSlug) {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(String(specSlug))) {
     throw new Error(
@@ -721,15 +737,69 @@ function resolveApprovedDirtyFiles(value) {
   return String(value).split(',').map(item => item.trim()).filter(Boolean);
 }
 
+// Changed constitution files for the delivered spec (spec 00089 AC10): the
+// router file plus any area subfiles under areasDir, resolved with the same
+// defaults as sdw-project. Empty while the constitution is disabled, so the
+// dirty-worktree selection is unchanged in that case.
+function constitutionDeliveryFiles(projectRoot, config = {}) {
+  const constitution = config && config.constitution;
+  if (!constitution || constitution.enabled !== true) return [];
+  let fileAbs;
+  let areasAbs;
+  if (sdwProject && typeof sdwProject.resolveConstitutionConfig === 'function') {
+    // Shared resolution with sdw-project: backslash normalization plus
+    // {fileDir}, {specsDir}, {projectRoot} and {skillsRoot} expansion.
+    const resolved = sdwProject.resolveConstitutionConfig(projectRoot, config);
+    fileAbs = resolved.file;
+    areasAbs = resolved.areasDir;
+  } else {
+    // Fallback mirror of sdw_project.cjs expandTokens()/resolveAbsolute(),
+    // used only when the sibling sdw-project script is unavailable. Keep in
+    // sync with that implementation: normalize backslashes to '/' first,
+    // then expand every token (values likewise normalized).
+    const norm = (value) => String(value).replace(/\\/g, '/');
+    const expand = (value, specsDirAbs, fileDirAbs) => {
+      let expanded = norm(String(value).trim());
+      if (fileDirAbs) expanded = expanded.replace(/\{fileDir\}/g, norm(fileDirAbs));
+      if (specsDirAbs) expanded = expanded.replace(/\{specsDir\}/g, norm(specsDirAbs));
+      expanded = expanded.replace(/\{projectRoot\}/g, norm(projectRoot));
+      expanded = expanded.replace(/\{skillsRoot\}/g, norm(path.join(projectRoot, 'skills')));
+      return expanded;
+    };
+    const resolveAbs = (value) => path.resolve(projectRoot, norm(value));
+    const specsRaw = typeof config.specsDir === 'string' && config.specsDir.trim() ? config.specsDir : '{projectRoot}/.sdw/specs';
+    const specsDirAbs = resolveAbs(expand(specsRaw, null, null));
+    const fileRaw = typeof constitution.file === 'string' && constitution.file.trim() ? constitution.file : '{specsDir}/constitution.md';
+    fileAbs = resolveAbs(expand(fileRaw, specsDirAbs, specsDirAbs));
+    const areasRaw = typeof constitution.areasDir === 'string' && constitution.areasDir.trim() ? constitution.areasDir : '{fileDir}/constitution';
+    areasAbs = resolveAbs(expand(areasRaw, specsDirAbs, path.dirname(fileAbs)));
+  }
+  const toRel = (abs) => path.relative(projectRoot, abs).replace(/\\/g, '/');
+  const files = [];
+  const routerRel = toRel(fileAbs);
+  if (routerRel && !routerRel.startsWith('../')) files.push(routerRel);
+  if (fs.existsSync(areasAbs)) {
+    for (const name of fs.readdirSync(areasAbs).sort()) {
+      if (!/^area-[a-z0-9-]+\.md$/.test(name)) continue;
+      const rel = toRel(path.join(areasAbs, name));
+      if (rel && !rel.startsWith('../')) files.push(rel);
+    }
+  }
+  return files;
+}
+
 // Files the current run actually produced, used as the conservative default
 // when the host agent has not produced an approved dirty-file list.
 function collectRunFiles(projectRoot, options = {}, config = {}) {
+  const files = new Set();
+  try {
+    for (const file of constitutionDeliveryFiles(projectRoot, config)) files.add(file);
+  } catch (e) {}
   try {
     const specSlug = options.spec || options.specSlug || null;
     const statePath = locateStateFile(projectRoot, options.runId, specSlug, config);
-    if (!statePath || !fs.existsSync(statePath)) return [];
+    if (!statePath || !fs.existsSync(statePath)) return [...files];
     const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    const files = new Set();
     const tasks = (state.steps && state.steps[4] && state.steps[4].tasks) || {};
     for (const task of Object.values(tasks)) {
       for (const file of task.filesChanged || []) files.add(String(file).replace(/\\/g, '/'));
@@ -737,7 +807,7 @@ function collectRunFiles(projectRoot, options = {}, config = {}) {
     if (state.specPath) files.add(String(state.specPath).replace(/\\/g, '/'));
     return [...files];
   } catch (e) {
-    return [];
+    return [...files];
   }
 }
 
@@ -1105,6 +1175,36 @@ async function runShipPr(options = {}, customExecutor = null) {
       }
     }
 
+    // Constitution hook (spec 00089 AC2): while disabled the row is skipped
+    // and nothing is written. The row is emitted when the effective config
+    // carries a constitution section (loadConfig always resolves one), so a
+    // failure is recorded without blocking delivery.
+    if (config && Object.prototype.hasOwnProperty.call(config, 'constitution')) {
+      const constitutionEnabled = Boolean(config.constitution && config.constitution.enabled === true);
+      if (!constitutionEnabled) {
+        boardRow('constitution', 'skipped', 'constitution.enabled is false');
+      } else if (dryRun) {
+        boardRow('constitution', 'skipped', 'dry-run: constitution update was not executed');
+      } else if (!specSlug) {
+        boardRow('constitution', 'skipped', 'no specification slug supplied');
+      } else {
+        try {
+          const candidates = [
+            path.join(projectRoot, 'skills', 'sdw-project', 'scripts', 'sdw_project.cjs'),
+            path.join(projectRoot, '.agents', 'skills', 'sdw-project', 'scripts', 'sdw_project.cjs'),
+            path.join(__dirname, '..', '..', 'sdw-project', 'scripts', 'sdw_project.cjs')
+          ];
+          const projectScript = candidates.find((candidate) => fs.existsSync(candidate));
+          if (!projectScript) throw new Error('sdw-project script not found');
+          const res = spawnSync(process.execPath, [projectScript, 'update', '--spec', specSlug, '--root', projectRoot], { cwd: projectRoot, encoding: 'utf8' });
+          if (res.status !== 0) throw new Error(`sdw-project update failed with exit code ${res.status}`);
+          boardRow('constitution', 'pass', `sdw-project update --spec ${specSlug} exited 0`);
+        } catch (constitutionErr) {
+          boardRow('constitution', 'fail', `constitution update failed: ${constitutionErr.message}`);
+        }
+      }
+    }
+
     // Step 1b: Run-state evidence and discovered prepare obligations (spec 00050).
     // Both are read-only file checks, so they are evaluated in dry-run too; the
     // ship refuses after every unmet obligation has been printed.
@@ -1231,9 +1331,13 @@ async function runShipPr(options = {}, customExecutor = null) {
           log('[sdw-ship-pr] Remote push skipped: no git remote configured.');
         } else {
           const approvedFiles = resolveApprovedDirtyFiles(options.dirtyFilesPath);
+          const constitutionFiles = constitutionDeliveryFiles(projectRoot, config);
+          const effectiveApproved = approvedFiles
+            ? [...new Set([...approvedFiles, ...constitutionFiles])]
+            : null;
           const runFiles = collectRunFiles(projectRoot, options, config);
           const dirtyCommit = commitDirtyWorktree(executor, projectRoot, {
-            approved: approvedFiles,
+            approved: effectiveApproved,
             runFiles,
             message: options.dirtyCommitMessage || config.dirtyCommitMessage
           });
@@ -2219,5 +2323,7 @@ module.exports = {
   syncWorkBranchAfterMerge,
   selectDirtyFiles,
   commitDirtyWorktree,
+  collectRunFiles,
+  constitutionDeliveryFiles,
   cmdDirtyPlan
 };

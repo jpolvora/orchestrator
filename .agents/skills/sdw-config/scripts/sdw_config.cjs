@@ -405,6 +405,12 @@ const DEFAULT_CONFIG = {
   },
   changelogEnabled: true,
   changelogFile: '{projectRoot}/CHANGELOG.md',
+  constitution: {
+    enabled: false,
+    file: '{specsDir}/constitution.md',
+    areasDir: '{fileDir}/constitution',
+    splitLines: 300
+  },
   stateDir: '{projectRoot}/.sdw/state',
   sandboxDir: '{projectRoot}/.sdw/sandbox',
   skillsRoot: '{projectRoot}/skills',
@@ -609,6 +615,33 @@ const DEFAULT_SCHEMA = {
       "type": "string",
       "description": "Path to the project changelog. Supports the {projectRoot} token; the resolved path must stay inside the project root.",
       "default": "{projectRoot}/CHANGELOG.md"
+    },
+    "constitution": {
+      "type": "object",
+      "description": "Optional auto-maintained Product Constitution (spec 00089), owned by the sdw-project skill. Off by default; while disabled every entry point is a no-op exit 0.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Master toggle for the Product Constitution. When false or absent, sdw-project update/bootstrap/check and the delivery hook write nothing and exit 0.",
+          "default": false
+        },
+        "file": {
+          "type": "string",
+          "description": "Path to the constitution router file. Supports {projectRoot}, {specsDir} and {fileDir} tokens; the resolved path must stay inside the project root.",
+          "default": "{specsDir}/constitution.md"
+        },
+        "areasDir": {
+          "type": "string",
+          "description": "Directory of area-<slug>.md subfiles. Supports {projectRoot}, {specsDir} and {fileDir} tokens ({fileDir} is the router file directory); the resolved path must stay inside the project root. When absent it derives from the router file directory.",
+          "default": "{fileDir}/constitution"
+        },
+        "splitLines": {
+          "type": "integer",
+          "description": "Router line count above which full area content moves to area subfiles and only summaries and links stay in the router.",
+          "default": 300
+        }
+      },
+      "additionalProperties": false
     },
     "stateDir": {
       "type": "string",
@@ -870,7 +903,8 @@ const DEFAULT_SCHEMA = {
             "claude-code",
             "opencode",
             "cursor",
-            "generic"
+            "generic",
+            "dsh"
           ],
           "default": "auto",
           "description": "Active agent harness adapter. Defaults to auto-detection."
@@ -1032,7 +1066,62 @@ SDW supports three installation topologies with automatic \`{skillsRoot}\` token
 In **Hybrid Mode**, skills are installed once globally under \`$HOME/.agents/skills/\` and shared across all projects on the workstation, while each consumer project strictly maintains its own isolated \`.sdw/\` directory. All configuration (\`.sdw/config.json\`), specs (\`.sdw/specs/\`), and run states (\`.sdw/state/\`) remain local to the consumer repository and never leak into global storage.
 `;
 
-function validateConfigSchema(config) {
+// Resolves a constitution.file / constitution.areasDir value against the
+// project root, expanding {projectRoot}, {specsDir}, {fileDir} and
+// {skillsRoot} tokens. Relative values resolve against the root.
+function resolveConstitutionPath(value, rootDir, specsDirAbs, fileDirAbs) {
+  const root = path.resolve(rootDir);
+  let expanded = normalizePath(String(value).trim());
+  if (fileDirAbs) expanded = expanded.replace(/\{fileDir\}/g, normalizePath(path.resolve(fileDirAbs)));
+  if (specsDirAbs) expanded = expanded.replace(/\{specsDir\}/g, normalizePath(path.resolve(specsDirAbs)));
+  expanded = expanded.replace(/\{projectRoot\}/g, normalizePath(root));
+  expanded = expanded.replace(/\{skillsRoot\}/g, normalizePath(path.join(root, 'skills')));
+  if (/^[A-Za-z]:(\/|$)/.test(expanded)) return path.posix.normalize(expanded);
+  return path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(root, expanded);
+}
+
+function isPathInsideRoot(childPath, rootDir) {
+  const root = path.resolve(rootDir);
+  const childNormalized = normalizePath(String(childPath));
+  const rootNormalized = normalizePath(root);
+  const drive = childNormalized.match(/^[A-Za-z]:/);
+  if (drive && !rootNormalized.toLowerCase().startsWith(drive[0].toLowerCase())) return false;
+  const relative = path.relative(root, path.resolve(childPath));
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+// Rootless fallback for callers that validate without a project root: a path
+// escapes when it is absolute (POSIX, UNC, or drive-letter form, with either
+// separator, since a bare absolute cannot be proven to sit inside the root)
+// or when a ".." segment (again with either separator) climbs above the
+// anchor. {projectRoot} anchors at depth zero; {specsDir}, {fileDir} and
+// {skillsRoot} each anchor at least one segment below the root, so a single
+// ".." after one of those tokens still resolves inside the root.
+function constitutionPathEscapes(value) {
+  const normalized = normalizePath(String(value).trim());
+  if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) return true;
+  let depth = 0;
+  for (const segment of normalized.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '{projectRoot}') {
+      depth = 0;
+      continue;
+    }
+    if (segment === '{specsDir}' || segment === '{fileDir}' || segment === '{skillsRoot}') {
+      depth += 1;
+      continue;
+    }
+    if (segment === '..') {
+      if (depth <= 0) return true;
+      depth -= 1;
+    } else {
+      depth += 1;
+    }
+  }
+  return false;
+}
+
+function validateConfigSchema(config, projectRoot) {
   const errors = [];
   if (!config || typeof config !== 'object' || Array.isArray(config)) {
     return { valid: false, errors: ['Configuration must be a JSON object.'] };
@@ -1126,7 +1215,7 @@ function validateConfigSchema(config) {
       errors.push('Property "harness" must be an object.');
     } else {
       if ('adapter' in config.harness) {
-        const allowedAdapters = ['auto', 'antigravity', 'claude-code', 'opencode', 'cursor', 'generic'];
+        const allowedAdapters = ['auto', 'antigravity', 'claude-code', 'opencode', 'cursor', 'generic', 'dsh'];
         if (typeof config.harness.adapter !== 'string' || !allowedAdapters.includes(config.harness.adapter)) {
           errors.push(`Property "harness.adapter" must be one of: ${allowedAdapters.join(', ')}.`);
         }
@@ -1324,6 +1413,52 @@ function validateConfigSchema(config) {
     }
   }
 
+  // constitution (spec 00089 AC1/AC3)
+  if ('constitution' in config) {
+    const constitution = config.constitution;
+    if (!constitution || typeof constitution !== 'object' || Array.isArray(constitution)) {
+      errors.push('Property "constitution" must be an object.');
+    } else {
+      if ('enabled' in constitution && typeof constitution.enabled !== 'boolean') {
+        errors.push('Property "constitution.enabled" must be a boolean.');
+      }
+      if ('file' in constitution && (typeof constitution.file !== 'string' || constitution.file.trim().length === 0)) {
+        errors.push('Property "constitution.file" must be a non-empty string.');
+      }
+      if ('areasDir' in constitution && (typeof constitution.areasDir !== 'string' || constitution.areasDir.trim().length === 0)) {
+        errors.push('Property "constitution.areasDir" must be a non-empty string.');
+      }
+      if ('splitLines' in constitution && (!Number.isInteger(constitution.splitLines) || constitution.splitLines < 0)) {
+        errors.push('Property "constitution.splitLines" must be a non-negative integer.');
+      }
+      const specsRaw = typeof config.specsDir === 'string' && config.specsDir.trim() ? config.specsDir : '{projectRoot}/.sdw/specs';
+      const fileValue = typeof constitution.file === 'string' && constitution.file.trim() ? constitution.file : null;
+      const areasValue = typeof constitution.areasDir === 'string' && constitution.areasDir.trim() ? constitution.areasDir : null;
+      if (projectRoot) {
+        const rootDir = path.resolve(projectRoot);
+        const specsAbs = resolveConstitutionPath(specsRaw, rootDir, null, null);
+        const fileAbs = fileValue ? resolveConstitutionPath(fileValue, rootDir, specsAbs, null) : null;
+        if (fileAbs && !isPathInsideRoot(fileAbs, rootDir)) {
+          errors.push(`Property "constitution.file" resolves outside the project root: ${normalizePath(fileAbs)}`);
+        }
+        if (areasValue) {
+          const fileDirAbs = fileAbs ? path.dirname(fileAbs) : specsAbs;
+          const areasAbs = resolveConstitutionPath(areasValue, rootDir, specsAbs, fileDirAbs);
+          if (!isPathInsideRoot(areasAbs, rootDir)) {
+            errors.push(`Property "constitution.areasDir" resolves outside the project root: ${normalizePath(areasAbs)}`);
+          }
+        }
+      } else {
+        if (fileValue && constitutionPathEscapes(fileValue)) {
+          errors.push('Property "constitution.file" resolves outside the project root.');
+        }
+        if (areasValue && constitutionPathEscapes(areasValue)) {
+          errors.push('Property "constitution.areasDir" resolves outside the project root.');
+        }
+      }
+    }
+  }
+
   // requiredBuild
   if ('requiredBuild' in config) {
     if (typeof config.requiredBuild !== 'boolean') {
@@ -1507,6 +1642,10 @@ function loadConfig(targetRoot, options = {}) {
         ...DEFAULT_CONFIG.harness.subagent,
         ...((rawConfig && rawConfig.harness && rawConfig.harness.subagent) || {})
       }
+    },
+    constitution: {
+      ...DEFAULT_CONFIG.constitution,
+      ...((rawConfig && rawConfig.constitution && typeof rawConfig.constitution === 'object' && !Array.isArray(rawConfig.constitution)) ? rawConfig.constitution : {})
     }
   };
   const resolved = {};
@@ -1835,7 +1974,7 @@ function cmdCheck(options) {
 
   // 3.6 Validate parsed config.json against schema
   if (parsedConfig) {
-    const schemaValidation = validateConfigSchema(parsedConfig);
+    const schemaValidation = validateConfigSchema(parsedConfig, targetRoot);
     checks.push({
       name: 'config_schema_validation',
       target: '.sdw/config.json',

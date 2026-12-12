@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   repoUrl TEXT,
+  branch TEXT,
   createdAt TEXT NOT NULL,
   updatedAt TEXT NOT NULL
 );
@@ -18,6 +19,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   specMarkdown TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'backlog'
     CHECK (status IN ('backlog', 'ready', 'dispatched', 'running', 'done', 'failed', 'cancelled')),
+  originHandoffId TEXT REFERENCES handoffs(id),
   createdAt TEXT NOT NULL,
   updatedAt TEXT NOT NULL
 );
@@ -90,6 +92,31 @@ CREATE TABLE IF NOT EXISTS handoffs (
   createdAt TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS worker_projects (
+  workerId TEXT NOT NULL REFERENCES workers(id),
+  projectId TEXT NOT NULL REFERENCES projects(id),
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'preparing', 'ready', 'failed')),
+  headSha TEXT,
+  error TEXT,
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL,
+  PRIMARY KEY (workerId, projectId)
+);
+
+CREATE TABLE IF NOT EXISTS project_workspaces (
+  projectId TEXT PRIMARY KEY REFERENCES projects(id),
+  status TEXT NOT NULL DEFAULT 'absent'
+    CHECK (status IN ('absent', 'syncing', 'ready', 'failed')),
+  headSha TEXT,
+  branch TEXT,
+  deliveryBranch TEXT,
+  error TEXT,
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_worker_projects_workerId ON worker_projects(workerId);
 CREATE INDEX IF NOT EXISTS idx_tasks_projectId ON tasks(projectId);
 CREATE INDEX IF NOT EXISTS idx_dispatches_status_createdAt ON dispatches(status, createdAt);
 CREATE INDEX IF NOT EXISTS idx_runs_dispatchId ON runs(dispatchId);
@@ -110,19 +137,5 @@ export function openDatabase(filename: string): Database.Database {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.exec(SCHEMA);
-  ensureHandoffColumns(db);
   return db;
-}
-
-/**
- * Lightweight migration for databases created before 00005:
- * adds `tasks.originHandoffId` when the column is missing.
- */
-function ensureHandoffColumns(db: Database.Database): void {
-  const columns = db
-    .prepare('PRAGMA table_info(tasks)')
-    .all() as Array<{ name: string }>;
-  if (!columns.some((column) => column.name === 'originHandoffId')) {
-    db.exec('ALTER TABLE tasks ADD COLUMN originHandoffId TEXT REFERENCES handoffs(id)');
-  }
 }

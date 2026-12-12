@@ -48,6 +48,28 @@ function isTestFile(filePath, patterns) {
   return pats.some(pat => globToRegex(pat).test(norm));
 }
 
+function resolveThroughSymlinks(absPath) {
+  const resolved = path.resolve(absPath);
+  let current = resolved;
+  const remainder = [];
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    remainder.unshift(path.basename(current));
+    current = parent;
+  }
+  let realCurrent = current;
+  try {
+    realCurrent = fs.realpathSync(current);
+  } catch (e) {}
+  return remainder.length > 0 ? path.join(realCurrent, ...remainder) : realCurrent;
+}
+
+function isInsideRoot(root, candidate) {
+  const rel = path.relative(root, candidate);
+  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
+
 function isGitTracked(root, rel) {
   try {
     const r = spawnSync('git', ['ls-files', '--error-unmatch', rel], { cwd: root, encoding: 'utf8', stdio: 'ignore' });
@@ -74,8 +96,10 @@ function validateEvidence(evidence, options = {}) {
     return { valid: false, errors: ['Evidence must be a JSON object.'] };
   }
 
-  const { expectedTaskId, specAcs, projectRoot, allowEmptyFilesChanged, taskRole, testPatterns } = options;
+  const { expectedTaskId, specAcs, projectRoot, allowEmptyFilesChanged, taskRole, testPatterns, sandboxRoot, fenceRoot } = options;
   const root = projectRoot ? path.resolve(projectRoot) : process.cwd();
+  const fenceResolved = (fenceRoot || sandboxRoot) ? path.resolve(String(fenceRoot || sandboxRoot)) : null;
+  const fenceReal = fenceResolved ? resolveThroughSymlinks(fenceResolved) : null;
 
   // 1. taskId
   if (!evidence.taskId || typeof evidence.taskId !== 'string') {
@@ -148,6 +172,20 @@ function validateEvidence(evidence, options = {}) {
       if (relativeToRoot.startsWith('..') || path.isAbsolute(relativeToRoot)) {
         errors.push(`File path "${relPath}" resolves outside of project root.`);
         continue;
+      }
+
+      if (fenceResolved) {
+        const realAbs = resolveThroughSymlinks(absPath);
+        let junctionEscape = false;
+        if (segments[0] === 'node_modules') {
+          try {
+            junctionEscape = fs.lstatSync(path.join(fenceResolved, 'node_modules')).isSymbolicLink();
+          } catch (e) {}
+        }
+        if (junctionEscape || !isInsideRoot(fenceReal, realAbs)) {
+          errors.push(`Sandbox fence escape: file path "${relPath}" resolves outside the clone fence "${normalizePath(fenceResolved)}" (resolved: "${normalizePath(realAbs)}").`);
+          continue;
+        }
       }
 
       if (!fs.existsSync(absPath) && !isGitTracked(root, normalized)) {

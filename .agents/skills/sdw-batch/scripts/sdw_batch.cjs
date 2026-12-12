@@ -17,6 +17,8 @@ Options:
   --root <path>           Target workspace project root
   --batch-id <id>         Explicit batch identifier
   --continue-on-error     Continue the queue when a specification fails
+  --auto-merge            Await pull-request merge between specs (default: automation.autoMerge)
+  --no-auto-merge         Advance on run completion even with an open pull request
   --no-sync               Skip sdw-spec sync after a completed specification
   --dry-run               Validate the specification list and print the plan only
   --json                  Print the manifest as JSON
@@ -36,6 +38,8 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--json') options.json = true;
     else if (arg === '--continue-on-error') options.continueOnError = true;
+    else if (arg === '--auto-merge') options.autoMerge = true;
+    else if (arg === '--no-auto-merge') options.autoMerge = false;
     else if (arg === '--no-sync') options.noSync = true;
     else if (arg === '--dry-run') options.dryRun = true;
     else if (arg === '--root') options.root = argv[++i];

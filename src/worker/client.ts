@@ -3,8 +3,11 @@ import type {
   Dispatch,
   Evidence,
   FollowUpContext,
+  ProjectSummary,
   Run,
   Task,
+  WorkerProjectAssignment,
+  WorkerProjectStatus,
 } from '../types.js';
 
 /** HTTP failures with the status code preserved for retry/approval decisions. */
@@ -23,15 +26,23 @@ export interface ClaimedJob {
   dispatch: Dispatch;
   run: Run;
   task: Task;
+  /** Project payload (00007) the worker clones/syncs before running. */
+  project: ProjectSummary;
   /** Adapter descriptor (00005 AC7) so the worker selects the matching adapter. */
   agent?: AgentDescriptor;
   /** Follow-up context (00005 AC5) when the task continues an origin handoff. */
   followUpContext?: FollowUpContext;
 }
 
+/** Assignment view returned by the orchestrator (00007 AC2). */
+export interface ProjectAssignmentView extends WorkerProjectAssignment {
+  project: ProjectSummary;
+}
+
 type PollNextResult = {
   dispatch: Dispatch;
   task: Task;
+  project?: ProjectSummary;
   agent?: AgentDescriptor;
   followUpContext?: FollowUpContext;
 } | null;
@@ -148,6 +159,17 @@ export interface WorkerClient {
     dispatchId: string,
     evidence: Evidence,
   ): Promise<void>;
+  listProjectAssignments(
+    baseUrl: string,
+    key: string | null,
+  ): Promise<ProjectAssignmentView[]>;
+  reportProjectStatus(
+    baseUrl: string,
+    key: string | null,
+    projectId: string,
+    status: WorkerProjectStatus,
+    options?: { headSha?: string | null; error?: string | null },
+  ): Promise<ProjectAssignmentView>;
 }
 
 export const realWorkerClient: WorkerClient = {
@@ -181,13 +203,15 @@ export const realWorkerClient: WorkerClient = {
     throwIfError(status, body, 'poll next dispatch');
     const record = body as Dispatch & {
       task: Task;
+      project?: ProjectSummary;
       agent?: AgentDescriptor;
       followUpContext?: FollowUpContext;
     };
-    const { task, agent, followUpContext, ...dispatch } = record;
+    const { task, project, agent, followUpContext, ...dispatch } = record;
     return {
       dispatch,
       task,
+      ...(project !== undefined ? { project } : {}),
       ...(agent !== undefined ? { agent } : {}),
       ...(followUpContext !== undefined ? { followUpContext } : {}),
     };
@@ -236,5 +260,35 @@ export const realWorkerClient: WorkerClient = {
       evidence,
     );
     throwIfError(status, body, `finish dispatch ${dispatchId}`);
+  },
+
+  async listProjectAssignments(baseUrl, key) {
+    const { status, body } = await request(
+      baseUrl,
+      key,
+      'GET',
+      '/api/v1/workers/me/project-assignments',
+    );
+    throwIfError(status, body, 'list project assignments');
+    return (Array.isArray(body) ? body : []) as ProjectAssignmentView[];
+  },
+
+  async reportProjectStatus(baseUrl, key, projectId, statusValue, options) {
+    const payload: Record<string, unknown> = { status: statusValue };
+    if (options?.headSha !== undefined) {
+      payload.headSha = options.headSha;
+    }
+    if (options?.error !== undefined) {
+      payload.error = options.error;
+    }
+    const { status, body } = await request(
+      baseUrl,
+      key,
+      'POST',
+      `/api/v1/workers/me/project-assignments/${encodeURIComponent(projectId)}/status`,
+      payload,
+    );
+    throwIfError(status, body, `report project status for ${projectId}`);
+    return body as ProjectAssignmentView;
   },
 };

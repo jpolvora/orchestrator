@@ -204,6 +204,33 @@
       "description": "Path to the project changelog. Supports the {projectRoot} token; the resolved path must stay inside the project root.",
       "default": "{projectRoot}/CHANGELOG.md"
     },
+    "constitution": {
+      "type": "object",
+      "description": "Optional auto-maintained Product Constitution (spec 00089), owned by the sdw-project skill. Off by default; while disabled every entry point is a no-op exit 0.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Master toggle for the Product Constitution. When false or absent, sdw-project update/bootstrap/check and the delivery hook write nothing and exit 0.",
+          "default": false
+        },
+        "file": {
+          "type": "string",
+          "description": "Path to the constitution router file. Supports {projectRoot}, {specsDir} and {fileDir} tokens; the resolved path must stay inside the project root.",
+          "default": "{specsDir}/constitution.md"
+        },
+        "areasDir": {
+          "type": "string",
+          "description": "Directory of area-<slug>.md subfiles. Supports {projectRoot}, {specsDir} and {fileDir} tokens ({fileDir} is the router file directory); the resolved path must stay inside the project root. When absent it derives from the router file directory.",
+          "default": "{fileDir}/constitution"
+        },
+        "splitLines": {
+          "type": "integer",
+          "description": "Router line count above which full area content moves to area subfiles and only summaries and links stay in the router.",
+          "default": 300
+        }
+      },
+      "additionalProperties": false
+    },
     "stateDir": {
       "type": "string",
       "description": "Path to the directory storing run session state files. Supports tokens {projectRoot} and {skillsRoot}.",
@@ -475,7 +502,8 @@
             "claude-code",
             "opencode",
             "cursor",
-            "generic"
+            "generic",
+            "dsh"
           ],
           "default": "auto",
           "description": "Active agent harness adapter. Defaults to auto-detection."

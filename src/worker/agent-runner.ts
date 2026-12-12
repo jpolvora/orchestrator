@@ -215,8 +215,8 @@ function runStreamingAgent(
 
 /**
  * Default runner: shells the `opencode` CLI as `opencode run "<prompt>"`.
- * v0.0.1 reports no filesChanged (git-based detection is future work);
- * the evidence field is still carried through finish.
+ * The daemon ignores runner self-reported filesChanged; git status in the
+ * per-run worktree is the source of truth (00007).
  */
 export class OpencodeRunner implements AgentRunner {
   readonly agentType = 'opencode';

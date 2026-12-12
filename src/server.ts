@@ -22,9 +22,11 @@ import {
   type CoordinatorConfig,
 } from './coordinator.js';
 import { createEventHub, type EventHub } from './events.js';
+import { isValidBranch } from './git.js';
 import type { AgentRunner } from './worker/agent-runner.js';
 import type {
   AgentDescriptor,
+  DeliveryInfo,
   Dispatch,
   Evidence,
   FollowUpContext,
@@ -32,11 +34,21 @@ import type {
   HandoffStatus,
   HandoffTestEntry,
   Project,
+  ProjectSummary,
+  ProjectWorkspace,
   Run,
   RunLog,
   Task,
+  WorkerProjectAssignment,
+  WorkerProjectStatus,
   WorkerRecord,
 } from './types.js';
+import {
+  OrchestratorWorkspaces,
+  resolveWorkspaceDir,
+} from './workspace.js';
+
+export { resolveWorkspaceDir };
 
 const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -73,6 +85,11 @@ export interface OrchestratorOptions {
     agentType: string,
     model: string | null,
   ) => AgentRunner;
+  /**
+   * Orchestrator tracking-workspace root (`ORCH_WORKSPACE_DIR`, 00007 AC14).
+   * Defaults beside the SQLite DB (tmpdir for `:memory:` databases).
+   */
+  workspaceDir?: string;
 }
 
 export function createOrchestratorServer(
@@ -80,12 +97,16 @@ export function createOrchestratorServer(
   options: OrchestratorOptions = {},
 ): OrchestratorServer {
   const auth = createAuth(options);
+  const workspaces = new OrchestratorWorkspaces(
+    db,
+    resolveWorkspaceDir(db, options.workspaceDir),
+  );
   const httpServer = createServer();
   const hub = createEventHub(httpServer, {
     authorize: auth.enabled ? (req) => auth.isWsAuthorized(db, req) : undefined,
   });
   httpServer.on('request', (req, res) => {
-    void handleRequest(db, hub, auth, options, req, res);
+    void handleRequest(db, hub, auth, options, workspaces, req, res);
   });
   return { httpServer, hub };
 }
@@ -95,11 +116,12 @@ async function handleRequest(
   hub: EventHub,
   auth: AuthService,
   options: OrchestratorOptions,
+  workspaces: OrchestratorWorkspaces,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
   try {
-    await route(db, hub, auth, options, req, res);
+    await route(db, hub, auth, options, workspaces, req, res);
   } catch (error) {
     if (error instanceof HttpError) {
       json(res, error.status, {
@@ -128,6 +150,7 @@ async function route(
   hub: EventHub,
   auth: AuthService,
   options: OrchestratorOptions,
+  workspaces: OrchestratorWorkspaces,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
@@ -167,6 +190,24 @@ async function route(
     await heartbeatWorker(db, hub, req, res, worker);
     return;
   }
+  if (method === 'GET' && path === '/api/v1/workers/me/project-assignments') {
+    const worker = requireWorker(auth, db, req);
+    listMyProjectAssignments(db, res, worker);
+    return;
+  }
+  const myAssignmentStatus =
+    /^\/api\/v1\/workers\/me\/project-assignments\/([^/]+)\/status$/.exec(path);
+  if (method === 'POST' && myAssignmentStatus) {
+    const worker = requireWorker(auth, db, req);
+    await reportMyProjectStatus(
+      db,
+      req,
+      res,
+      decodeURIComponent(myAssignmentStatus[1]!),
+      worker,
+    );
+    return;
+  }
   const approve = /^\/api\/v1\/workers\/([^/]+)\/approve$/.exec(path);
   if (method === 'POST' && approve) {
     requireMaintainer(auth, req);
@@ -182,6 +223,44 @@ async function route(
   if (method === 'POST' && path === '/api/v1/projects') {
     requireMaintainer(auth, req);
     await createProject(db, req, res);
+    return;
+  }
+  const projectPrepare = /^\/api\/v1\/projects\/([^/]+)\/prepare$/.exec(path);
+  if (method === 'POST' && projectPrepare) {
+    requireMaintainer(auth, req);
+    await prepareProject(
+      db,
+      hub,
+      workspaces,
+      req,
+      res,
+      decodeURIComponent(projectPrepare[1]!),
+    );
+    return;
+  }
+  const projectWorkspace =
+    /^\/api\/v1\/projects\/([^/]+)\/workspace$/.exec(path);
+  if (method === 'GET' && projectWorkspace) {
+    requireMaintainer(auth, req);
+    getProjectWorkspace(
+      db,
+      workspaces,
+      res,
+      decodeURIComponent(projectWorkspace[1]!),
+    );
+    return;
+  }
+  const projectWorkspacePull =
+    /^\/api\/v1\/projects\/([^/]+)\/workspace\/pull$/.exec(path);
+  if (method === 'POST' && projectWorkspacePull) {
+    requireMaintainer(auth, req);
+    await pullProjectWorkspace(
+      db,
+      workspaces,
+      req,
+      res,
+      decodeURIComponent(projectWorkspacePull[1]!),
+    );
     return;
   }
   const projectTasks = /^\/api\/v1\/projects\/([^/]+)\/tasks$/.exec(path);
@@ -231,6 +310,7 @@ async function route(
       decodeURIComponent(finish[1]!),
       worker,
       options,
+      workspaces,
     );
     return;
   }
@@ -617,19 +697,223 @@ async function createProject(
   const body = await readJsonBody(req);
   const name = requireString(body, 'name');
   const repoUrl = optionalString(body, 'repoUrl');
+  const branch = optionalString(body, 'branch')?.trim() || null;
+  if (branch !== null && !isValidBranch(branch)) {
+    throw new HttpError(
+      400,
+      'invalid_branch',
+      '"branch" must be a valid branch name',
+      { branch },
+    );
+  }
   const id = randomUUID();
   const ts = now();
   db.prepare(
-    'INSERT INTO projects (id, name, repoUrl, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?)',
-  ).run(id, name, repoUrl, ts, ts);
+    'INSERT INTO projects (id, name, repoUrl, branch, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run(id, name, repoUrl, branch, ts, ts);
   const project: Project = {
     id,
     name,
     repoUrl,
+    branch,
     createdAt: ts,
     updatedAt: ts,
   };
   json(res, 201, project);
+}
+
+async function prepareProject(
+  db: Database.Database,
+  hub: EventHub,
+  workspaces: OrchestratorWorkspaces,
+  req: IncomingMessage,
+  res: ServerResponse,
+  projectId: string,
+): Promise<void> {
+  const project = getProject(db, projectId);
+  if (!project) {
+    throw new HttpError(404, 'project_not_found', `Project ${projectId} not found`);
+  }
+  const body = await readJsonBody(req);
+  const workerId = requireString(body, 'workerId');
+  if (!getWorker(db, workerId)) {
+    throw new HttpError(404, 'worker_not_found', `Worker ${workerId} not found`);
+  }
+  if (!project.repoUrl || !project.repoUrl.trim()) {
+    throw new HttpError(
+      422,
+      'project_without_repo_url',
+      `Project ${projectId} has no repoUrl to prepare`,
+      { projectId },
+    );
+  }
+  const ts = now();
+  db.prepare(
+    `INSERT INTO worker_projects
+       (workerId, projectId, status, headSha, error, createdAt, updatedAt)
+     VALUES (?, ?, 'pending', NULL, NULL, ?, ?)
+     ON CONFLICT(workerId, projectId) DO UPDATE SET
+       status = 'pending', headSha = NULL, error = NULL, updatedAt = excluded.updatedAt`,
+  ).run(workerId, projectId, ts, ts);
+  const assignment = getWorkerProjectAssignment(db, workerId, projectId)!;
+  const summary = projectView(project);
+  hub.broadcast('project:configure', {
+    workerId,
+    projectId,
+    project: summary,
+  });
+  void workspaces.ensure(project).catch(() => {});
+  json(res, 200, { ...assignment, project: summary });
+}
+
+function getProjectWorkspace(
+  db: Database.Database,
+  workspaces: OrchestratorWorkspaces,
+  res: ServerResponse,
+  projectId: string,
+): void {
+  const project = getProject(db, projectId);
+  if (!project) {
+    throw new HttpError(404, 'project_not_found', `Project ${projectId} not found`);
+  }
+  const row = workspaces.get(projectId);
+  if (row) {
+    json(res, 200, row);
+    return;
+  }
+  const absent: ProjectWorkspace = {
+    projectId,
+    status: 'absent',
+    headSha: null,
+    branch: project.branch ?? null,
+    deliveryBranch: null,
+    error: null,
+    createdAt: project.createdAt,
+    updatedAt: project.updatedAt,
+  };
+  json(res, 200, absent);
+}
+
+async function pullProjectWorkspace(
+  db: Database.Database,
+  workspaces: OrchestratorWorkspaces,
+  req: IncomingMessage,
+  res: ServerResponse,
+  projectId: string,
+): Promise<void> {
+  const project = getProject(db, projectId);
+  if (!project) {
+    throw new HttpError(404, 'project_not_found', `Project ${projectId} not found`);
+  }
+  const body = await readJsonBody(req);
+  const branchRaw = optionalString(body, 'branch');
+  const branch = branchRaw?.trim() ? branchRaw.trim() : null;
+  if (branch !== null && !isValidBranch(branch)) {
+    throw new HttpError(
+      400,
+      'invalid_branch',
+      '"branch" must be a valid branch name',
+      { branch },
+    );
+  }
+  try {
+    const workspace = await workspaces.pullBranch(project, branch, {
+      delivery: false,
+    });
+    json(res, 200, workspace);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    json(res, 502, {
+      error: 'workspace_pull_failed',
+      message,
+      workspace: workspaces.get(projectId),
+    });
+  }
+}
+
+function listMyProjectAssignments(
+  db: Database.Database,
+  res: ServerResponse,
+  worker: WorkerRecord | null,
+): void {
+  if (!worker) {
+    json(res, 200, []);
+    return;
+  }
+  const rows = db
+    .prepare(
+      `SELECT * FROM worker_projects WHERE workerId = ?
+       ORDER BY createdAt ASC, rowid ASC`,
+    )
+    .all(worker.id) as WorkerProjectAssignment[];
+  json(
+    res,
+    200,
+    rows.map((row) => assignmentView(db, row)),
+  );
+}
+
+async function reportMyProjectStatus(
+  db: Database.Database,
+  req: IncomingMessage,
+  res: ServerResponse,
+  projectId: string,
+  worker: WorkerRecord | null,
+): Promise<void> {
+  if (!worker) {
+    throw new HttpError(
+      404,
+      'assignment_not_found',
+      `No project assignment for project ${projectId}`,
+      { projectId },
+    );
+  }
+  const body = await readJsonBody(req);
+  const statusValue = requireString(body, 'status') as WorkerProjectStatus;
+  if (
+    statusValue !== 'preparing' &&
+    statusValue !== 'ready' &&
+    statusValue !== 'failed'
+  ) {
+    throw new HttpError(
+      400,
+      'validation_failed',
+      '"status" must be one of preparing|ready|failed',
+    );
+  }
+  const hasHeadSha = body.headSha !== undefined;
+  const headSha = hasHeadSha ? optionalString(body, 'headSha') : undefined;
+  const hasError = body.error !== undefined;
+  const errorValue = hasError ? optionalString(body, 'error') : undefined;
+  const existing = getWorkerProjectAssignment(db, worker.id, projectId);
+  if (!existing) {
+    throw new HttpError(
+      404,
+      'assignment_not_found',
+      `No project assignment for project ${projectId} on worker ${worker.id}`,
+      { projectId, workerId: worker.id },
+    );
+  }
+  const ts = now();
+  const sets = ['status = ?', 'updatedAt = ?'];
+  const values: unknown[] = [statusValue, ts];
+  if (hasHeadSha) {
+    sets.push('headSha = ?');
+    values.push(headSha);
+  }
+  if (hasError) {
+    sets.push('error = ?');
+    values.push(errorValue);
+  }
+  values.push(worker.id, projectId);
+  db.prepare(
+    `UPDATE worker_projects SET ${sets.join(', ')} WHERE workerId = ? AND projectId = ?`,
+  ).run(...values);
+  json(
+    res,
+    200,
+    assignmentView(db, getWorkerProjectAssignment(db, worker.id, projectId)!),
+  );
 }
 
 async function createTask(
@@ -719,26 +1003,32 @@ function nextDispatch(
     .map((value) => value.trim())
     .filter(Boolean);
 
+  // Authenticated workers only see projects they have prepared (ready).
+  const readyJoin = worker
+    ? `JOIN tasks ON tasks.id = dispatches.taskId
+       JOIN worker_projects wp
+         ON wp.projectId = tasks.projectId AND wp.workerId = ? AND wp.status = 'ready'`
+    : '';
   let dispatch: Dispatch | undefined;
   if (capabilities.length === 0) {
     dispatch = db
       .prepare(
-        `SELECT * FROM dispatches
-         WHERE status = 'queued'
-         ORDER BY createdAt ASC, rowid ASC
+        `SELECT dispatches.* FROM dispatches ${readyJoin}
+         WHERE dispatches.status = 'queued'
+         ORDER BY dispatches.createdAt ASC, dispatches.rowid ASC
          LIMIT 1`,
       )
-      .get() as Dispatch | undefined;
+      .get(...(worker ? [worker.id] : [])) as Dispatch | undefined;
   } else {
     const placeholders = capabilities.map(() => '?').join(', ');
     dispatch = db
       .prepare(
-        `SELECT * FROM dispatches
-         WHERE status = 'queued' AND agentType IN (${placeholders})
-         ORDER BY createdAt ASC, rowid ASC
+        `SELECT dispatches.* FROM dispatches ${readyJoin}
+         WHERE dispatches.status = 'queued' AND dispatches.agentType IN (${placeholders})
+         ORDER BY dispatches.createdAt ASC, dispatches.rowid ASC
          LIMIT 1`,
       )
-      .get(...capabilities) as Dispatch | undefined;
+      .get(...(worker ? [worker.id] : []), ...capabilities) as Dispatch | undefined;
   }
 
   if (!dispatch) {
@@ -750,6 +1040,7 @@ function nextDispatch(
   json(res, 200, {
     ...dispatch,
     task,
+    project: projectViewForTask(db, task),
     ...(followUpContext ? { followUpContext } : {}),
     agent: agentForDispatch(dispatch),
   });
@@ -785,6 +1076,29 @@ async function claimDispatch(
             slotsBusy: current.slotsBusy,
           },
         );
+      }
+      const existingDispatch = getDispatch(db, dispatchId);
+      if (existingDispatch) {
+        const existingTask = getTask(db, existingDispatch.taskId);
+        if (existingTask) {
+          const assignment = getWorkerProjectAssignment(
+            db,
+            workerId,
+            existingTask.projectId,
+          );
+          if (!assignment || assignment.status !== 'ready') {
+            throw new HttpError(
+              409,
+              'project_not_ready',
+              `Worker ${workerId} has no ready assignment for project ${existingTask.projectId}`,
+              {
+                dispatchId,
+                workerId,
+                projectId: existingTask.projectId,
+              },
+            );
+          }
+        }
       }
     }
     const result = db
@@ -847,6 +1161,7 @@ async function claimDispatch(
     dispatch: claimed.dispatch,
     run: claimed.run,
     task: claimedTask,
+    project: projectViewForTask(db, claimedTask),
     ...(followUpContext ? { followUpContext } : {}),
     agent: agentForDispatch(claimed.dispatch),
   });
@@ -860,6 +1175,7 @@ async function finishDispatch(
   dispatchId: string,
   authWorker: WorkerRecord | null,
   options: OrchestratorOptions,
+  workspaces: OrchestratorWorkspaces,
 ): Promise<void> {
   const body = await readJsonBody(req);
   const validation = validateEvidence(body);
@@ -1055,6 +1371,22 @@ async function finishDispatch(
     ...(handoff ? { handoff } : {}),
     ...(followUpTask ? { followUpTask } : {}),
   });
+  if (
+    evidence.delivery?.pushed === true &&
+    evidence.delivery.branch === `orchestrator/${dispatchId}`
+  ) {
+    const taskForDelivery = getTask(db, existing.taskId);
+    const projectForDelivery = taskForDelivery
+      ? getProject(db, taskForDelivery.projectId)
+      : undefined;
+    if (projectForDelivery) {
+      void workspaces
+        .pullBranch(projectForDelivery, evidence.delivery.branch, {
+          delivery: true,
+        })
+        .catch(() => {});
+    }
+  }
   if (handoff) {
     triggerCoordinatorBestEffort(db, hub, handoff, followUpTask, options);
   }
@@ -1482,6 +1814,51 @@ function validateEvidence(input: Record<string, unknown>): {
   if (typeof exitCode !== 'number' || !Number.isInteger(exitCode)) {
     errors.push('exitCode must be an integer');
   }
+  let delivery: DeliveryInfo | undefined;
+  if (input.delivery !== undefined) {
+    const rawDelivery = input.delivery;
+    if (
+      typeof rawDelivery !== 'object' ||
+      rawDelivery === null ||
+      Array.isArray(rawDelivery)
+    ) {
+      errors.push('delivery must be an object');
+    } else {
+      const candidate = rawDelivery as Record<string, unknown>;
+      const branchOk =
+        candidate.branch === null || typeof candidate.branch === 'string';
+      const commitShaOk =
+        candidate.commitSha === null || typeof candidate.commitSha === 'string';
+      const pushedOk = typeof candidate.pushed === 'boolean';
+      if (!branchOk) {
+        errors.push('delivery.branch must be a string or null');
+      } else if (
+        candidate.branch !== null &&
+        !isValidBranch(candidate.branch as string)
+      ) {
+        errors.push('delivery.branch must be a valid branch name');
+      }
+      if (!commitShaOk) {
+        errors.push('delivery.commitSha must be a string or null');
+      }
+      if (!pushedOk) {
+        errors.push('delivery.pushed must be a boolean');
+      }
+      if (
+        branchOk &&
+        (candidate.branch === null ||
+          isValidBranch(candidate.branch as string)) &&
+        commitShaOk &&
+        pushedOk
+      ) {
+        delivery = {
+          branch: candidate.branch as string | null,
+          commitSha: candidate.commitSha as string | null,
+          pushed: candidate.pushed as boolean,
+        };
+      }
+    }
+  }
   if (errors.length > 0) {
     return { errors };
   }
@@ -1490,6 +1867,7 @@ function validateEvidence(input: Record<string, unknown>): {
       summary: summary as string,
       filesChanged: filesChanged as string[],
       exitCode: exitCode as number,
+      ...(delivery ? { delivery } : {}),
     },
     errors,
   };
@@ -2201,6 +2579,47 @@ function getProject(db: Database.Database, id: string): Project | undefined {
   return db.prepare('SELECT * FROM projects WHERE id = ?').get(id) as
     | Project
     | undefined;
+}
+
+function projectView(project: Project): ProjectSummary {
+  return {
+    id: project.id,
+    name: project.name,
+    repoUrl: project.repoUrl ?? null,
+    branch: project.branch ?? null,
+  };
+}
+
+function projectViewForTask(
+  db: Database.Database,
+  task: Task | null | undefined,
+): ProjectSummary | null {
+  if (!task) {
+    return null;
+  }
+  const project = getProject(db, task.projectId);
+  return project ? projectView(project) : null;
+}
+
+function getWorkerProjectAssignment(
+  db: Database.Database,
+  workerId: string,
+  projectId: string,
+): WorkerProjectAssignment | undefined {
+  return db
+    .prepare('SELECT * FROM worker_projects WHERE workerId = ? AND projectId = ?')
+    .get(workerId, projectId) as WorkerProjectAssignment | undefined;
+}
+
+function assignmentView(
+  db: Database.Database,
+  assignment: WorkerProjectAssignment,
+): WorkerProjectAssignment & { project: ProjectSummary | null } {
+  const project = getProject(db, assignment.projectId);
+  return {
+    ...assignment,
+    project: project ? projectView(project) : null,
+  };
 }
 
 function getTask(db: Database.Database, id: string): Task | undefined {

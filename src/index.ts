@@ -29,7 +29,11 @@ function startOrchestratorMode(): void {
   }
 
   const db = openDatabase(dbPath);
-  const { httpServer, hub } = createOrchestratorServer(db, { adminPassword });
+  const workspaceDir = process.env.ORCH_WORKSPACE_DIR?.trim() || undefined;
+  const { httpServer, hub } = createOrchestratorServer(db, {
+    adminPassword,
+    ...(workspaceDir ? { workspaceDir } : {}),
+  });
 
   httpServer.listen(port, () => {
     const address = httpServer.address();

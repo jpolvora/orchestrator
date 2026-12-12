@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -148,6 +148,45 @@ async function dispatchStatus(harness, session, dispatchId) {
   return response.body.find((entry) => entry.id === dispatchId)?.status ?? null;
 }
 
+function markProjectReady(harness, workerId, projectId) {
+  const ts = new Date().toISOString();
+  harness.db
+    .prepare(
+      `INSERT INTO worker_projects (workerId, projectId, status, headSha, error, createdAt, updatedAt)
+       VALUES (?, ?, 'ready', 'fake-head-sha', NULL, ?, ?)
+       ON CONFLICT(workerId, projectId) DO UPDATE SET status = 'ready', headSha = 'fake-head-sha', updatedAt = excluded.updatedAt`,
+    )
+    .run(workerId, projectId, ts, ts);
+}
+
+function makeFakeProjectManager(dataDir) {
+  return {
+    async prepareProject() {
+      return { headSha: 'fake-head-sha' };
+    },
+    hasClone() {
+      return true;
+    },
+    async prepareRunWorktree(project, runId) {
+      const workdir = join(dataDir, 'projects', project.id, 'worktrees', runId);
+      mkdirSync(workdir, { recursive: true });
+      return { workdir, headSha: 'fake-head-sha' };
+    },
+    async captureFilesChanged() {
+      return [];
+    },
+    async deliverWorktree(_project, { baseSha }) {
+      return { branch: null, commitSha: baseSha, pushed: false };
+    },
+    async removeWorktree(project, runId) {
+      rmSync(join(dataDir, 'projects', project.id, 'worktrees', runId), {
+        recursive: true,
+        force: true,
+      });
+    },
+  };
+}
+
 function makeConfig(harness, { dataDir, key = null, name = 'gate-worker', slots = '2', poll = 50, heartbeat = 100 }) {
   const base = resolveWorkerConfig({
     ORCHESTRATOR_URL: harness.base,
@@ -174,6 +213,7 @@ test('00004-AC6 E2E project/task/dispatch/claim/logs/finish marks task done with
     const { worker, key } = await setupApprovedWorker(harness, session, 'e2e-worker');
     const auth = { authorization: `Bearer ${key}` };
     const { task, dispatch } = await createProjectTaskDispatch(harness, session, 'e2e-docs');
+    markProjectReady(harness, worker.id, harness.project.id);
 
     const claim = await api(
       harness.base,
@@ -352,8 +392,16 @@ test('00004-AC7 role orchestrator plus role worker completes subscribe/approve/p
     });
     assert.equal(emptyPoll.status, 204);
 
-    const project = await api(base, 'POST', '/api/v1/projects', { name: 'install' }, { cookie });
+    const project = await api(base, 'POST', '/api/v1/projects', { name: 'install', repoUrl: 'https://example.invalid/install.git' }, { cookie });
     assert.equal(project.status, 201);
+    const prepared = await api(
+      base,
+      'POST',
+      `/api/v1/projects/${project.body.id}/prepare`,
+      { workerId: sub.body.id },
+      { cookie },
+    );
+    assert.equal(prepared.status, 200);
     const task = await api(
       base,
       'POST',
@@ -378,6 +426,7 @@ test('00004-AC7 role orchestrator plus role worker completes subscribe/approve/p
     });
     daemon = new WorkerDaemon({
       config: { ...config, pollIntervalMs: 50, heartbeatIntervalMs: 100 },
+      projectManager: makeFakeProjectManager(dataDir),
       runnerFactory: () => ({
         agentType: 'opencode',
         async checkAvailable() {},
@@ -446,11 +495,13 @@ test('00004-AC8 one worker with 2 slots runs two dispatches concurrently with is
 
     const first = await createProjectTaskDispatch(harness, session, 'gate-alpha');
     const second = await createProjectTaskDispatch(harness, session, 'gate-beta');
+    markProjectReady(harness, worker.id, harness.project.id);
 
     const runner = new TitleMarkerRunner();
     daemon = new WorkerDaemon({
       config: makeConfig(harness, { dataDir, key, name: 'two-slot-worker', slots: '2' }),
       runnerFactory: () => runner,
+      projectManager: makeFakeProjectManager(dataDir),
     });
     await daemon.start();
 
@@ -544,12 +595,14 @@ test('00004-AC9 full slots keep extra dispatches queued and start the oldest on 
       dispatches.push((await createProjectTaskDispatch(harness, session, title)).dispatch);
     }
     const [one, two, three, four] = dispatches;
+    markProjectReady(harness, worker.id, harness.project.id);
 
     const gates = new Map(QUEUE_TITLES.map((title) => [title, deferred()]));
     const runner = new GatedRunner(gates);
     daemon = new WorkerDaemon({
       config: makeConfig(harness, { dataDir, key, name: 'queue-worker', slots: '2' }),
       runnerFactory: () => runner,
+      projectManager: makeFakeProjectManager(dataDir),
     });
     await daemon.start();
 
@@ -609,6 +662,7 @@ test('00004-AC10 cancel of queued dispatch never runs; cancel of running dispatc
     const longB = await createProjectTaskDispatch(harness, session, 'k-long-b');
     const next = await createProjectTaskDispatch(harness, session, 'k-next');
     const queued = await createProjectTaskDispatch(harness, session, 'k-never');
+    markProjectReady(harness, worker.id, harness.project.id);
 
     let abortedLongA = false;
     const gates = new Map([['k-long-b', deferred()]]);
@@ -647,6 +701,7 @@ test('00004-AC10 cancel of queued dispatch never runs; cancel of running dispatc
     daemon = new WorkerDaemon({
       config: makeConfig(harness, { dataDir, key, name: 'gate-cancel-worker', slots: '2' }),
       runnerFactory: () => runner,
+      projectManager: makeFakeProjectManager(dataDir),
     });
     await daemon.start();
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -147,6 +147,45 @@ async function dispatchStatus(harness, session, dispatchId, headers = {}) {
   return response.body.find((entry) => entry.id === dispatchId)?.status ?? null;
 }
 
+function markProjectReady(harness, workerId, projectId) {
+  const ts = new Date().toISOString();
+  harness.db
+    .prepare(
+      `INSERT INTO worker_projects (workerId, projectId, status, headSha, error, createdAt, updatedAt)
+       VALUES (?, ?, 'ready', 'fake-head-sha', NULL, ?, ?)
+       ON CONFLICT(workerId, projectId) DO UPDATE SET status = 'ready', headSha = 'fake-head-sha', updatedAt = excluded.updatedAt`,
+    )
+    .run(workerId, projectId, ts, ts);
+}
+
+function makeFakeProjectManager(dataDir) {
+  return {
+    async prepareProject() {
+      return { headSha: 'fake-head-sha' };
+    },
+    hasClone() {
+      return true;
+    },
+    async prepareRunWorktree(project, runId) {
+      const workdir = join(dataDir, 'projects', project.id, 'worktrees', runId);
+      mkdirSync(workdir, { recursive: true });
+      return { workdir, headSha: 'fake-head-sha' };
+    },
+    async captureFilesChanged() {
+      return [];
+    },
+    async deliverWorktree(_project, { baseSha }) {
+      return { branch: null, commitSha: baseSha, pushed: false };
+    },
+    async removeWorktree(project, runId) {
+      rmSync(join(dataDir, 'projects', project.id, 'worktrees', runId), {
+        recursive: true,
+        force: true,
+      });
+    },
+  };
+}
+
 function makeConfig(harness, { dataDir, key = null, name = 'test-worker', slots = '1', poll = 50, heartbeat = 100 }) {
   const base = resolveWorkerConfig({
     ORCHESTRATOR_URL: harness.base,
@@ -210,14 +249,18 @@ test('AC1 two dispatches run concurrently on two workers without log cross-talk'
 
     const first = await createProjectTaskDispatch(harness, session, 'parallel-one');
     const second = await createProjectTaskDispatch(harness, session, 'parallel-two');
+    markProjectReady(harness, workerA.worker.id, harness.project.id);
+    markProjectReady(harness, workerB.worker.id, harness.project.id);
 
     daemonA = new WorkerDaemon({
       config: makeConfig(harness, { dataDir: dataDirA, key: workerA.key, name: 'parallel-a' }),
       runnerFactory: () => new MarkerRunner('CONCURRENT-ALPHA-00004'),
+      projectManager: makeFakeProjectManager(dataDirA),
     });
     daemonB = new WorkerDaemon({
       config: makeConfig(harness, { dataDir: dataDirB, key: workerB.key, name: 'parallel-b' }),
       runnerFactory: () => new MarkerRunner('CONCURRENT-BETA-00004'),
+      projectManager: makeFakeProjectManager(dataDirB),
     });
     await daemonA.start();
     await daemonB.start();
@@ -268,6 +311,8 @@ test('AC2 a competing claim on a running dispatch returns HTTP 409', async () =>
     const workerA = await setupApprovedWorker(harness, session, 'claim-a');
     const workerB = await setupApprovedWorker(harness, session, 'claim-b');
     const { dispatch } = await createProjectTaskDispatch(harness, session, 'contended');
+    markProjectReady(harness, workerA.worker.id, harness.project.id);
+    markProjectReady(harness, workerB.worker.id, harness.project.id);
 
     const first = await api(
       harness.base,
@@ -313,6 +358,7 @@ test('AC4 orchestrator restart recovers queued plus running dispatch states from
 
     const running = await createProjectTaskDispatch(harness, session, 'survives-restart');
     const queued = await createProjectTaskDispatch(harness, session, 'stays-queued');
+    markProjectReady(harness, worker.worker.id, harness.project.id);
 
     const claim = await api(
       harness.base,

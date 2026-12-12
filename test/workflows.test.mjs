@@ -96,6 +96,17 @@ function approveWorker(harness, workerId, cookie) {
   );
 }
 
+function markProjectReady(harness, workerId, projectId) {
+  const ts = new Date().toISOString();
+  harness.db
+    .prepare(
+      `INSERT INTO worker_projects (workerId, projectId, status, headSha, error, createdAt, updatedAt)
+       VALUES (?, ?, 'ready', 'fake-head-sha', NULL, ?, ?)
+       ON CONFLICT(workerId, projectId) DO UPDATE SET status = 'ready', headSha = 'fake-head-sha', updatedAt = excluded.updatedAt`,
+    )
+    .run(workerId, projectId, ts, ts);
+}
+
 async function setupWorker(harness, cookie, name) {
   const worker = await subscribeWorker(harness, name);
   const approved = await approveWorker(harness, worker.id, cookie);
@@ -379,6 +390,7 @@ test('AC8 pushes run:status, run:log, worker:heartbeat over authenticated WS', a
     socket.on('message', (raw) => messages.push(JSON.parse(raw.toString())));
 
     const project = await createProject(harness, session.cookie);
+    markProjectReady(harness, worker.id, project.id);
     const task = await createTask(harness, session.cookie, project.id);
     const dispatch = await dispatchTask(harness, session.cookie, task.id);
     await waitForEvent(
@@ -485,6 +497,7 @@ test('AC9 orchestrator owns spec lifecycle and workers hold no dispatch state', 
     const workerB = await setupWorker(harness, session.cookie, 'worker-b');
 
     const project = await createProject(harness, session.cookie);
+    markProjectReady(harness, workerA.worker.id, project.id);
     const task = await createTask(harness, session.cookie, project.id, 'authored');
     assert.equal(task.status, 'backlog');
     assert.equal(task.specMarkdown, '# authored');
@@ -778,6 +791,7 @@ test('AC13 worker slot capacity gates next and claim, releasing oldest first', a
     const auth = { authorization: `Bearer ${key}` };
 
     const project = await createProject(harness, session.cookie);
+    markProjectReady(harness, worker.id, project.id);
     const ids = [];
     for (const title of ['one', 'two', 'three', 'four']) {
       const task = await createTask(harness, session.cookie, project.id, title);
@@ -906,6 +920,7 @@ test('AC14 maintainer cancel dequeues queued work and stops running work', async
     socket.on('message', (raw) => messages.push(JSON.parse(raw.toString())));
 
     const project = await createProject(harness, session.cookie);
+    markProjectReady(harness, worker.id, project.id);
     const queuedTask = await createTask(harness, session.cookie, project.id, 'queued');
     const queued = await dispatchTask(harness, session.cookie, queuedTask.id);
 

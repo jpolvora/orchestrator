@@ -57,7 +57,10 @@ function syncIndex(options = {}) {
   // never gain their own index row: the row always points at the latest.
   const diskGroups = new Map();
   if (fs.existsSync(specsDir)) {
-    const files = fs.readdirSync(specsDir).filter(f => f.endsWith('.md') && f !== 'index.specs.md');
+    // Specification filenames only (`NNNNN-<slug>.md`, incl. `-vNN`
+    // revisions): the constitution router and other root markdown are
+    // never on-disk specifications.
+    const files = fs.readdirSync(specsDir).filter(f => parseSpecFilename(f));
     for (const f of files) {
       const parsed = parseSpecFilename(f);
       const key = parsed ? specGroupKey(parsed) : `raw:${f}`;

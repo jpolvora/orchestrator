@@ -116,6 +116,17 @@ When evaluating a user turn, the router applies four strict precedence tiers:
   - "Record this fix as a trap in sdw-memory"
   - "Consolidate duplicate memory entries"
 
+### Skill: `sdw-project`
+- **Domain**: Optional Product Constitution: the auto-maintained current-state rollup of implemented specifications, its area subfiles, and ledger drift.
+- **Explicit Invocations**: `/sdw-project`, `@sdw-project`, `sdw-project`, `sdw-project update`, `sdw-project bootstrap`, `sdw-project check`
+- **Trigger Keywords**:
+  - `constitution`, `product constitution`, `current-state`, `current state`, `project rollup`
+  - `update constitution`, `bootstrap constitution`, `constitution check`, `constitution document`
+- **Typical Prompts**:
+  - "Update the product constitution document"
+  - "Show the current-state project rollup"
+  - "/sdw-project check"
+
 ### Skill: `sdw-code-review`
 - **Domain**: Standalone deep working-tree code review, actionable fix planning, and orchestrator Step 7 delegation.
 - **Explicit Invocations**: `/sdw-code-review`, `@sdw-code-review`, `sdw-code-review`, `/code-review`, `@code-review`, `code-review`

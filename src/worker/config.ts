@@ -5,7 +5,7 @@ export interface WorkerConfig {
   orchestratorUrl: string;
   workerName: string;
   dataDir: string;
-  runsDir: string;
+  projectsDir: string;
   pollIntervalMs: number;
   heartbeatIntervalMs: number;
   capabilities: string[];
@@ -57,7 +57,7 @@ export function resolveWorkerConfig(
     orchestratorUrl,
     workerName: (env.WORKER_NAME ?? '').trim() || hostname(),
     dataDir,
-    runsDir: join(dataDir, 'runs'),
+    projectsDir: join(dataDir, 'projects'),
     pollIntervalMs: parsePositiveInt(
       env.WORKER_POLL_INTERVAL_MS,
       DEFAULT_POLL_INTERVAL_MS,

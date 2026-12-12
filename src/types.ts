@@ -23,8 +23,51 @@ export interface Project {
   id: string;
   name: string;
   repoUrl: string | null;
+  branch: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Compact project payload carried to workers on prepare/next/claim (00007). */
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  repoUrl: string | null;
+  branch: string | null;
+}
+
+export type WorkerProjectStatus = 'pending' | 'preparing' | 'ready' | 'failed';
+
+/** Durable per-worker project assignment (00007). */
+export interface WorkerProjectAssignment {
+  workerId: string;
+  projectId: string;
+  status: WorkerProjectStatus;
+  headSha: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ProjectWorkspaceStatus = 'absent' | 'syncing' | 'ready' | 'failed';
+
+/** Orchestrator tracking-workspace metadata per project (00007 AC14). */
+export interface ProjectWorkspace {
+  projectId: string;
+  status: ProjectWorkspaceStatus;
+  headSha: string | null;
+  branch: string | null;
+  deliveryBranch: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Delivery outcome reported by the worker in run evidence (00007). */
+export interface DeliveryInfo {
+  branch: string | null;
+  commitSha: string | null;
+  pushed: boolean;
 }
 
 export interface Task {
@@ -94,6 +137,7 @@ export interface Evidence {
   summary: string;
   filesChanged: string[];
   exitCode: number;
+  delivery?: DeliveryInfo;
 }
 
 /** Handoff status v0.0.1 (00005): success terminates the chain, others spawn a follow-up. */

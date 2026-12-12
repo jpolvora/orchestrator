@@ -99,12 +99,42 @@ npm ci && npm run build && npm test
   summarize handoffs + author follow-ups; never executes project tasks.
 - Pairing: worker subscribes → pending → maintainer approves/denies → issued key
   (hash-only server-side). Denied workers get 401 on poll until approved.
-- SQLite (`better-sqlite3`, WAL), REST `/api/v1/*` + WS `/ws` (`dispatch:cancel`),
-  systemd units.
+- Project provisioning (00007): maintainer assigns via
+  `POST /api/v1/projects/:id/prepare {workerId}` (upserts `worker_projects`
+  `pending`, broadcasts WS `project:configure`). Workers pull
+  `GET /api/v1/workers/me/project-assignments` each tick and report
+  `preparing|ready|failed` (`POST .../:projectId/status`), cloning/syncing the
+  canonical clone at `$WORKER_DATA_DIR/projects/{projectId}/clone` and running
+  each adapter in a detached per-run worktree
+  (`.../worktrees/{runId}`, removed on every outcome). Dispatches are offered
+  and claimable only when the assignment is `ready`; `next`/`claim` carry
+  `project {id, name, repoUrl, branch}`. On success a dirty worktree is
+  committed to `orchestrator/{dispatchId}` and pushed to origin
+  (`evidence.delivery`); `filesChanged` comes from `git status --porcelain -z`
+  (runner self-report ignored), a clean tree reports `pushed: false`, and
+  failed/cancelled runs never commit or push. Git credentials stay
+  worker-local (`GIT_TERMINAL_PROMPT=0`); the orchestrator never sees them.
+- Orchestrator tracking workspace (00007 AC14): per-project clone at
+  `$ORCH_WORKSPACE_DIR/{projectId}/clone` (env `ORCH_WORKSPACE_DIR`, default
+  beside the SQLite DB) with `project_workspaces` metadata, ensured
+  asynchronously on `prepare` and pulled to the delivery branch
+  asynchronously after a pushed finish. Endpoints:
+  `GET /api/v1/projects/:id/workspace`,
+  `POST /api/v1/projects/:id/workspace/pull`.
+- SQLite (`better-sqlite3`, WAL), REST `/api/v1/*` + WS `/ws`
+  (`dispatch:cancel`, `project:configure`), systemd units.
 - `web/`: dependency-free static SPA served by the orchestrator (`GET /` shell,
   hash routes `#/` + `#/projects/:id` + `#/runs/:dispatchId`); session cookie
   auth, API-gated reads, `run:log` WS tail with 5s polling fallback.
 - Surgical diffs, portable relative paths, no secrets/DBs in repo, tokens per §6.
+- **No backward/legacy compatibility:** this is a new project with no released
+  consumers to protect. Specs and implementations must always choose the best
+  current design — replace old behavior outright instead of adding shims, dual
+  paths, migrations for pre-release databases, or deprecation layers. Breaking
+  API/schema/behavior changes are expected; update tests, docs (§9), and specs
+  in the same delivery, and recreate early databases/worker state from scratch
+  when needed. If a design choice exists only to preserve an old behavior,
+  delete the old behavior instead.
 
 ## 6. Deployment topology & placeholder tokens
 
@@ -118,6 +148,8 @@ Docs and specs never hardcode LAN addresses, ports, URLs, or credentials:
 | `$WORKER_KEY` | Issued key from one-time approval (worker-side only, never committed) |
 | `$WORKER_SLOTS` | Worker concurrent-job slots (default 2, operator-tuned) |
 | `$ORCH_ADMIN_PASSWORD` | Maintainer admin password for orchestrator mode (via `ORCHESTRATOR_ADMIN_PASSWORD`, never committed) |
+| `$ORCH_WORKSPACE_DIR` | Orchestrator tracking-workspace root (via `ORCH_WORKSPACE_DIR`; default beside the SQLite DB) |
+| `$WORKER_DATA_DIR` | Worker data root (via `WORKER_DATA_DIR`; holds `projects/{projectId}/clone` + per-run worktrees) |
 
 Real values live in local `.env` / systemd environment only (see `.env.example` when it lands).
 

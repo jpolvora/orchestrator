@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -116,6 +116,45 @@ async function dispatchStatus(harness, session, dispatchId) {
   return response.body.find((entry) => entry.id === dispatchId)?.status ?? null;
 }
 
+function markProjectReady(harness, workerId, projectId) {
+  const ts = new Date().toISOString();
+  harness.db
+    .prepare(
+      `INSERT INTO worker_projects (workerId, projectId, status, headSha, error, createdAt, updatedAt)
+       VALUES (?, ?, 'ready', 'fake-head-sha', NULL, ?, ?)
+       ON CONFLICT(workerId, projectId) DO UPDATE SET status = 'ready', headSha = 'fake-head-sha', updatedAt = excluded.updatedAt`,
+    )
+    .run(workerId, projectId, ts, ts);
+}
+
+function makeFakeProjectManager(dataDir) {
+  return {
+    async prepareProject() {
+      return { headSha: 'fake-head-sha' };
+    },
+    hasClone() {
+      return true;
+    },
+    async prepareRunWorktree(project, runId) {
+      const workdir = join(dataDir, 'projects', project.id, 'worktrees', runId);
+      mkdirSync(workdir, { recursive: true });
+      return { workdir, headSha: 'fake-head-sha' };
+    },
+    async captureFilesChanged() {
+      return [];
+    },
+    async deliverWorktree(_project, { baseSha }) {
+      return { branch: null, commitSha: baseSha, pushed: false };
+    },
+    async removeWorktree(project, runId) {
+      rmSync(join(dataDir, 'projects', project.id, 'worktrees', runId), {
+        recursive: true,
+        force: true,
+      });
+    },
+  };
+}
+
 function makeConfig(harness, { dataDir, key = null, name = 'test-worker', poll = 50, heartbeat = 100, extraEnv = {} }) {
   const base = resolveWorkerConfig({
     ORCHESTRATOR_URL: harness.base,
@@ -169,6 +208,7 @@ test('WORKER_SLOTS=2 runs two jobs at once, queues the third, releases on finish
 
     const project = await api(harness.base, 'POST', '/api/v1/projects', { name: 'p' }, { cookie: session.cookie });
     assert.equal(project.status, 201);
+    markProjectReady(harness, worker.id, project.body.id);
     const ids = [];
     for (const title of ['slot-a', 'slot-b', 'slot-c']) {
       const task = await api(
@@ -195,6 +235,7 @@ test('WORKER_SLOTS=2 runs two jobs at once, queues the third, releases on finish
       config: makeConfig(harness, { dataDir, key }),
       client: spyClient,
       runnerFactory: () => runner,
+      projectManager: makeFakeProjectManager(dataDir),
     });
     await daemon.start();
 
@@ -249,6 +290,7 @@ test('dispatch:cancel terminates the agent, frees the slot, keeps server cancell
     );
 
     const project = await api(harness.base, 'POST', '/api/v1/projects', { name: 'p' }, { cookie: session.cookie });
+    markProjectReady(harness, worker.id, project.body.id);
     const task = await api(
       harness.base,
       'POST',
@@ -286,6 +328,7 @@ test('dispatch:cancel terminates the agent, frees the slot, keeps server cancell
     daemon = new WorkerDaemon({
       config: makeConfig(harness, { dataDir, key, name: 'cancel-worker' }),
       runnerFactory: () => current,
+      projectManager: makeFakeProjectManager(dataDir),
     });
     await daemon.start();
 
