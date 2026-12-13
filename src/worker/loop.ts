@@ -88,11 +88,45 @@ function messageOf(error: unknown): string {
 interface ActiveJobEntry {
   dispatchId: string;
   runId: string;
+  taskId: string;
+  taskTitle: string;
+  agentType: string;
+  startedAt: string;
   controller: AbortController;
   promise: Promise<void>;
   /** Set when dispatch:cancel arrives over WS for this dispatch. */
   cancelled: boolean;
   heartbeatFailures: number;
+}
+
+/** One currently running job, as exposed by the daemon status snapshot. */
+export interface ActiveJobSnapshot {
+  dispatchId: string;
+  runId: string;
+  taskId: string;
+  title: string;
+  agentType: string;
+  startedAt: string;
+}
+
+/** Daemon snapshot served to the local monitoring UI (00011 Notes). */
+export interface WorkerStatusSnapshot {
+  workerId: string | null;
+  workerName: string;
+  orchestratorUrl: string;
+  connected: boolean;
+  awaitingApproval: boolean;
+  capabilities: string[];
+  slotsTotal: number;
+  slotsBusy: number;
+  slotsAvailable: number;
+  pollIntervalMs: number;
+  heartbeatIntervalMs: number;
+  startedAt: string;
+  uptimeMs: number;
+  lastPollAt: string | null;
+  lastHeartbeatAt: string | null;
+  activeJobs: ActiveJobSnapshot[];
 }
 
 /**
@@ -133,6 +167,10 @@ export class WorkerDaemon {
   private wsKey: string | null = null;
   private wsClosed = false;
   private wsReconnectTimer: NodeJS.Timeout | null = null;
+  private readonly startedAtMs = Date.now();
+  private lastPollAtMs: number | null = null;
+  private lastHeartbeatAtMs: number | null = null;
+  private awaitingApproval = false;
 
   constructor(options: DaemonOptions) {
     this.config = options.config;
@@ -163,6 +201,38 @@ export class WorkerDaemon {
   /** Dispatch ids currently owned by this worker (for tests/logs). */
   activeDispatchIds(): string[] {
     return [...this.activeJobs.keys()];
+  }
+
+  /** Live snapshot for the local monitoring UI; never throws. */
+  status(): WorkerStatusSnapshot {
+    const slots = this.slotStatus();
+    const iso = (ms: number | null): string | null =>
+      ms === null ? null : new Date(ms).toISOString();
+    return {
+      workerId: this.identity?.workerId ?? null,
+      workerName: this.config.workerName,
+      orchestratorUrl: this.config.orchestratorUrl,
+      connected: this.ws?.readyState === WebSocket.OPEN,
+      awaitingApproval: this.awaitingApproval,
+      capabilities: [...this.config.capabilities],
+      slotsTotal: slots.total,
+      slotsBusy: slots.busy,
+      slotsAvailable: slots.available,
+      pollIntervalMs: this.config.pollIntervalMs,
+      heartbeatIntervalMs: this.config.heartbeatIntervalMs,
+      startedAt: new Date(this.startedAtMs).toISOString(),
+      uptimeMs: Date.now() - this.startedAtMs,
+      lastPollAt: iso(this.lastPollAtMs),
+      lastHeartbeatAt: iso(this.lastHeartbeatAtMs),
+      activeJobs: [...this.activeJobs.values()].map((entry) => ({
+        dispatchId: entry.dispatchId,
+        runId: entry.runId,
+        taskId: entry.taskId,
+        title: entry.taskTitle,
+        agentType: entry.agentType,
+        startedAt: entry.startedAt,
+      })),
+    };
   }
 
   async start(): Promise<void> {
@@ -493,6 +563,7 @@ export class WorkerDaemon {
     runner: AgentRunner;
   } | null> {
     const startedAt = Date.now();
+    this.lastPollAtMs = startedAt;
     let next;
     try {
       next = await this.client.pollNext(
@@ -500,11 +571,13 @@ export class WorkerDaemon {
         this.effectiveKey(),
         this.config.capabilities,
       );
+      this.awaitingApproval = false;
     } catch (error) {
       if (
         error instanceof WorkerApiError &&
         (error.status === 401 || error.status === 403)
       ) {
+        this.awaitingApproval = true;
         logEvent('info', 'worker_awaiting_approval', {
           status: error.status,
           code: error.code,
@@ -571,6 +644,10 @@ export class WorkerDaemon {
     const entry: ActiveJobEntry = {
       dispatchId: claimed.dispatch.id,
       runId: claimed.run.id,
+      taskId: claimed.task.id,
+      taskTitle: claimed.task.title,
+      agentType: claimed.dispatch.agentType,
+      startedAt: new Date().toISOString(),
       controller,
       promise: Promise.resolve(),
       cancelled: false,
@@ -621,6 +698,7 @@ export class WorkerDaemon {
         .then(
           () => {
             entry.heartbeatFailures = 0;
+            this.lastHeartbeatAtMs = Date.now();
             this.refreshGlobalHeartbeatFailures();
           },
           (error: unknown) => {
@@ -853,6 +931,7 @@ export class WorkerDaemon {
         this.slotStatus(),
         this.config.capabilities,
       );
+      this.lastHeartbeatAtMs = Date.now();
     } catch (error) {
       logEvent('warn', 'slots_sync_failed', {
         message: messageOf(error),

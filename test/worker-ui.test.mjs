@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +13,7 @@ import {
   startWorkerUiFromConfig,
 } from '../dist/worker/ui-server.js';
 import { WorkerDaemon } from '../dist/worker/loop.js';
+import { WorkerApiError } from '../dist/worker/client.js';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
@@ -444,4 +445,288 @@ test('worker UI client prompts once and keeps the token in sessionStorage (AC4)'
   assert.match(appJs, /sessionStorage\.setItem/);
   assert.match(appJs, /prompt\(/);
   assert.match(appJs, /Bearer/);
+});
+
+test('worker UI exposes no mutating endpoint or control (AC5)', async () => {
+  const server = createWorkerUiServer({
+    host: '127.0.0.1',
+    port: 0,
+    token: null,
+    getSnapshot: () => ({ workerName: 'readonly-worker', activeJobs: [] }),
+  });
+  const port = await listenEphemeral(server);
+  try {
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      for (const path of ['/api/status', '/api/jobs']) {
+        const res = await fetch(`http://127.0.0.1:${port}${path}`, { method });
+        assert.equal(res.status, 404, `${method} ${path} must not exist`);
+      }
+    }
+  } finally {
+    await closeServer(server);
+  }
+  const html = readFileSync(join(repoRoot, 'web-worker', 'index.html'), 'utf8');
+  const appJs = readFileSync(join(repoRoot, 'web-worker', 'app.js'), 'utf8');
+  for (const source of [html, appJs]) {
+    assert.doesNotMatch(source, /<button[\s>]/i);
+    assert.doesNotMatch(source, /<form[\s>]/i);
+    assert.doesNotMatch(source, /<input[\s>]/i);
+    assert.doesNotMatch(source, /<select[\s>]/i);
+    assert.doesNotMatch(source, /<textarea[\s>]/i);
+  }
+  assert.doesNotMatch(appJs, /method\s*:/);
+});
+
+test('worker UI shell uses the sidebar design system without banned styling (AC6)', () => {
+  const html = readFileSync(join(repoRoot, 'web-worker', 'index.html'), 'utf8');
+  const appJs = readFileSync(join(repoRoot, 'web-worker', 'app.js'), 'utf8');
+  assert.match(html, /class="shell"/);
+  assert.match(html, /class="sidebar"/);
+  assert.match(html, /href="\/styles\.css"/);
+  for (const nav of [
+    ['Overview', '#/'],
+    ['Jobs', '#/jobs'],
+    ['History', '#/history'],
+    ['Schedules', '#/schedules'],
+    ['Config', '#/config'],
+  ]) {
+    assert.ok(html.includes(`href="${nav[1]}"`), `missing ${nav[0]} nav link`);
+    assert.ok(html.includes(`>${nav[0]}<`), `missing ${nav[0]} nav label`);
+  }
+  assert.match(appJs, /aria-current/);
+  assert.match(appJs, /status-/);
+  assert.match(appJs, /class="card"/);
+  const banned = /gradient|backdrop-filter|fonts\.googleapis|@import|url\(\s*['"]?https?:/i;
+  assert.doesNotMatch(html, banned);
+  assert.doesNotMatch(appJs, banned);
+  const emoji = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+  assert.doesNotMatch(html, emoji);
+  assert.doesNotMatch(appJs, emoji);
+  const styles = readFileSync(join(repoRoot, 'web', 'styles.css'), 'utf8');
+  assert.match(styles, /--font-size-base:\s*13px/);
+  assert.match(styles, /--font-sans:\s*system-ui/);
+  assert.doesNotMatch(styles, banned);
+  for (const match of styles.matchAll(/border-radius:\s*(\d+)px/g)) {
+    assert.ok(Number(match[1]) <= 8, `radius ${match[1]}px exceeds 8px`);
+  }
+});
+
+test('worker UI renders overview fields and jobs empty state (AC7/AC8 static)', () => {
+  const appJs = readFileSync(join(repoRoot, 'web-worker', 'app.js'), 'utf8');
+  for (const key of [
+    'workerName',
+    'workerId',
+    'orchestratorUrl',
+    'connected',
+    'awaitingApproval',
+    'capabilities',
+    'slotsBusy',
+    'slotsTotal',
+    'slotsAvailable',
+    'uptimeMs',
+    'startedAt',
+    'lastPollAt',
+    'lastHeartbeatAt',
+    '/api/status',
+  ]) {
+    assert.ok(appJs.includes(key), `overview rendering must use ${key}`);
+  }
+  for (const key of ['/api/jobs', 'taskId', 'agentType', 'elapsedSince', 'No jobs running.']) {
+    assert.ok(appJs.includes(key), `jobs rendering must use ${key}`);
+  }
+  assert.match(appJs, /setInterval/);
+  assert.match(appJs, /5000/);
+});
+
+function fakeDaemonClient(overrides = {}) {
+  return {
+    async subscribeWorker() {
+      return { id: 'worker-status-test' };
+    },
+    async pollNext() {
+      return null;
+    },
+    async claimDispatch() {
+      throw new Error('unreachable in this test');
+    },
+    async postHeartbeat() {},
+    async postRunLog() {},
+    async finishDispatch() {},
+    async listProjectAssignments() {
+      return [];
+    },
+    async reportProjectStatus() {
+      return {};
+    },
+    ...overrides,
+  };
+}
+
+function statusDaemonConfig(dataDir, extraEnv = {}) {
+  const base = resolveWorkerConfig({
+    ORCHESTRATOR_URL: 'http://127.0.0.1:9',
+    WORKER_NAME: 'status-worker',
+    WORKER_DATA_DIR: dataDir,
+    WORKER_CAPABILITIES: 'opencode',
+    WORKER_KEY: 'status-test-key',
+    ...extraEnv,
+  });
+  return { ...base, pollIntervalMs: 30, heartbeatIntervalMs: 1000 };
+}
+
+test('daemon status snapshot exposes the overview fields (AC7)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-ui-status-'));
+  const daemon = new WorkerDaemon({
+    config: statusDaemonConfig(dataDir),
+    client: fakeDaemonClient(),
+    capabilityProbe: async () => true,
+  });
+  try {
+    await daemon.start();
+    const ready = await waitUntil(async () => {
+      const snapshot = daemon.status();
+      return snapshot.lastPollAt !== null && snapshot.lastHeartbeatAt !== null;
+    });
+    assert.ok(ready, 'expected lastPollAt and lastHeartbeatAt to be recorded');
+    const snapshot = daemon.status();
+    assert.equal(snapshot.workerId, 'worker-status-test');
+    assert.equal(snapshot.workerName, 'status-worker');
+    assert.equal(snapshot.orchestratorUrl, 'http://127.0.0.1:9');
+    assert.equal(typeof snapshot.connected, 'boolean');
+    assert.equal(snapshot.awaitingApproval, false);
+    assert.deepEqual(snapshot.capabilities, ['opencode']);
+    assert.equal(snapshot.slotsTotal, 2);
+    assert.equal(snapshot.slotsBusy, 0);
+    assert.equal(snapshot.slotsAvailable, 2);
+    assert.ok(Number(snapshot.uptimeMs) >= 0);
+    assert.ok(!Number.isNaN(Date.parse(snapshot.startedAt)));
+    assert.ok(!Number.isNaN(Date.parse(snapshot.lastPollAt)));
+    assert.ok(!Number.isNaN(Date.parse(snapshot.lastHeartbeatAt)));
+    assert.deepEqual(snapshot.activeJobs, []);
+  } finally {
+    await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('daemon status flags awaiting approval after a 401 poll (AC7)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-ui-awaiting-'));
+  const daemon = new WorkerDaemon({
+    config: statusDaemonConfig(dataDir),
+    client: fakeDaemonClient({
+      async pollNext() {
+        throw new WorkerApiError(401, 'unauthorized', 'worker not approved');
+      },
+    }),
+    capabilityProbe: async () => true,
+  });
+  try {
+    await daemon.start();
+    const flagged = await waitUntil(async () => daemon.status().awaitingApproval);
+    assert.ok(flagged, 'expected awaitingApproval after a 401 poll');
+    assert.notEqual(daemon.status().lastPollAt, null);
+  } finally {
+    await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('running job appears in daemon status and GET /api/jobs (AC8)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-ui-job-'));
+  const task = {
+    id: 'task-1',
+    projectId: 'proj-1',
+    title: 'Snapshot job title',
+    specMarkdown: '# Snapshot job spec',
+  };
+  const dispatch = { id: 'dispatch-1', taskId: 'task-1', agentType: 'opencode', agentTemplate: null };
+  const run = { id: 'run-1', dispatchId: 'dispatch-1', taskId: 'task-1' };
+  const project = { id: 'proj-1', name: 'Proj', repoUrl: null, branch: null };
+  let polls = 0;
+  const blockingRunner = {
+    agentType: 'opencode',
+    async checkAvailable() {},
+    async run(_prompt, _workdir, _onChunk, signal) {
+      await new Promise((resolve) => {
+        if (signal.aborted) return resolve();
+        signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      return { exitCode: 1, summary: 'stopped', filesChanged: [] };
+    },
+  };
+  const fakeProjects = {
+    async prepareProject() {
+      return { headSha: 'fake-head-sha' };
+    },
+    hasClone() {
+      return true;
+    },
+    async prepareRunWorktree(proj, runId) {
+      const workdir = join(dataDir, 'projects', proj.id, 'worktrees', runId);
+      mkdirSync(workdir, { recursive: true });
+      return { workdir, headSha: 'fake-head-sha' };
+    },
+    async captureFilesChanged() {
+      return [];
+    },
+    async deliverWorktree(_proj, { baseSha }) {
+      return { branch: null, commitSha: baseSha, pushed: false };
+    },
+    async removeWorktree(proj, runId) {
+      rmSync(join(dataDir, 'projects', proj.id, 'worktrees', runId), {
+        recursive: true,
+        force: true,
+      });
+    },
+  };
+  const daemon = new WorkerDaemon({
+    config: statusDaemonConfig(dataDir),
+    client: fakeDaemonClient({
+      async pollNext() {
+        polls += 1;
+        return polls === 1 ? { dispatch, task, project } : null;
+      },
+      async claimDispatch() {
+        return { dispatch, run, task, project };
+      },
+    }),
+    runnerFactory: () => blockingRunner,
+    capabilityProbe: async () => true,
+    projectManager: fakeProjects,
+  });
+  let ui = null;
+  try {
+    await daemon.start();
+    const running = await waitUntil(async () => daemon.status().activeJobs.length === 1);
+    assert.ok(running, 'expected one active job in the daemon snapshot');
+    const [job] = daemon.status().activeJobs;
+    assert.equal(job.dispatchId, 'dispatch-1');
+    assert.equal(job.runId, 'run-1');
+    assert.equal(job.taskId, 'task-1');
+    assert.equal(job.title, 'Snapshot job title');
+    assert.equal(job.agentType, 'opencode');
+    assert.ok(!Number.isNaN(Date.parse(job.startedAt)));
+    assert.equal(daemon.status().slotsBusy, 1);
+
+    const { log } = logCapture();
+    ui = await startWorkerUiServer({
+      host: '127.0.0.1',
+      port: await freePort(),
+      token: null,
+      log,
+      getSnapshot: () => daemon.status(),
+    });
+    assert.ok(ui, 'expected the UI server to listen');
+    const res = await fetch(`http://127.0.0.1:${ui.port}/api/jobs`);
+    assert.equal(res.status, 200);
+    const jobs = await res.json();
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].taskId, 'task-1');
+    assert.equal(jobs[0].title, 'Snapshot job title');
+    assert.equal(jobs[0].agentType, 'opencode');
+  } finally {
+    await ui?.close();
+    await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });

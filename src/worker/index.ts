@@ -32,11 +32,6 @@ export async function startWorker(): Promise<void> {
   process.on('SIGTERM', shutdown);
   await daemon.start();
   ui = await startWorkerUiFromConfig(config, {
-    getSnapshot: () => ({
-      workerName: config.workerName,
-      orchestratorUrl: config.orchestratorUrl,
-      capabilities: config.capabilities,
-      ...daemon.slotStatus(),
-    }),
+    getSnapshot: () => daemon.status(),
   });
 }

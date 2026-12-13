@@ -113,6 +113,21 @@ export function createWorkerUiServer(options: WorkerUiServerOptions): Server {
         sendJson(res, 200, snapshot);
         return;
       }
+      if (pathname === '/api/jobs') {
+        let jobs: unknown[] = [];
+        try {
+          const snapshot = options.getSnapshot?.() as
+            | { activeJobs?: unknown }
+            | undefined;
+          if (Array.isArray(snapshot?.activeJobs)) {
+            jobs = snapshot.activeJobs;
+          }
+        } catch {
+          jobs = [];
+        }
+        sendJson(res, 200, jobs);
+        return;
+      }
       sendJson(res, 404, { error: 'not_found', message: 'Route not found' });
       return;
     }
