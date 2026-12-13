@@ -9,6 +9,13 @@ development guidelines for AI coding agents operating on this repository.
 It is updated as specs are run/finished — keeping it aligned with `README.md`,
 `PRODUCT.PRD.md`, and `.sdw/specs/`, along with related files.
 
+**Documentation audiences (keep both in sync, §9):** `README.md` is the human
+entry point (visual topology, quick start, step-by-step start/config per role);
+this file is the agent contract (dense tables of exact env/flag semantics,
+defaults, failure modes, and persistence constraints in §3 + §6). When start/config
+behavior changes, update the README walkthrough *and* the §6 tables in the same PR;
+§6 is authoritative for values, README for sequencing.
+
 ## 1. Current phase
 
 Specs phase. Source of truth order:
@@ -58,14 +65,33 @@ node .agents/skills/sdw-run/scripts/sdw_run.cjs run .sdw/specs/<spec>.md --dry-r
 node .agents/skills/sdw-run/scripts/sdw_run.cjs status
 ```
 
-Runtime commands (00001 core API landed; `worker/` + `web/` land via 00002–00003; `npm test` E2E stays homelab-only, like wzp):
+Runtime commands (core API `src/`, worker daemon `src/worker/`, dashboard `web/`
+all landed; `npm test` E2E stays homelab-only, like wzp). One binary
+(`dist/index.js`, `npm start`); exact env/flag semantics + defaults: §6.
+Human sequencing (foreground trial → systemd → approval → first task): `README.md`.
 
 ```bash
 npm ci && npm run build && npm test
 npm run smoke   # first-task flow vs tmp origin (stub adapter; SMOKE_REAL_CLI=opencode|agy|cursor for a real CLI)
-# orchestrator:  ORCHESTRATOR_ADMIN_PASSWORD=$ORCH_ADMIN_PASSWORD ORCH_ROLE=orchestrator npm start
-# worker/agent:  ORCH_ROLE=worker ORCHESTRATOR_URL=$ORCH_URL WORKER_SLOTS=2 npm start
+
+# foreground / dev (role: --role flag > ORCH_ROLE > default orchestrator; equivalent forms)
+ORCHESTRATOR_ADMIN_PASSWORD=$ORCH_ADMIN_PASSWORD ORCH_PORT=3000 npm start -- --role=orchestrator
+ORCHESTRATOR_ADMIN_PASSWORD=$ORCH_ADMIN_PASSWORD ORCH_ROLE=orchestrator npm start
+ORCH_ROLE=worker ORCHESTRATOR_URL=$ORCH_URL WORKER_NAME=$WORKER_NAME WORKER_DATA_DIR=./data/worker WORKER_SLOTS=2 npm start -- --role=worker
+
+# systemd (install/configure per README §1–§2; canonical units/env in systemd/)
+sudo systemctl enable --now orchestrator.service          # orchestrator host; ExecStart …/dist/index.js --role=orchestrator
+sudo systemctl enable --now orchestrator-worker.service   # worker host / combined host; --role=worker
+sudo systemctl restart orchestrator.service orchestrator-worker.service   # env is read at startup only
+journalctl -u orchestrator.service -n 50 --no-pager       # expect {"event":"listening",...}
+journalctl -u orchestrator-worker.service -n 50 --no-pager # expect worker_subscribed → worker_awaiting_approval (first run); after approval+key: worker_loop_started, no awaiting log
+curl http://$ORCH_HOST:$ORCH_PORT/api/v1/health           # {"status":"ok","authEnabled":…,"wsEventCounts":…}
 ```
+
+Startup hard-fails (`process.exit(1)`, JSON `config_invalid` on stderr) when
+orchestrator lacks `ORCHESTRATOR_ADMIN_PASSWORD` or worker lacks
+`ORCHESTRATOR_URL`; an invalid `--role`/`ORCH_ROLE` throws before either mode
+starts. See §6.7.
 
 ## 4. Workflow
 
@@ -152,7 +178,122 @@ npm run smoke   # first-task flow vs tmp origin (stub adapter; SMOKE_REAL_CLI=op
   when needed. If a design choice exists only to preserve an old behavior,
   delete the old behavior instead.
 
-## 6. Deployment topology & placeholder tokens
+## 6. Runtime configuration reference (authoritative for values)
+
+Canonical env templates: `systemd/orchestrator.env.example`,
+`systemd/worker.env.example` (copied to `/etc/orchestrator/{orchestrator,worker}.env`,
+mode `600`). There is **no** root `.env.example`; foreground runs take the same
+vars inline (README quick start). Env is read once at startup — every change
+needs process/service restart. Blank/whitespace-only values count as unset
+(`.trim()` then fallback) everywhere below.
+
+### 6.1 Role selection (`src/config.ts: resolveRole`, `src/index.ts`)
+
+Precedence: `--role <v>` / `--role=<v>` argv > `ORCH_ROLE` env > default
+`orchestrator`. Values trimmed + lower-cased; anything outside
+`orchestrator|worker` throws (`Invalid role …`) before any mode starts.
+Systemd units always pass the flag (`--role=orchestrator` /
+`--role=worker`), so env role is foreground-only in practice. Both roles run
+the same `dist/index.js`.
+
+### 6.2 Orchestrator env (`src/index.ts: startOrchestratorMode`)
+
+| Var | Required | Default / fallback | Notes |
+|---|---|---|---|
+| `ORCHESTRATOR_ADMIN_PASSWORD` | **yes** | — | Blank → JSON `config_invalid` (`level:error`) + exit 1. Maintainer session login (`POST /api/v1/auth/login`). |
+| `ORCH_PORT` | no | `PORT`, else `3000` (`Number(ORCH_PORT ?? PORT ?? 3000)`) | Listen port for REST + WS + `GET /` dashboard. |
+| `ORCH_DB_PATH` | no | `data/orchestrator.db` (rel. to `WorkingDirectory`) | Parent dir auto-created (`db.ts`); WAL SQLite, all durable state. |
+| `ORCH_WORKSPACE_DIR` | no | `<dirname(ORCH_DB_PATH)>/workspaces` (`:memory:` DB → `$TMPDIR/orchestrator-workspaces`; `workspace.ts: resolveWorkspaceDir`) | Tracking clones at `{dir}/{projectId}/clone`. |
+| `COORDINATOR_ENABLED` | no (off) | off unless `1\|true\|yes\|on` (trimmed, lower-cased) | §6.5. |
+
+### 6.3 Worker env (`src/worker/config.ts: resolveWorkerConfig`)
+
+| Var | Required | Default / fallback | Notes |
+|---|---|---|---|
+| `ORCHESTRATOR_URL` | **yes** | — | Blank → `config_invalid` + exit 1 (checked in `index.ts` *and* `resolveWorkerConfig`). Trailing slashes stripped. Only outbound REST/WS target besides git origins. |
+| `WORKER_NAME` | no | `os.hostname()` | Subscribe display name (unless persisted identity name wins on re-subscribe). |
+| `WORKER_KEY` | after approval | `null` (pending) | Bearer key; first run subscribes `pending`, dashboard shows one-time key, maintainer writes it into env (+ restart) or identity file (below). Denied/unknown key → 401 on poll/heartbeat; claimed work requires approved. Never commit/log. |
+| `WORKER_DATA_DIR` | no | `/var/lib/orchestrator-worker` | `projectsDir = {dataDir}/projects`; clones `{projectsDir}/{id}/clone`, worktrees `{projectsDir}/{id}/worktrees/{runId}`. Directory auto-created on identity save. |
+| `WORKER_SLOTS` | no | `2` | `parsePositiveInt`: non-integer/≤0/blank → 2. Advertised as `slotsTotal`; heartbeat reports `slotsBusy/slotsAvailable`. |
+| `WORKER_CAPABILITIES` | no | unset/blank → auto-detect (§6.4) | Set → comma-split, trimmed, verbatim, **no probing**. |
+| `WORKER_POLL_INTERVAL_MS` | no | `5000` | `parsePositiveInt` fallback as above. Advanced/test tuning only. |
+| `WORKER_HEARTBEAT_INTERVAL_MS` | no | `15000` | Same parsing; heartbeat carries capabilities + slots. |
+| `SDW_SKILLS_DIR` | no | candidates: `$SDW_SKILLS_DIR`, `{cwd}/.agents/skills`, `{cwd}/skills` | `verifySdwSkillsPresent` requires `sdw-rules`+`sdw-router`+`sdw-spec` (`SKILL.md` each) in *some* candidate root; throws before claim when missing. |
+
+Worker identity persistence (`src/worker/identity.ts`): `{WORKER_DATA_DIR}/identity.json`,
+mode `0600`, holds `{workerId, workerKey, name}` — survives restarts; corrupt/
+absent file → re-subscribe. Key resolution (`loop.ts: ensureIdentity/effectiveKey/tick`):
+persisted `identity.json` key wins; a `WORKER_KEY` env value fills it in when the
+file has none (merged + persisted at startup) and `effectiveKey()` falls back to
+env — the env-in-`worker.env` + restart flow in README is the supported systemd
+path. A key written into `identity.json` while running is adopted live next tick
+(`worker_key_loaded`, no restart, not seen on the env-restart path).
+
+### 6.4 Adapter envs (`src/worker/agent-runner.ts: createRunner`)
+
+Registry order `opencode, agy, cursor, custom` (`SUPPORTED_AGENT_TYPES`);
+selected per dispatch by `Dispatch.agentType`. All `_BIN`/`_MODEL` values are
+trimmed; blank = default. `custom` is **never** auto-detected.
+
+| agentType | Binary var (default) | Model var | argv shape | `checkAvailable()` |
+|---|---|---|---|---|
+| `opencode` | `OPENCODE_BIN` (`opencode`) | `OPENCODE_MODEL` | `run [--model M] <prompt>` | `<bin> --version`, 10s timeout |
+| `agy` | `AGY_BIN` (`agy`) | `AGY_MODEL` | `run [--model M] <prompt>` | same |
+| `cursor` | `CURSOR_BIN` (`cursor`) | `CURSOR_MODEL` | `run [--model M] <prompt>` | same |
+| `custom` | `CUSTOM_AGENT_BIN` (**required**, else fail-before-claim) | `CUSTOM_AGENT_MODEL` | `[…CUSTOM_AGENT_ARGS] [--model M] <prompt>`; args = whitespace-split | same |
+
+Auto-detection (only when `WORKER_CAPABILITIES` unset/blank): probes
+`opencode|agy|cursor` via `checkAvailable()` respecting `*_BIN` at startup;
+success → `worker_capabilities_detected` (advertised list), zero successes →
+`worker_no_adapters_detected` (error log; tick still reconciles projects but
+polls/claims nothing until a restart with a working CLI). Runner output is capped (256k-char tail retained);
+abort = SIGTERM then SIGKILL after 5s. Runner-reported `filesChanged` is
+ignored — git porcelain in the worktree is authoritative (§5).
+
+### 6.5 Coordinator env (`src/coordinator.ts: resolveCoordinatorConfig`)
+
+Orchestrator-side only, disabled by default. `COORDINATOR_ENABLED` ∈
+`{1,true,yes,on}` enables; `COORDINATOR_AGENT_TYPE` default `opencode`;
+`COORDINATOR_MODEL` default unset. `createCoordinatorRunner` overlays the
+model onto the per-adapter var (`*_MODEL` / `CUSTOM_AGENT_MODEL`) and reuses
+`createRunner` — so the same `*_BIN` vars and §6.4 rules apply **on the
+orchestrator host**. Failure never blocks worker finish/follow-up creation.
+
+### 6.6 systemd constraints (`systemd/*.service`, README install steps)
+
+- Units hardcode: `User/Group=orchestrator`, `WorkingDirectory=/opt/orchestrator`,
+  `ExecStart=/usr/bin/node /opt/orchestrator/dist/index.js --role=…`,
+  `EnvironmentFile=/etc/orchestrator/{orchestrator,worker}.env`,
+  `Restart=on-failure`, `RestartSec=5`. Non-default checkout/node/user ⇒ edit
+  the installed unit copy consistently (`which node` for the interpreter path).
+- `StateDirectory=orchestrator` (orchestrator unit) ⇒ `/var/lib/orchestrator`:
+  `ORCH_DB_PATH` **must** point under it (example:
+  `/var/lib/orchestrator/orchestrator.db`) or restarts/state resets break.
+- `StateDirectory=orchestrator-worker` ⇒ `/var/lib/orchestrator-worker`:
+  `WORKER_DATA_DIR` must equal it in `worker.env` (code default happens to match).
+- Combined host: install **both** units + **both** env files; shared checkout
+  and service user, separate env/state. Update flow: `git pull && npm ci &&
+  npm run build` in the checkout, then restart unit(s); `/etc/orchestrator/*.env`
+  is never overwritten by updates.
+
+### 6.7 Startup failures & verification probes
+
+| Symptom (journal/stderr) | Root cause | Fix |
+|---|---|---|
+| `config_invalid … ORCHESTRATOR_ADMIN_PASSWORD is required` + exit 1 | §6.2 blank password | Set it in env file; restart |
+| `config_invalid … ORCHESTRATOR_URL is required` + exit 1 | §6.3 blank URL | Set `ORCHESTRATOR_URL`; restart |
+| `Invalid role "…"` throw | bad `--role`/`ORCH_ROLE` | `orchestrator\|worker` only (§6.1) |
+| `worker_awaiting_approval` (info; poll got 401/403) | token not approved: no key yet, still `pending`, or `denied` | Dashboard Approve → copy one-time key → `WORKER_KEY` → restart (§5 pairing) |
+| `worker_no_adapters_detected` | no CLI passed `--version` probe | Install/auth as service user, fix `*_BIN`, restart |
+| `agent_unavailable_before_claim` (warn) | dispatch `agentType` runner missing at claim (incl. `custom` w/o `CUSTOM_AGENT_BIN`) | Same as above; dispatch stays queued |
+| `Required SDW skills missing: …` | §6.3 candidate roots lack a `SKILL.md` | Fix checkout `WorkingDirectory` or set `SDW_SKILLS_DIR`; restart |
+
+Probes: orchestrator `GET /api/v1/health` → `{status:"ok",authEnabled,wsEventCounts}`;
+startup JSON `listening` (bound port + `dbPath`); worker `worker_loop_started`,
+`worker_subscribed`, `worker_ws_connected`. Approval state is authoritative in
+the dashboard/`workers.status`, not in env.
+
+### 6.8 Deployment topology & placeholder tokens
 
 Docs and specs never hardcode LAN addresses, ports, URLs, or credentials:
 
@@ -167,7 +308,11 @@ Docs and specs never hardcode LAN addresses, ports, URLs, or credentials:
 | `$ORCH_WORKSPACE_DIR` | Orchestrator tracking-workspace root (via `ORCH_WORKSPACE_DIR`; default beside the SQLite DB) |
 | `$WORKER_DATA_DIR` | Worker data root (via `WORKER_DATA_DIR`; holds `projects/{projectId}/clone` + per-run worktrees) |
 
-Real values live in local `.env` / systemd environment only (see `.env.example` when it lands).
+Real values live in `/etc/orchestrator/*.env` (systemd) or the shell env
+(foreground) only. Full env tables: §6.2–§6.5 above; human walkthrough:
+`README.md` (§§1–2). Smoke harness (`scripts/smoke-first-task.mjs`) sets its
+own throwaway values (`WORKER_POLL_INTERVAL_MS=100`, heartbeat `200`, stub
+`CUSTOM_AGENT_BIN`) — never copy those to a real host.
 
 ## 7. CI/CD & agentic code review
 
@@ -213,6 +358,7 @@ same commit/PR whenever the change alters any of:
 | Web UI routes or views | `AGENTS.md` §5; `README.md` dashboard section |
 | CI workflows, review gates, branch model | `AGENTS.md` §7; `README.md` CI/CD + `.github/README.md` |
 | Security rules (keys, secrets, data deletion) | `AGENTS.md` §5–§6 + matching README warning |
+| Start/config instructions (roles, env, systemd, adapters) | `README.md` human walkthrough (§§1–3) **and** `AGENTS.md` §3+§6 tables, same PR; verify values against `src/config.ts`, `src/index.ts`, `src/worker/config.ts`, `src/worker/agent-runner.ts`, `src/coordinator.ts`, `systemd/*.env.example` |
 
 Done means: no stale statements, no orphan sections, commands executed as written,
 no deployment values (tokens per §6 only), spec registry synced via `sdw-spec`.

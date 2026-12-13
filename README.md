@@ -1,106 +1,116 @@
 # Orchestrator — homelab spec-driven agent coordination
 
-Single-package Node.js + TypeScript service that coordinates spec-driven work across
-homelab machines. The **orchestrator** owns specs + dispatches + runs
-(spec → implement → ship); **workers = agents** poll, claim, execute locally via an
-`AgentRunner` abstraction (`OpencodeRunner` now, `AgyRunner` later), and report
-evidence. All agents carry SDW skills so every runner follows identical principles.
+One package, two roles, same binary:
+
+- **Orchestrator** — the brain. Serves the dashboard + REST/WS API, owns specs,
+  projects, tasks and dispatches, and keeps one tracking git clone per project.
+- **Worker** — the hands. Runs on each agent host, polls the orchestrator, and
+  executes claimed work locally through an agent CLI (`opencode`, `agy`,
+  `cursor`, or a custom command) in a throwaway git worktree.
 
 ```text
-client (web / MCP / TUI) <—REST+WS—> orchestrator (homelab core) <—REST+WS poll—> worker/agent -> AgentRunner -> result handoff
+┌──────────────────────────────┐        poll / heartbeat / claim        ┌──────────────────────────────┐
+│  ORCHESTRATOR host           │  ◄───────────────────────────────────  │  WORKER host(s)              │
+│                              │     worker always connects first       │                              │
+│  • web dashboard  (GET /)    │                                        │  • agent CLI(s) + SDW skills │
+│  • REST /api/v1/*  +  WS /ws │                                        │  • clone + per-run worktree  │
+│  • SQLite (all state)        │                                        │  • push orchestrator/{id}    │
+│  • tracking clone / project  │ ── delivery branch pulled here ─────►  │    branch to project origin  │
+└──────────────────────────────┘                                        └──────────────────────────────┘
 ```
 
-> Status: v0.0.1 implementation. Source of truth: `DRAFT-SPEC.MD` (frozen) →
-> `PRODUCT.PRD.md` (authoritative) → `.sdw/specs/*.md` (implementable slices).
-> 00001 core API is implemented in `src/`; the worker agent loop and `web/`
-> dashboard land via specs 00002–00003.
+> **New here?** Start with [Quick start](#quick-start) (5 minutes, one machine),
+> then read [Orchestrator](#1-orchestrator) and [Worker](#2-worker) to run it
+> properly. Agents: the machine-checked contract lives in `AGENTS.md` (§3, §6).
 
-## Architecture & layout
+> Status: v0.0.1. `src/` (orchestrator core), `src/worker/` (worker daemon) and
+> `web/` (dashboard) are implemented. Source of truth: `DRAFT-SPEC.MD` (frozen)
+> → `PRODUCT.PRD.md` (authoritative) → `.sdw/specs/*.md` (implementable slices).
+
+## How it works
 
 ```text
-orchestrator/
-├── .github/                  # CI + agentic code review (required on PRs to master)
-├── .agents/skills/           # SDW skills (pinned in skills-lock.json)
-├── .sdw/
-│   ├── config.json           # SDW workspace config (scmProvider: github, role-aware)
-│   └── specs/                # 00001 core API, 00002 worker/agent, 00003 web UI, 00004 deploy gate
-├── src/                      # core API (server, db, auth, events, config, role entrypoint)
-├── test/                     # integration suites (core API + workflows)
-├── PRODUCT.PRD.md            # Grilled product requirements (v0.0.1)
-├── DRAFT-SPEC.MD             # Raw idea (frozen)
-├── package.json              # build/test/start scripts
-└── README.md                 # This file
+maintainer ──► dashboard ──► creates project + task ──► dispatch (queued)
+                                                              │
+worker poll (5s) ──► claim ──► clone/worktree ──► agent CLI runs ──► handoff + evidence
+                                                              │                    │
+                       heartbeat (15s, slots) ◄───────────────┘                    ▼
+                              orchestrator/{dispatchId} pushed ──► tracking clone pulled
 ```
 
-- `orchestrator/` mode (`config.role: orchestrator`): REST `/api/v1/*`, WS `/ws`,
-  SQLite, session login (web) + issued worker keys (one-time approval).
-- `worker/` = agent mode (`config.role: worker`): points at `ORCHESTRATOR_URL`,
-  subscribes once, waits for approval, stores the issued key, then polls (5s),
-  claims (single-flight, 409 on double-claim), runs `AgentRunner`, heartbeats (15s,
-  including `slots`), streams `run:log`, posts finish with evidence
-  `{summary, filesChanged, exitCode, delivery?}`. Each worker runs up to `WORKER_SLOTS`
-  concurrent jobs (default 2); dispatches stay queued while every worker is full
-  and release oldest-first as slots free. `POST /api/v1/dispatches/:id/cancel`
-  dequeues queued work or stops a running agent and frees its slot.
-- Project provisioning & delivery (00007): a maintainer assigns a project to a
-  worker with `POST /api/v1/projects/:id/prepare {workerId}` (durable
-  `worker_projects` assignment, WS `project:configure` wake-up; workers also
-  pull `GET /api/v1/workers/me/project-assignments` every tick and report
-  `preparing|ready|failed`). Workers clone/sync into
-  `$WORKER_DATA_DIR/projects/{projectId}/clone` and run each adapter in a
-  per-run worktree; dispatches are offered/claimable only when ready, and
-  `next`/`claim` carry `project {id, name, repoUrl, branch}`. `filesChanged`
-  is captured from git porcelain, and a successful dirty run is committed to
-  `orchestrator/{dispatchId}` and pushed to origin (clean trees report
-  `pushed: false`; failed/cancelled runs never push). The orchestrator keeps a
-  tracking clone per project (`$ORCH_WORKSPACE_DIR/{projectId}/clone`,
-  `project_workspaces` metadata; ensured on `prepare`, pulled to delivery
-  branches after pushed finishes) exposed via
-  `GET /api/v1/projects/:id/workspace` and
-  `POST /api/v1/projects/:id/workspace/pull`. Persistence: assignments and
-  tracking-workspace metadata live in SQLite (`worker_projects`,
-  `project_workspaces`); clones/worktrees live on the worker/orchestrator
-  hosts per the paths above.
-- Handoffs & adapters: finish carries a structured handoff; non-success creates a
-  linked follow-up Task that inherits the prior handoff + evidence. `AgentRunner`
-  adapters (`opencode`, `agy`, `cursor`, `custom`) are selected by `agentType`;
-  the orchestrator can run an optional coordinator agent through the same registry.
-- `web/`: minimal dashboard (projects, backlog + spec preview, dispatch, live run view), served as static files by the orchestrator (`GET /` SPA shell, hash routes `#/`, `#/projects/:id`, `#/runs/:dispatchId`; session cookie auth, API under `/api/v1/*`, live events on `/ws`). The dashboard completes the maintainer flow without curl: pending workers get Approve/Deny (the one-time issued key is shown once with the `WORKER_KEY` instruction), project creation collects `repoUrl`/`branch`, and the project detail offers Prepare + assignments + tracking-workspace panels (`GET /api/v1/projects/:id/assignments`). Workers auto-detect installed adapter CLIs when `WORKER_CAPABILITIES` is unset (explicit env overrides; no detected adapter means no claiming).
-- Deferred: MCP server (v0.0.2), TUI (roadmap), DAG/scoring/auto-PR (worker
-  delivery branches are pushed and pulled into the orchestrator tracking clone
-  in v0.0.1; merging them into the project branch / auto-PR stays deferred).
+| | Orchestrator | Worker |
+|---|---|---|
+| Runs | REST + WS, dashboard, SQLite | poll/claim/run loop only |
+| Needs | admin password, DB path | orchestrator URL, agent CLI, git push key |
+| Stores | DB file, tracking clones (`$ORCH_WORKSPACE_DIR`) | identity + clones + worktrees (`$WORKER_DATA_DIR`) |
+| Ever dials out to… | project git origins (fetch) | orchestrator (`$ORCH_URL`) + project origins (push) |
 
-## Prerequisites
+One host can run **both** roles (two systemd units, or two terminals). Multiple
+workers are fine: each runs up to `WORKER_SLOTS` jobs at once (default 2);
+dispatches stay queued while every worker is full and release oldest-first.
 
-- Node.js 22, `gh` CLI (authenticated), `bash`.
-- SDW skills installed (already vendored in `.agents/skills/`).
+## Quick start
 
-## Quickstart (specs phase)
+> Try it on one machine first. No systemd, no root. You only need Node 22,
+> `git`, and one authenticated agent CLI if you want a real run to finish
+> (`npm run smoke`, below, works with a stub instead).
+
+**1 — build once**
 
 ```bash
-# health
-node .agents/skills/sdw-config/scripts/sdw_config.cjs check
-node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check
-
-# specs
-node .agents/skills/sdw-spec/scripts/sdw_spec.cjs list
-node .agents/skills/sdw-spec/scripts/validate_spec.cjs --mode=authoring .sdw/specs/<spec>.md
+npm ci && npm run build
 ```
 
-Runtime quickstart:
+**2 — terminal A: start the orchestrator**
 
 ```bash
-npm ci && npm run build && npm test
-# orchestrator:  ORCHESTRATOR_ADMIN_PASSWORD=$ORCH_ADMIN_PASSWORD ORCH_ROLE=orchestrator npm start
-# worker/agent:  ORCH_ROLE=worker ORCHESTRATOR_URL=$ORCH_URL WORKER_SLOTS=2 npm start
+ORCHESTRATOR_ADMIN_PASSWORD=<choose-a-password> ORCH_PORT=3000 npm start
+# (role defaults to orchestrator; add --role=orchestrator or ORCH_ROLE=orchestrator to be explicit)
 ```
 
-## First functional run (MVP)
+Check it: `curl http://localhost:3000/api/v1/health` → `{"status":"ok",...}`.
+Database is created at `./data/orchestrator.db` (details in
+[Orchestrator config](#orchestrator-configuration)).
 
-Two hosts run the same package: the **orchestrator** host serves the API + dashboard and
-keeps the tracking clones; the **worker** host executes agent CLIs in per-run worktrees
-and pushes delivery branches. A combined host runs both systemd units. Placeholders
-only — real values live in `/etc/orchestrator/*.env` on each host.
+**3 — terminal B: start a worker (first run, no key yet)**
+
+```bash
+ORCH_ROLE=worker ORCHESTRATOR_URL=http://localhost:3000 WORKER_NAME=my-worker \
+WORKER_DATA_DIR=./data/worker npm start
+# WORKER_DATA_DIR here is a writable local folder; the systemd default is /var/lib/orchestrator-worker
+```
+
+The worker subscribes and shows up as **pending** in the dashboard
+(`http://localhost:3000`, sign in with the password from step 2), and its log
+says `worker_awaiting_approval`. That is expected — a human must approve it.
+
+**4 — approve it, then give the worker its key**
+
+In the dashboard, click **Approve** on the pending worker and copy the key from
+the panel. **The key is shown exactly once** — paste it now, you cannot see it
+again. Stop terminal B (`Ctrl-C`) and restart it with the key added:
+
+```bash
+ORCH_ROLE=worker ORCHESTRATOR_URL=http://localhost:3000 WORKER_NAME=my-worker \
+WORKER_KEY=<key-from-dashboard> WORKER_DATA_DIR=./data/worker npm start
+```
+
+The worker now comes online with free slots. Keep the same `WORKER_DATA_DIR`:
+identity persists there across restarts.
+
+**5 — deliver the first task**
+
+Follow [First delivered task](#3-first-delivered-task) — create a project,
+**Prepare** it on the worker, dispatch a task, watch the live run, and verify
+the `orchestrator/{dispatchId}` branch on the project origin.
+
+Prefer no real CLI yet? `npm run smoke` drives the whole packaged flow
+(server + worker + git) against a temporary origin with a stub adapter.
+
+## Run it properly (systemd, per host)
+
+Docs never hardcode LAN addresses or credentials — `$TOKENS` below are replaced
+by your real values in `/etc/orchestrator/*.env` on each host (never committed).
 
 ### Prerequisites (per host)
 
@@ -108,9 +118,9 @@ only — real values live in `/etc/orchestrator/*.env` on each host.
 |---|---|---|
 | Node.js ≥ 22, `git`, `bash` | ✓ | ✓ |
 | Full repo checkout + SDW skills (`.agents/skills/`) | ✓ | ✓ |
-| Chosen agent CLI (`opencode` / `agy` / `cursor`) installed **and authenticated as the `orchestrator` service user** (e.g. `opencode auth login`, or the provider API key in the env file) | — | ✓ |
-| SSH deploy key with **push** access to each project origin, trusted by the origin and present in `known_hosts` (`GIT_TERMINAL_PROMPT=0`; no interactive prompts) | — | ✓ |
-| SSH key with **fetch** access to each project origin, trusted by the origin and in `known_hosts` (tracking clone) | ✓ | — |
+| Agent CLI (`opencode` / `agy` / `cursor`) installed **and authenticated as the `orchestrator` service user** | only for the optional coordinator | ✓ |
+| SSH deploy key with **push** access to each project origin, in `known_hosts` (`GIT_TERMINAL_PROMPT=0`; never prompts) | — | ✓ |
+| SSH key with **fetch** access to each project origin, in `known_hosts` | ✓ | — |
 
 ### Install (each host)
 
@@ -120,16 +130,11 @@ sudo useradd --system --home /opt/orchestrator --shell /usr/sbin/nologin orchest
 sudo git clone <full-repo-url> /opt/orchestrator
 cd /opt/orchestrator && npm ci && npm run build
 
-# 2. Env files from the examples; replace every $TOKEN (never commit real values)
+# 2. Env files from the examples; replace every $TOKEN, keep them secret (chmod 600)
 sudo install -d /etc/orchestrator
 sudo cp systemd/orchestrator.env.example /etc/orchestrator/orchestrator.env   # orchestrator host
 sudo cp systemd/worker.env.example       /etc/orchestrator/worker.env          # worker host
 sudo chmod 600 /etc/orchestrator/*.env
-# orchestrator.env: ORCH_PORT, ORCHESTRATOR_ADMIN_PASSWORD=$ORCH_ADMIN_PASSWORD,
-#   ORCH_DB_PATH, optional ORCH_WORKSPACE_DIR (defaults beside the DB)
-# worker.env: ORCHESTRATOR_URL=$ORCH_URL, WORKER_NAME=$WORKER_NAME,
-#   WORKER_KEY (filled in after approval, below), WORKER_SLOTS, optional
-#   WORKER_CAPABILITIES (leave unset to auto-detect installed CLIs)
 
 # 3. Units: orchestrator.service on the orchestrator host,
 #    orchestrator-worker.service on the worker host (both on a combined host)
@@ -137,45 +142,240 @@ sudo cp systemd/orchestrator.service systemd/orchestrator-worker.service /etc/sy
 sudo systemctl daemon-reload
 sudo systemctl enable --now orchestrator.service          # orchestrator host
 sudo systemctl enable --now orchestrator-worker.service   # worker host / combined host
-
-# 4. Verify
-journalctl -u orchestrator.service -n 50 --no-pager
-curl http://$ORCH_HOST:$ORCH_PORT/api/v1/health
-journalctl -u orchestrator-worker.service -n 50 --no-pager   # expect worker_subscribed / detected capabilities
 ```
 
-### UI walkthrough: approval → first delivered task
+> The shipped units hardcode the checkout (`/opt/orchestrator`), `node`
+> (`/usr/bin/node` — check with `which node`), the `orchestrator` user and
+> `WorkingDirectory`. If your layout differs, edit the unit copies in
+> `/etc/systemd/system/` consistently; the repo copies stay canonical.
+
+Then configure each role:
+
+## 1. Orchestrator
+
+Starts first — workers cannot subscribe until it answers
+(`GET /api/v1/health`). It serves the dashboard at `GET /`, the REST API under
+`/api/v1/*`, WS at `/ws`, and the SQLite store.
+
+### Orchestrator configuration
+
+Same binary as the worker. Role resolution: `--role` flag > `ORCH_ROLE` env >
+`orchestrator` (default). The systemd unit passes `--role=orchestrator`.
+
+| Variable | Required | Default | What it means |
+|---|---|---|---|
+| `ORCHESTRATOR_ADMIN_PASSWORD` | **yes** | — (exits `config_invalid`) | Maintainer password for the dashboard/API (`$ORCH_ADMIN_PASSWORD`) |
+| `ORCH_PORT` (fallback `PORT`) | no | `3000` | HTTP/WS listen port (`$ORCH_PORT`) |
+| `ORCH_DB_PATH` | no | `data/orchestrator.db` (relative to `WorkingDirectory`) | SQLite file (WAL); parent dir is auto-created |
+| `ORCH_WORKSPACE_DIR` | no | `workspaces/` beside the DB file | Root of tracking clones: `{dir}/{projectId}/clone` |
+
+Systemd example (`/etc/orchestrator/orchestrator.env`, from
+`systemd/orchestrator.env.example`):
+
+```bash
+ORCH_PORT=$ORCH_PORT
+ORCH_DB_PATH=/var/lib/orchestrator/orchestrator.db   # must stay under the unit's StateDirectory
+ORCHESTRATOR_ADMIN_PASSWORD=$ORCH_ADMIN_PASSWORD
+# ORCH_WORKSPACE_DIR=/var/lib/orchestrator/workspaces   # optional; defaults beside the DB
+```
+
+### Start / check / operate
+
+```bash
+sudo systemctl enable --now orchestrator.service     # start (+ at boot)
+sudo systemctl restart orchestrator.service          # after env or code changes
+sudo systemctl stop orchestrator.service             # stop
+journalctl -u orchestrator.service -f                # logs (expect {"event":"listening",...})
+curl http://$ORCH_HOST:$ORCH_PORT/api/v1/health      # expect {"status":"ok",...}
+```
+
+Open `$ORCH_URL` and sign in with the admin password. **Data** that must
+survive restarts: the SQLite file at `ORCH_DB_PATH` and the tracking clones
+under `ORCH_WORKSPACE_DIR` — point both at disk you back up.
+
+### Optional: coordinator agent
+
+Off by default. Set `COORDINATOR_ENABLED=1` (also `true|yes|on`) plus
+optional `COORDINATOR_AGENT_TYPE` (default `opencode`) and
+`COORDINATOR_MODEL` in `orchestrator.env`, and install/authenticate that CLI
+**on the orchestrator host**. It only summarizes handoffs and authors
+follow-ups — it never executes project tasks. Restart the service after
+changing it.
+
+## 2. Worker
+
+One worker daemon per agent host. It subscribes once, waits for approval,
+then loops: poll (5s) → claim → run agent CLI in a per-run worktree →
+heartbeat (15s) → finish with evidence. On success a dirty worktree is
+committed to `orchestrator/{dispatchId}` and pushed to the project origin;
+failed/cancelled runs never commit or push. Git credentials live only on the
+worker host — the orchestrator never sees them.
+
+### Worker configuration
+
+| Variable | Required | Default | What it means |
+|---|---|---|---|
+| `--role=worker` / `ORCH_ROLE=worker` | **yes** (to be a worker) | — | Selects worker mode; needs `ORCHESTRATOR_URL` |
+| `ORCHESTRATOR_URL` | **yes** | — (exits `config_invalid`) | Base URL (`$ORCH_URL`); reached from this host over REST+WS |
+| `WORKER_NAME` | no | machine hostname | Display name shown at subscribe (`$WORKER_NAME`) |
+| `WORKER_KEY` | after approval | empty → worker stays **pending** | Issued key from dashboard approval (`$WORKER_KEY`); shown once, stored only here |
+| `WORKER_DATA_DIR` | no | `/var/lib/orchestrator-worker` | Identity (`identity.json`), project clones, per-run worktrees |
+| `WORKER_SLOTS` | no | `2` | Concurrent jobs on this host; size it to CPU/RAM (`$WORKER_SLOTS`) |
+| `WORKER_CAPABILITIES` | no | auto-detect (see below) | Comma list, e.g. `opencode,agy`; set only to override detection |
+| `SDW_SKILLS_DIR` | no | `./.agents/skills`, then `./skills` (from `WorkingDirectory`) | Where required SDW skills are verified before a run |
+
+Timing knobs (rarely needed): `WORKER_POLL_INTERVAL_MS` (default `5000`),
+`WORKER_HEARTBEAT_INTERVAL_MS` (default `15000`); invalid values fall back
+to the defaults.
+
+Systemd example (`/etc/orchestrator/worker.env`, from
+`systemd/worker.env.example`):
+
+```bash
+ORCHESTRATOR_URL=http://$ORCH_HOST:$ORCH_PORT
+WORKER_NAME=$WORKER_NAME
+WORKER_KEY=                                   # ← fill in AFTER dashboard approval, then restart
+WORKER_DATA_DIR=/var/lib/orchestrator-worker  # must match the unit's StateDirectory
+WORKER_SLOTS=2
+# WORKER_CAPABILITIES=                         # leave unset to auto-detect installed CLIs
+```
+
+### Agent CLIs (adapters)
+
+Which CLI runs a dispatch is chosen per dispatch (`agentType`); the worker
+must advertise that capability. Selection env per adapter:
+
+| `agentType` | Binary env (default) | Model env | Runs as |
+|---|---|---|---|
+| `opencode` | `OPENCODE_BIN` (`opencode`) | `OPENCODE_MODEL` | `opencode run [--model M] "<prompt>"` |
+| `agy` | `AGY_BIN` (`agy`) | `AGY_MODEL` | `agy run [--model M] "<prompt>"` |
+| `cursor` | `CURSOR_BIN` (`cursor`) | `CURSOR_MODEL` | `cursor run [--model M] "<prompt>"` |
+| `custom` | `CUSTOM_AGENT_BIN` (**required**, no default) | `CUSTOM_AGENT_MODEL` | `$CUSTOM_AGENT_BIN <args> [--model M] "<prompt>"`, args from `CUSTOM_AGENT_ARGS` (space-split) |
+
+Capability detection:
+
+- `WORKER_CAPABILITIES` **unset/blank** → at startup the worker probes
+  `opencode`/`agy`/`cursor` (`--version`, respecting `*_BIN`), logs
+  `worker_capabilities_detected`, and advertises only what it found. `custom`
+  is never auto-detected. Nothing found → `worker_no_adapters_detected` and
+  the worker claims nothing — install + authenticate a CLI as the service
+  user, then restart.
+- `WORKER_CAPABILITIES` **set** → used verbatim, no probing.
+
+Every adapter also requires the SDW skills (`sdw-rules`, `sdw-router`,
+`sdw-spec`) under `.agents/skills/` of the working directory — a full repo
+checkout provides them; otherwise point `SDW_SKILLS_DIR` at a skills root.
+
+### Start / approve / check
+
+```bash
+sudo systemctl enable --now orchestrator-worker.service   # first start: subscribes as pending
+journalctl -u orchestrator-worker.service -f
+# expect: worker_subscribed → worker_awaiting_approval (+ worker_capabilities_detected)
+
+# 1. Dashboard → Approve the pending worker → copy the one-time key
+sudo nano /etc/orchestrator/worker.env                    # set WORKER_KEY=<copied key>
+sudo systemctl restart orchestrator-worker.service
+# expect: worker_loop_started and no more worker_awaiting_approval;
+# dashboard shows the worker approved, slots free
+```
+
+> **Approval is per worker.** Remove/replace a worker by denying/rotating in
+> the dashboard and restarting it with the new key; denied workers get `401`
+> on poll until approved again. Never commit `WORKER_KEY` or copy it into
+> chat/tickets.
+
+### Operate
+
+```bash
+sudo systemctl restart orchestrator-worker.service   # after env, key, CLI or code changes
+sudo systemctl stop orchestrator-worker.service      # stop; running jobs are interrupted
+journalctl -u orchestrator-worker.service -f         # project_prepare_* / agent_unavailable_before_claim on trouble
+```
+
+**Update a host:** `cd /opt/orchestrator && git pull && npm ci && npm run build`,
+then restart its unit(s). Env files in `/etc/orchestrator/` are untouched by
+updates. **Combined host:** enable both units; they share the checkout and
+service user but keep separate env files and state directories.
+
+## 3. First delivered task
+
+After the orchestrator is up and at least one worker is approved + online:
 
 1. Open the dashboard at `$ORCH_URL` and sign in with the maintainer password.
-2. The new worker shows as **pending** — click **Approve** and copy the one-time issued
-   key from the panel (it is shown exactly once; it is never stored beyond its hash).
-3. On the worker host, store it as `WORKER_KEY` in `/etc/orchestrator/worker.env` and run
-   `sudo systemctl restart orchestrator-worker.service`. The worker comes online
-   (dashboard shows it approved with free slots).
-4. **Create project** with a name, the `repoUrl` (required in the UI), and an optional
-   branch.
-5. On the project detail page, select the approved worker in the **Prepare** panel and
-   click **Prepare**. Wait until the **Assignments** list shows that worker as `ready`.
-6. Create a task, click **Dispatch**, and follow the run view (status + live log tail).
-7. Verify delivery: the `orchestrator/{dispatchId}` branch exists on the origin, and the
-   project panel's **Tracking workspace** shows `ready` with its head at the delivery
-   commit (use **Pull tracking** to refresh it on demand).
+2. **Create project** with a name, the `repoUrl` (required in the UI), and an
+   optional branch.
+3. On the project detail page, select the approved worker in the **Prepare**
+   panel and click **Prepare**. Wait until **Assignments** shows `ready`
+   (the worker clones/syncs into `$WORKER_DATA_DIR/projects/{projectId}/clone`;
+   only `ready` assignments are claimable).
+4. Create a task, click **Dispatch**, and follow the run view (status + live
+   log tail; a slot must be free, otherwise it stays queued).
+5. Verify delivery: branch `orchestrator/{dispatchId}` exists on the origin,
+   and the project panel's **Tracking workspace** shows `ready` with its head
+   at the delivery commit (use **Pull tracking** to refresh on demand).
 
-Packaged-flow check without real hosts: `npm run smoke` drives a real server + worker
-daemon + git against a temporary origin with a stub adapter by default;
-`SMOKE_REAL_CLI=opencode npm run smoke` uses the installed real CLI instead (exits 2 with
-install/auth instructions when the CLI is absent).
+Packaged-flow check without real hosts: `npm run smoke` drives a real server +
+worker daemon + git against a temporary origin with a stub adapter by default;
+`SMOKE_REAL_CLI=opencode npm run smoke` uses the installed real CLI instead
+(exits 2 with install/auth instructions when the CLI is absent).
 
 ### Troubleshooting
 
 | Symptom | Check | Fix |
 |---|---|---|
-| Worker stuck pending / `401` awaiting approval (`worker_awaiting_approval`) | Dashboard worker status; worker journal for subscribe/approval errors; `WORKER_KEY` in `worker.env` | Approve the pending worker in the dashboard, copy the one-time key into `WORKER_KEY`, restart the worker service |
-| Assignment `failed` with a git error (auth / host-key) | Assignments panel error text; worker journal `project_prepare_failed`; as the `orchestrator` user: `git ls-remote <repoUrl>`, `ssh -T <origin-host>` | Install the worker SSH deploy key trusted by the origin (push access), accept the origin host key into `known_hosts`, then Prepare again |
-| Adapter unavailable at claim / `worker_no_adapters_detected` | Worker journal (`agent_unavailable_before_claim`); as the `orchestrator` user: `<cli> --version` (e.g. `opencode --version`), `PATH`, `*_BIN`, `WORKER_CAPABILITIES` | Install + authenticate the chosen CLI as the service user (or set `WORKER_CAPABILITIES` / `*_BIN` in `worker.env`), restart the worker |
-| `Required SDW skills missing` before claim | `/opt/orchestrator/.agents/skills/` contains `sdw-rules`, `sdw-router`, `sdw-spec` (`SKILL.md` each); service `WorkingDirectory=/opt/orchestrator` | Re-clone/update the full repo at `/opt/orchestrator` (skills are vendored), restart the worker |
-| Dispatch stays queued, assignment not `ready` | Assignments panel status (`pending`/`preparing`/`failed`); worker online?; worker journal prepare logs | Wait for `ready`, or fix the prepare failure above and Prepare again — only `ready` assignments are claimable |
-| Tracking workspace `failed` / Pull tracking errors | Tracking workspace panel error; orchestrator journal; as the `orchestrator` user: fetch from the origin; `ORCH_WORKSPACE_DIR` writable | Fix the orchestrator fetch key / `known_hosts` entry, then click **Pull tracking** again |
+| Process exits immediately, `config_invalid` | Startup log | Orchestrator: set `ORCHESTRATOR_ADMIN_PASSWORD`. Worker: set `ORCH_ROLE=worker`/`--role=worker` and `ORCHESTRATOR_URL` |
+| Worker stuck pending / `401` awaiting approval (`worker_awaiting_approval`) | Dashboard worker status; `WORKER_KEY` in `worker.env` | Approve in the dashboard, copy the one-time key into `WORKER_KEY`, restart the worker |
+| `worker_no_adapters_detected` / adapter unavailable at claim | Worker journal (`agent_unavailable_before_claim`); as the `orchestrator` user: `<cli> --version`, `PATH`, `*_BIN`, `WORKER_CAPABILITIES` | Install + authenticate the CLI **as the service user** (or set `WORKER_CAPABILITIES` / `*_BIN`), restart |
+| `Required SDW skills missing` before claim | `.agents/skills/` contains `sdw-rules`, `sdw-router`, `sdw-spec` (`SKILL.md` each); service `WorkingDirectory` | Re-clone/update the full repo at the working directory, or set `SDW_SKILLS_DIR`; restart |
+| Assignment `failed` with a git error (auth / host-key) | Assignments panel error; worker journal `project_prepare_failed`; as the `orchestrator` user: `git ls-remote <repoUrl>`, `ssh -T <origin-host>` | Install the worker SSH deploy key (push access), accept the origin host key into `known_hosts`, Prepare again |
+| Dispatch stays queued, assignment not `ready` | Assignments status (`pending`/`preparing`/`failed`); worker online?; all slots busy? | Wait for `ready` / a free slot, or fix the prepare failure above |
+| Tracking workspace `failed` / Pull tracking errors | Tracking panel error; orchestrator journal; as the `orchestrator` user: fetch from origin; `ORCH_WORKSPACE_DIR` writable | Fix orchestrator fetch key / `known_hosts`, then **Pull tracking** again |
+| Worker cannot reach orchestrator | From worker host: `curl $ORCH_URL/api/v1/health`; firewall between hosts | Allow the worker host → `$ORCH_HOST:$ORCH_PORT` (REST+WS); check `ORCHESTRATOR_URL` |
+
+## Architecture & layout
+
+```text
+orchestrator/
+├── .github/                  # CI + agentic code review (required on PRs to master)
+├── .agents/skills/           # SDW skills (pinned in skills-lock.json)
+├── .sdw/
+│   ├── config.json           # SDW workspace config (scmProvider: github, role-aware)
+│   └── specs/                # PRD slices: core API, worker/agent, web UI, deploy, …
+├── src/                      # orchestrator core (server, db, auth, events, config, role entrypoint)
+│   └── worker/               # worker daemon (loop, client, project delivery, agent runners)
+├── web/                      # dependency-free dashboard SPA (served by the orchestrator)
+├── systemd/                  # orchestrator.service + orchestrator-worker.service + *.env.example
+├── scripts/                  # smoke-first-task.mjs (packaged first-task flow)
+├── test/                     # integration suites (core API + workflows)
+├── package.json              # build/test/start/smoke scripts
+├── PRODUCT.PRD.md            # Grilled product requirements (v0.0.1)
+└── DRAFT-SPEC.MD             # Raw idea (frozen)
+```
+
+- Orchestrator mode: REST `/api/v1/*`, WS `/ws`, SQLite (`better-sqlite3`, WAL),
+  session login (web) + issued worker keys (one-time approval, hash-only
+  server-side). Projects: `POST /api/v1/projects/:id/prepare {workerId}`,
+  `GET /api/v1/projects/:id/assignments`, tracking workspace at
+  `GET /api/v1/projects/:id/workspace` + `POST …/workspace/pull`.
+- Worker mode: subscribes once (identity persisted in `$WORKER_DATA_DIR`),
+  polls `GET /api/v1/dispatches/next?capabilities=…` for an offer, then claims
+  it via `POST /api/v1/dispatches/:id/claim` (double-claim → `409` back-off),
+  executes `AgentRunner.run(prompt, workdir)` in a detached per-run worktree
+  (`$WORKER_DATA_DIR/projects/{projectId}/worktrees/{runId}`, removed on every
+  outcome), streams `run:log`, heartbeats with `slotsTotal/slotsBusy/
+  slotsAvailable`, posts finish evidence `{summary, filesChanged, exitCode,
+  delivery?}`. `filesChanged` comes from `git status --porcelain -z` (runner
+  self-report is ignored); a clean tree reports `pushed: false`.
+- Handoffs & adapters: finish carries a structured handoff; non-success
+  creates a linked follow-up Task (`originHandoffId`) carrying prior handoff +
+  evidence. Optional coordinator (see above) uses the same adapter registry.
+- Cancellation: `POST /api/v1/dispatches/:id/cancel` dequeues queued work or
+  stops a claimed/running agent and frees its slot; terminal dispatches
+  reject a second cancel with `409`.
+- Deferred: MCP server (v0.0.2), TUI (roadmap), DAG/scoring/auto-PR (delivery
+  branches are pushed and pulled into the tracking clone in v0.0.1; merging
+  them into the project branch / auto-PR stays deferred).
 
 ## Development commands
 
@@ -185,24 +385,31 @@ install/auth instructions when the CLI is absent).
 | `sdw-doctor check` | local + CI | Workspace health gate |
 | `npm run build` / `npm test` | local (homelab E2E needs 2 hosts) | Wired into SDW verification gates; `npm test` E2E stays homelab-only, like wzp |
 | `npm run smoke` | local + CI after `npm test` | Packaged first-task flow (tmp origin, stub adapter); `SMOKE_REAL_CLI=opencode\|agy\|cursor` runs it with a real CLI |
-| `npm run code-review:dry` (planned) | local | Mirrors CI reviewer flags before pushing |
+| `npm start [-- --role=orchestrator\|worker]` | local | Foreground run; env per §1–§2 above |
 
-## Deployment topology & placeholder tokens
+Spec-workflow health checks (local + CI):
 
-Docs and specs never hardcode LAN addresses, ports, URLs, or credentials. Tokens:
+```bash
+node .agents/skills/sdw-config/scripts/sdw_config.cjs check
+node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check
+node .agents/skills/sdw-spec/scripts/sdw_spec.cjs list
+```
+
+## Deployment tokens
+
+Placeholder names used in docs/examples — real values live only in
+`/etc/orchestrator/*.env` / local `.env` on each host, never in the repo:
 
 | Token | Meaning |
 |---|---|
 | `$ORCH_HOST` / `$ORCH_PORT` | Orchestrator host / HTTP port |
 | `$ORCH_URL` | Orchestrator base URL (`http://$ORCH_HOST:$ORCH_PORT`) |
 | `$WORKER_NAME` | Worker/agent display name for subscribe |
-| `$WORKER_KEY` | Issued key from one-time approval (stored on worker, never committed) |
-| `$WORKER_SLOTS` | Concurrent jobs per worker (default 2, manually sized) |
-| `$ORCH_ADMIN_PASSWORD` | Maintainer admin password for orchestrator mode (via `ORCHESTRATOR_ADMIN_PASSWORD`, never committed) |
+| `$WORKER_KEY` | Issued key from one-time approval (worker-side only, never committed) |
+| `$WORKER_SLOTS` | Worker concurrent-job slots (default 2, operator-tuned) |
+| `$ORCH_ADMIN_PASSWORD` | Maintainer admin password (via `ORCHESTRATOR_ADMIN_PASSWORD`, never committed) |
 | `$ORCH_WORKSPACE_DIR` | Orchestrator tracking-workspace root (via `ORCH_WORKSPACE_DIR`; default beside the SQLite DB) |
 | `$WORKER_DATA_DIR` | Worker data root (via `WORKER_DATA_DIR`; holds `projects/{projectId}/clone` + per-run worktrees) |
-
-Real values live in the local `.env` / systemd environment only.
 
 ## CI/CD & code review
 
