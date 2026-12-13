@@ -22,7 +22,7 @@ async function startHarness() {
   const dir = mkdtempSync(join(tmpdir(), 'orchestrator-gate-'));
   const dbPath = join(dir, 'test.db');
   const db = openDatabase(dbPath);
-  const { httpServer, hub } = createOrchestratorServer(db, {
+  const { httpServer, hub, workspaces } = createOrchestratorServer(db, {
     adminPassword: ADMIN_PASSWORD,
   });
   await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
@@ -41,6 +41,7 @@ async function startHarness() {
         httpServer.close(resolve);
         httpServer.closeAllConnections();
       });
+      await workspaces.whenIdle();
       db.close();
       if (!keepDir) {
         rmSync(dir, { recursive: true, force: true });

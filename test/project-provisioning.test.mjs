@@ -51,7 +51,7 @@ async function startHarness() {
   const dir = mkdtempSync(join(tmpdir(), 'orchestrator-provisioning-'));
   const db = openDatabase(join(dir, 'test.db'));
   const workspaceDir = join(dir, 'workspaces');
-  const { httpServer, hub } = createOrchestratorServer(db, {
+  const { httpServer, hub, workspaces } = createOrchestratorServer(db, {
     adminPassword: ADMIN_PASSWORD,
     workspaceDir,
   });
@@ -69,6 +69,9 @@ async function startHarness() {
         httpServer.close(resolve);
         httpServer.closeAllConnections();
       });
+      // Tracking-clone git ops are async (prepare-ensure/pull): settle them
+      // before db.close()/rmSync or the clone races the directory removal.
+      await workspaces.whenIdle();
       db.close();
       rmSync(dir, { recursive: true, force: true });
     },

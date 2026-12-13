@@ -69,6 +69,8 @@ class HttpError extends Error {
 export interface OrchestratorServer {
   httpServer: Server;
   hub: EventHub;
+  /** Tracking-workspace manager; await `whenIdle()` before closing the DB. */
+  workspaces: OrchestratorWorkspaces;
 }
 
 export interface OrchestratorOptions {
@@ -108,7 +110,7 @@ export function createOrchestratorServer(
   httpServer.on('request', (req, res) => {
     void handleRequest(db, hub, auth, options, workspaces, req, res);
   });
-  return { httpServer, hub };
+  return { httpServer, hub, workspaces };
 }
 
 async function handleRequest(

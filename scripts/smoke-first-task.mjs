@@ -96,6 +96,7 @@ let tmp = null;
 let db = null;
 let httpServer = null;
 let hub = null;
+let workspaces = null;
 let daemon = null;
 let exitCode = 0;
 
@@ -202,6 +203,7 @@ async function run() {
   });
   httpServer = created.httpServer;
   hub = created.hub;
+  workspaces = created.workspaces;
   await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${httpServer.address().port}`;
 
@@ -463,6 +465,14 @@ async function cleanup() {
       // Best-effort cleanup.
     }
     httpServer = null;
+  }
+  if (workspaces) {
+    try {
+      await workspaces.whenIdle();
+    } catch {
+      // Best-effort cleanup.
+    }
+    workspaces = null;
   }
   if (db) {
     try {
