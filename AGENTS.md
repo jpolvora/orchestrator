@@ -345,7 +345,7 @@ protection plus the `gitflow-guard` CI job, not by convention alone.
   `sdw-doctor` + the workspace configuration check (`sdw-config check`), then runs
   `npm ci`, `npm run build`, `npm test`, and `npm run smoke` (runtime source landed in `src/` + `test/`).
 - Config: `ORCH_CODE_REVIEW_*` variables; `OPENCODE_API_KEY` / `CURSOR_API_KEY`
-  secrets (fork-safe skip when missing). Full details: `.github/README.md`.
+  secrets (fork-safe skip when missing). Full details: `.github/AUTOMATION.md`.
 - When conventions change, update `.github/agentic-code-reviewers-prompt.md` in the same PR.
 
 ## 8. Updating skills from upstream
@@ -374,7 +374,7 @@ same commit/PR whenever the change alters any of:
 | REST routes, WS events, pairing endpoints | `AGENTS.md` §5; `README.md` API notes |
 | SQLite schema, worker states, stored settings | `AGENTS.md` §5; `README.md` persistence notes |
 | Web UI routes or views | `AGENTS.md` §5; `README.md` dashboard section |
-| CI workflows, review gates, branch model | `AGENTS.md` §7; `README.md` CI/CD + `.github/README.md` |
+| CI workflows, review gates, branch model | `AGENTS.md` §7; `README.md` CI/CD + `.github/AUTOMATION.md` |
 | Security rules (keys, secrets, data deletion) | `AGENTS.md` §5–§6 + matching README warning |
 | Start/config instructions (roles, env, systemd, adapters) | `README.md` human walkthrough (§§1–3) **and** `AGENTS.md` §3+§6 tables, same PR; verify values against `src/config.ts`, `src/index.ts`, `src/worker/config.ts`, `src/worker/agent-runner.ts`, `src/coordinator.ts`, `systemd/*.env.example` |
 
