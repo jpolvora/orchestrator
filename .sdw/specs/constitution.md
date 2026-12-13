@@ -1,10 +1,10 @@
 # Product Constitution — orchestrator
 <!-- sdw-constitution:managed -->
-- Updated: 2026-12-13 · Specs folded: 11 · Areas: 6
+- Updated: 2026-12-13 · Specs folded: 12 · Areas: 6
 
 ## Project summary
 
-The product is currently delivered by 11 implemented specification(s) across 6 area(s): orchestrator-core, worker-agents, web-dashboard, development-workflow, general, scm.
+The product is currently delivered by 12 implemented specification(s) across 6 area(s): orchestrator-core, worker-agents, web-dashboard, development-workflow, general, scm.
 
 ## Areas
 
@@ -42,7 +42,7 @@ The repository develops itself through SDW: specifications live in `.sdw/specs/`
 
 ### general
 
-Constitution ledger: reassign 00007/00008 areas and refresh synthesized prose
+Worker monitoring UI v0.0.1: local read-only dashboard on a configurable port
 
 
 ### scm
@@ -65,4 +65,5 @@ Dashboard redesign v0.0.1: issue-tracker shell, sidebar and task board
 | 9 | 00012 | 00012-us-10-approve-deny-buttons-stay-disable | Approve/Deny buttons stay disabled when post-action worker-list refresh fails | general |
 | 10 | 00013 | 00013-us-11-constitution-ledger-reassign-0000 | Constitution ledger: reassign 00007/00008 areas and refresh synthesized prose | general |
 | 11 | 00010 | 00010-dashboard-redesign-v0-0-1-restyle-the-we | Dashboard redesign v0.0.1: issue-tracker shell, sidebar and task board | scm |
+| 12 | 00011 | 00011-worker-monitoring-ui-v0-0-1-the-worker-r | Worker monitoring UI v0.0.1: local read-only dashboard on a configurable port | general |
 <!-- /sdw-constitution:managed -->
