@@ -406,7 +406,7 @@ protection plus the `gitflow-guard` CI job, not by convention alone.
 
 ## 8. Updating skills from upstream
 
-Canonical source: `jpolvora/spec-driven-workflow`. Requires Node.js 22.20+.
+Canonical source: `jpolvora/spec-driven-workflow`. Requires Node.js 26 LTS (this project's pin: `package.json` engines + `.nvmrc`; upstream minimum is 22.20+).
 
 ```bash
 npx skills list

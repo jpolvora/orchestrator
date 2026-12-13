@@ -51,7 +51,7 @@ dispatches stay queued while every worker is full and release oldest-first.
 
 ## Quick start
 
-> Try it on one machine first. No systemd, no root. You only need Node 22,
+> Try it on one machine first. No systemd, no root. You only need Node 26 LTS,
 > `git`, and one authenticated agent CLI if you want a real run to finish
 > (`npm run smoke`, below, works with a stub instead).
 
@@ -116,7 +116,7 @@ by your real values in `/etc/orchestrator/*.env` on each host (never committed).
 
 | Need | Orchestrator host | Worker host |
 |---|---|---|
-| Node.js ≥ 22, `git`, `bash` | ✓ | ✓ |
+| Node.js ≥ 26 LTS, `git`, `bash` | ✓ | ✓ |
 | Full repo checkout + SDW skills (`.agents/skills/`) | ✓ | ✓ |
 | Agent CLI (`opencode` / `agy` / `cursor`) installed **and authenticated as the `orchestrator` service user** | only for the optional coordinator | ✓ |
 | SSH deploy key with **push** access to each project origin, in `known_hosts` (`GIT_TERMINAL_PROMPT=0`; never prompts) | — | ✓ |
