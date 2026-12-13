@@ -1,10 +1,10 @@
 # Product Constitution — orchestrator
 <!-- sdw-constitution:managed -->
-- Updated: 2026-12-13 · Specs folded: 10 · Areas: 5
+- Updated: 2026-12-13 · Specs folded: 11 · Areas: 6
 
 ## Project summary
 
-The product is currently delivered by 10 implemented specification(s) across 5 area(s): orchestrator-core, worker-agents, web-dashboard, development-workflow, general.
+The product is currently delivered by 11 implemented specification(s) across 6 area(s): orchestrator-core, worker-agents, web-dashboard, development-workflow, general, scm.
 
 ## Areas
 
@@ -45,6 +45,11 @@ The repository develops itself through SDW: specifications live in `.sdw/specs/`
 Constitution ledger: reassign 00007/00008 areas and refresh synthesized prose
 
 
+### scm
+
+Dashboard redesign v0.0.1: issue-tracker shell, sidebar and task board
+
+
 ## Implemented specs
 
 | Order | Prefix | Slug | Title | Area |
@@ -59,4 +64,5 @@ Constitution ledger: reassign 00007/00008 areas and refresh synthesized prose
 | 8 | 00008 | 00008-mvp-first-functional-working-version-v0- | MVP first functional working version v0.0.1: make a real two-host homelab run execute its first tasks end to end. Web dashboard completes the maintainer flow without curl: pending workers show Approve/Deny with the one-time issued key displayed once plus storage instruction, project creation collects name repoUrl and optional branch, project detail gains Prepare control (approved-worker select) showing worker_projects assignments and orchestrator tracking workspace status with Pull tracking action, backed by new maintainer GET /api/v1/projects/:id/assignments. Worker startup auto-detects installed adapter CLIs (opencode agy cursor) when WORKER_CAPABILITIES is unset and advertises only detected adapters, explicit env overrides, none detected means no claiming. Add scripts/smoke-first-task.mjs plus npm run smoke: real HTTP server and worker daemon over a tmp local git origin with a stub custom adapter by default, optional SMOKE_REAL_CLI mode using an installed provider CLI, asserting prepare-ready dispatch delivery branch pushed to origin and orchestrator tracking HEAD equals delivery sha. Document the homelab install and first-task runbook with troubleshooting in README, update PRD/AGENTS, run smoke in CI. | web-dashboard |
 | 9 | 00012 | 00012-us-10-approve-deny-buttons-stay-disable | Approve/Deny buttons stay disabled when post-action worker-list refresh fails | general |
 | 10 | 00013 | 00013-us-11-constitution-ledger-reassign-0000 | Constitution ledger: reassign 00007/00008 areas and refresh synthesized prose | general |
+| 11 | 00010 | 00010-dashboard-redesign-v0-0-1-restyle-the-we | Dashboard redesign v0.0.1: issue-tracker shell, sidebar and task board | scm |
 <!-- /sdw-constitution:managed -->
