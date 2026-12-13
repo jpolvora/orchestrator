@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Smoke: first functional task end to end (in-process server + real worker
-// daemon + real git against a temporary local origin, stub custom adapter).
-import { execFileSync } from 'node:child_process';
+// daemon + real git against a temporary local origin). Default mode uses a
+// stub custom adapter; SMOKE_REAL_CLI=<opencode|agy|cursor> runs the same
+// flow with an installed, authenticated provider CLI (preflighted first).
+import { execFileSync, spawn } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -20,12 +22,67 @@ import { resolveWorkerConfig } from '../dist/worker/config.js';
 import { saveIdentity } from '../dist/worker/identity.js';
 import { WorkerDaemon } from '../dist/worker/loop.js';
 
-// Adapter selection (one block for later extension): default stub mode is a
-// `custom` adapter backed by the generated stub shell script below.
-const SMOKE_ADAPTER = {
-  agentType: 'custom',
-  capabilities: 'custom',
+// Adapter selection: by default a stub `custom` adapter backed by the
+// generated stub shell script below; SMOKE_REAL_CLI=<opencode|agy|cursor>
+// selects that real CLI adapter instead (capabilities=[cli]).
+const REAL_CLI_BINS = {
+  opencode: 'OPENCODE_BIN',
+  agy: 'AGY_BIN',
+  cursor: 'CURSOR_BIN',
 };
+const rawRealCli = (process.env.SMOKE_REAL_CLI ?? '').trim().toLowerCase();
+if (rawRealCli && !Object.prototype.hasOwnProperty.call(REAL_CLI_BINS, rawRealCli)) {
+  console.error(
+    'Usage: SMOKE_REAL_CLI=<opencode|agy|cursor> node scripts/smoke-first-task.mjs',
+  );
+  console.error(
+    'Unset SMOKE_REAL_CLI runs the stub custom adapter; set it to a provider CLI for a real run.',
+  );
+  process.exit(2);
+}
+const REAL_CLI = rawRealCli || null;
+const REAL_CLI_BIN = REAL_CLI
+  ? (process.env[REAL_CLI_BINS[REAL_CLI]] ?? '').trim() || REAL_CLI
+  : null;
+const SMOKE_ADAPTER = REAL_CLI
+  ? { agentType: REAL_CLI, capabilities: REAL_CLI }
+  : { agentType: 'custom', capabilities: 'custom' };
+
+function parseTimeoutMs(raw, fallback) {
+  const value = Number((raw ?? '').trim());
+  return Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+// Real CLIs need far longer than the stub; SMOKE_TIMEOUT_MS overrides both.
+const DISPATCH_TIMEOUT_MS = parseTimeoutMs(
+  process.env.SMOKE_TIMEOUT_MS,
+  REAL_CLI ? 600000 : 60000,
+);
+
+function preflightRealCli() {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    let child;
+    try {
+      child = spawn(REAL_CLI_BIN, ['--version'], { stdio: 'ignore' });
+    } catch {
+      resolve(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      done(false);
+    }, 10000);
+    child.on('error', () => done(false));
+    child.on('close', (code) => done(code === 0));
+  });
+}
 
 const SMOKE_CONTENT = 'smoke delivered\n';
 const ADMIN_PASSWORD = 'smoke-password';
@@ -130,7 +187,9 @@ async function run() {
       'exit 0\n',
   );
   chmodSync(stubPath, 0o755);
-  process.env.CUSTOM_AGENT_BIN = stubPath;
+  if (!REAL_CLI) {
+    process.env.CUSTOM_AGENT_BIN = stubPath;
+  }
   stageOk('fixture');
 
   // --- server: in-process orchestrator on an ephemeral port ----------------
@@ -182,16 +241,34 @@ async function run() {
     workerKey,
     name: 'smoke-worker',
   });
-  const config = resolveWorkerConfig({
+  const workerEnv = {
     ORCHESTRATOR_URL: base,
     WORKER_NAME: 'smoke-worker',
     WORKER_DATA_DIR: workerDataDir,
     WORKER_KEY: workerKey,
     WORKER_CAPABILITIES: SMOKE_ADAPTER.capabilities,
-    CUSTOM_AGENT_BIN: stubPath,
     WORKER_POLL_INTERVAL_MS: '100',
     WORKER_HEARTBEAT_INTERVAL_MS: '200',
-  });
+  };
+  if (REAL_CLI) {
+    // Real mode: pass through any provider bin/model overrides present in
+    // the caller's environment so the daemon resolves the same CLI.
+    for (const name of [
+      'OPENCODE_BIN',
+      'OPENCODE_MODEL',
+      'AGY_BIN',
+      'AGY_MODEL',
+      'CURSOR_BIN',
+      'CURSOR_MODEL',
+    ]) {
+      if (process.env[name] !== undefined) {
+        workerEnv[name] = process.env[name];
+      }
+    }
+  } else {
+    workerEnv.CUSTOM_AGENT_BIN = stubPath;
+  }
+  const config = resolveWorkerConfig(workerEnv);
   daemon = new WorkerDaemon({ config });
   await daemon.start();
   stageOk('worker');
@@ -271,7 +348,7 @@ async function run() {
       }
       return row.status === 'succeeded' ? row : null;
     },
-    60000,
+    DISPATCH_TIMEOUT_MS,
     'dispatch succeeded',
   );
   stageOk('dispatch');
@@ -285,11 +362,15 @@ async function run() {
   } catch {
     throw new Error(`origin is missing delivery branch ${deliveryBranch}`);
   }
-  const shown = git(originDir, ['show', `${deliveryBranch}:smoke.txt`]);
-  assert(
-    shown.includes(SMOKE_CONTENT.trim()),
-    'delivery branch smoke.txt does not contain the stub content',
-  );
+  // smoke.txt content is a stub-mode assertion only; real CLIs may write
+  // anything (or nothing) as long as the delivery branch is pushed.
+  if (!REAL_CLI) {
+    const shown = git(originDir, ['show', `${deliveryBranch}:smoke.txt`]);
+    assert(
+      shown.includes(SMOKE_CONTENT.trim()),
+      'delivery branch smoke.txt does not contain the stub content',
+    );
+  }
 
   const runRow = await waitFor(
     async () => {
@@ -343,11 +424,13 @@ async function run() {
     workspace.headSha === originSha,
     `tracking HEAD ${workspace.headSha} != delivery sha ${originSha}`,
   );
-  const trackingFile = join(workspaceDir, projectId, 'clone', 'smoke.txt');
-  assert(
-    existsSync(trackingFile) && readFileSync(trackingFile, 'utf8').includes(SMOKE_CONTENT.trim()),
-    'tracking clone is missing smoke.txt with the stub content',
-  );
+  if (!REAL_CLI) {
+    const trackingFile = join(workspaceDir, projectId, 'clone', 'smoke.txt');
+    assert(
+      existsSync(trackingFile) && readFileSync(trackingFile, 'utf8').includes(SMOKE_CONTENT.trim()),
+      'tracking clone is missing smoke.txt with the stub content',
+    );
+  }
   stageOk('workspace');
 
   console.log('SMOKE OK');
@@ -397,6 +480,22 @@ async function cleanup() {
     }
     tmp = null;
   }
+}
+
+// Real-CLI preflight runs before any server/dispatch exists: a missing or
+// unauthenticated CLI must fail fast with exit 2, not strand a dispatch.
+if (REAL_CLI) {
+  const ok = await preflightRealCli();
+  if (!ok) {
+    console.error(
+      `[smoke] FAILED preflight: "${REAL_CLI_BIN}" (${REAL_CLI}) --version failed; the CLI is not available or not authenticated.`,
+    );
+    console.error(
+      `Install the ${REAL_CLI} CLI, complete its login/auth as the service user (e.g. \`${REAL_CLI} auth login\` or the provider API key env), then rerun.`,
+    );
+    process.exit(2);
+  }
+  stageOk('preflight');
 }
 
 try {

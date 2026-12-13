@@ -278,10 +278,10 @@ test('E2E delivery push + tracking workspace pull (AC13a/AC8/AC14)', async () =>
     assert.equal(evidence.delivery.commitSha, deliverySha);
     assert.equal(git(origin, ['show', `orchestrator/${dispatch.id}:b.txt`]), 'delivered');
     assert.ok(run?.id);
-    assert.equal(existsSync(record.workdir), false, 'worktree removed after run');
-    assert.equal(
-      existsSync(join(dataDir, 'projects', project.id, 'worktrees', run.id)),
-      false,
+    // Removal runs asynchronously after finish posts success; wait for it.
+    await waitFor(() => !existsSync(record.workdir));
+    await waitFor(
+      () => !existsSync(join(dataDir, 'projects', project.id, 'worktrees', run.id)),
     );
 
     const workspace = await waitFor(async () => {
@@ -793,6 +793,57 @@ test('invalid branches rejected at create/pull/finish boundaries (CR-005)', asyn
       ),
       JSON.stringify(badFinish.body),
     );
+  } finally {
+    await harness.stop();
+  }
+});
+
+test('maintainer assignments endpoint joins worker name/status in creation order, 404 unknown (AC4)', async () => {
+  const harness = await startHarness();
+  try {
+    const { origin } = createOrigin(harness.dir);
+    const session = await loginSession(harness);
+    const first = await setupApprovedWorker(harness, session, 'assign-a');
+    const second = await setupApprovedWorker(harness, session, 'assign-b');
+    const project = await createProject(harness, session, {
+      name: 'prov-assignments',
+      repoUrl: origin,
+      branch: 'main',
+    });
+
+    await prepareAndWaitReady(harness, session, project, first.worker);
+    await prepareAndWaitReady(harness, session, project, second.worker);
+
+    const listed = await api(
+      harness.base,
+      'GET',
+      `/api/v1/projects/${project.id}/assignments`,
+      undefined,
+      { cookie: session.cookie },
+    );
+    assert.equal(listed.status, 200, JSON.stringify(listed.body));
+    assert.equal(listed.body.length, 2);
+    assert.deepEqual(
+      listed.body.map((row) => row.workerId),
+      [first.worker.id, second.worker.id],
+      'rows ordered by creation',
+    );
+    assert.deepEqual(
+      listed.body.map((row) => row.workerName),
+      ['assign-a', 'assign-b'],
+    );
+    assert.ok(listed.body.every((row) => row.workerStatus === 'approved'));
+    assert.ok(listed.body.every((row) => row.projectId === project.id));
+    assert.ok(listed.body.every((row) => row.status === 'pending'));
+
+    const missing = await api(
+      harness.base,
+      'GET',
+      '/api/v1/projects/nope-id/assignments',
+      undefined,
+      { cookie: session.cookie },
+    );
+    assert.equal(missing.status, 404);
   } finally {
     await harness.stop();
   }

@@ -497,3 +497,138 @@ test('unknown agentType fails fast without claiming', () => {
   assert.match(prompt, /# t/);
   assert.match(prompt, /# t spec/);
 });
+
+test('capability config: unset auto-detects, explicit env overrides verbatim (AC5/AC6)', () => {
+  const unset = resolveWorkerConfig({ ORCHESTRATOR_URL: 'http://127.0.0.1:1' });
+  assert.equal(unset.capabilitiesAuto, true);
+  assert.deepEqual(unset.capabilities, []);
+
+  const blank = resolveWorkerConfig({
+    ORCHESTRATOR_URL: 'http://127.0.0.1:1',
+    WORKER_CAPABILITIES: '   ',
+  });
+  assert.equal(blank.capabilitiesAuto, true);
+  assert.deepEqual(blank.capabilities, []);
+
+  const explicit = resolveWorkerConfig({
+    ORCHESTRATOR_URL: 'http://127.0.0.1:1',
+    WORKER_CAPABILITIES: 'opencode, agy,,cursor ',
+  });
+  assert.equal(explicit.capabilitiesAuto, false);
+  assert.deepEqual(explicit.capabilities, ['opencode', 'agy', 'cursor']);
+});
+
+function makeFakeClient(calls) {
+  return {
+    async subscribeWorker(_baseUrl, _name, capabilities) {
+      calls.subscribeCaps = [...capabilities];
+      return { id: calls.workerId };
+    },
+    async pollNext() {
+      calls.poll += 1;
+      return calls.queued
+        ? {
+            dispatch: {
+              id: 'd-cap',
+              taskId: 't-cap',
+              workerId: null,
+              status: 'queued',
+              agentType: 'opencode',
+              agentTemplate: null,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              claimedAt: null,
+              finishedAt: null,
+            },
+            task: {
+              id: 't-cap',
+              projectId: 'p-cap',
+              title: 'cap',
+              specMarkdown: '# cap',
+              status: 'dispatched',
+              originHandoffId: null,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            },
+          }
+        : null;
+    },
+    async claimDispatch() {
+      calls.claim += 1;
+      throw new Error('must not claim');
+    },
+    async postHeartbeat() {},
+    async postRunLog() {},
+    async finishDispatch() {},
+    async listProjectAssignments() {
+      return [];
+    },
+    async reportProjectStatus() {},
+  };
+}
+
+test('auto-detection advertises only the detected subset at subscribe (AC5)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-cap-subset-'));
+  let daemon;
+  try {
+    const calls = {
+      workerId: 'w-cap-subset',
+      subscribeCaps: null,
+      poll: 0,
+      claim: 0,
+      queued: false,
+    };
+    const base = resolveWorkerConfig({
+      ORCHESTRATOR_URL: 'http://127.0.0.1:1',
+      WORKER_NAME: 'cap-subset',
+      WORKER_DATA_DIR: dataDir,
+    });
+    assert.equal(base.capabilitiesAuto, true);
+    daemon = new WorkerDaemon({
+      config: { ...base, pollIntervalMs: 50, heartbeatIntervalMs: 200 },
+      client: makeFakeClient(calls),
+      capabilityProbe: async (agentType) => agentType === 'agy',
+    });
+    await daemon.start();
+    await waitFor(() => calls.subscribeCaps !== null);
+    assert.deepEqual(calls.subscribeCaps, ['agy']);
+    assert.equal(calls.claim, 0);
+  } finally {
+    if (daemon) await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('no detected adapters: subscribes empty and never polls/claims queued work (AC6)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-cap-none-'));
+  let daemon;
+  try {
+    const calls = {
+      workerId: 'w-cap-none',
+      subscribeCaps: null,
+      poll: 0,
+      claim: 0,
+      queued: true,
+    };
+    const base = resolveWorkerConfig({
+      ORCHESTRATOR_URL: 'http://127.0.0.1:1',
+      WORKER_NAME: 'cap-none',
+      WORKER_DATA_DIR: dataDir,
+    });
+    daemon = new WorkerDaemon({
+      config: { ...base, pollIntervalMs: 50, heartbeatIntervalMs: 200 },
+      client: makeFakeClient(calls),
+      capabilityProbe: async () => false,
+    });
+    await daemon.start();
+    await waitFor(() => calls.subscribeCaps !== null);
+    assert.deepEqual(calls.subscribeCaps, []);
+    // Give several poll ticks a chance to (incorrectly) claim the queued dispatch.
+    await sleep(300);
+    assert.equal(calls.poll, 0);
+    assert.equal(calls.claim, 0);
+  } finally {
+    if (daemon) await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

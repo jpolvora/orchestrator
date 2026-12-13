@@ -62,6 +62,7 @@ Runtime commands (00001 core API landed; `worker/` + `web/` land via 00002–000
 
 ```bash
 npm ci && npm run build && npm test
+npm run smoke   # first-task flow vs tmp origin (stub adapter; SMOKE_REAL_CLI=opencode|agy|cursor for a real CLI)
 # orchestrator:  ORCHESTRATOR_ADMIN_PASSWORD=$ORCH_ADMIN_PASSWORD ORCH_ROLE=orchestrator npm start
 # worker/agent:  ORCH_ROLE=worker ORCHESTRATOR_URL=$ORCH_URL WORKER_SLOTS=2 npm start
 ```
@@ -98,10 +99,21 @@ npm ci && npm run build && npm test
 - Coordinator agent: optional orchestrator-side agent using the same adapters to
   summarize handoffs + author follow-ups; never executes project tasks.
 - Pairing: worker subscribes → pending → maintainer approves/denies → issued key
-  (hash-only server-side). Denied workers get 401 on poll until approved.
+  (hash-only server-side). Denied workers get 401 on poll until approved. The
+  dashboard lists pending workers with Approve/Deny and shows the one-time key
+  exactly once after approval with the `WORKER_KEY` storage instruction (never
+  re-rendered on refresh).
+- Capability detection: when `WORKER_CAPABILITIES` is unset the worker probes
+  `opencode`/`agy`/`cursor` at startup (each adapter's `checkAvailable()`,
+  respecting `*_BIN`), logs `worker_capabilities_detected`, and advertises only
+  detected adapters; explicit env overrides verbatim without probing, and none
+  detected logs `worker_no_adapters_detected` and claims nothing. `custom` is
+  never auto-detected.
 - Project provisioning (00007): maintainer assigns via
   `POST /api/v1/projects/:id/prepare {workerId}` (upserts `worker_projects`
-  `pending`, broadcasts WS `project:configure`). Workers pull
+  `pending`, broadcasts WS `project:configure`); maintainers read assignments via
+  `GET /api/v1/projects/:id/assignments` (worker name/status joined, ordered by
+  creation, 404 for unknown projects). Workers pull
   `GET /api/v1/workers/me/project-assignments` each tick and report
   `preparing|ready|failed` (`POST .../:projectId/status`), cloning/syncing the
   canonical clone at `$WORKER_DATA_DIR/projects/{projectId}/clone` and running
@@ -125,7 +137,11 @@ npm ci && npm run build && npm test
   (`dispatch:cancel`, `project:configure`), systemd units.
 - `web/`: dependency-free static SPA served by the orchestrator (`GET /` shell,
   hash routes `#/` + `#/projects/:id` + `#/runs/:dispatchId`); session cookie
-  auth, API-gated reads, `run:log` WS tail with 5s polling fallback.
+  auth, API-gated reads, `run:log` WS tail with 5s polling fallback. The
+  maintainer flow needs no curl: worker Approve/Deny + one-time key panel,
+  project form collecting name + `repoUrl` (required) + optional `branch`
+  (shown on project detail), and project Prepare (approved-worker select),
+  assignments, and tracking-workspace panels with Pull tracking.
 - Surgical diffs, portable relative paths, no secrets/DBs in repo, tokens per §6.
 - **No backward/legacy compatibility:** this is a new project with no released
   consumers to protect. Specs and implementations must always choose the best
@@ -164,7 +180,7 @@ Real values live in local `.env` / systemd environment only (see `.env.example` 
   thread is unresolved. Draft PRs skipped. Based on `wzp`.
 - `.github/workflows/ci.yml` (job `test`): validates every `.sdw/specs/0*.md` +
   `sdw-doctor` + the workspace configuration check (`sdw-config check`), then runs
-  `npm ci`, `npm run build`, and `npm test` (runtime source landed in `src/` + `test/`).
+  `npm ci`, `npm run build`, `npm test`, and `npm run smoke` (runtime source landed in `src/` + `test/`).
 - Config: `ORCH_CODE_REVIEW_*` variables; `OPENCODE_API_KEY` / `CURSOR_API_KEY`
   secrets (fork-safe skip when missing). Full details: `.github/README.md`.
 - When conventions change, update `.github/agentic-code-reviewers-prompt.md` in the same PR.
