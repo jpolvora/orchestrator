@@ -160,8 +160,10 @@ function writeStep3Artifact(options) {
 
     // Task Context Prompts
     md += `## Task Context Prompts\n\n`;
+    const specNumberMatch = String(specSlug || '').match(/^(\d+)(?:-|$)/);
     for (const t of tasks) {
-      md += `### Context Prompt: \`${t.id}\` — ${t.title}\n\n`;
+      const displayTaskId = specNumberMatch ? `${specNumberMatch[1]}-${t.id}` : t.id;
+      md += `### Context Prompt: \`${displayTaskId}\` — ${t.title}\n\n`;
       md += `\`\`\`markdown\n`;
       md += (t.contextPrompt || '').trim() + `\n`;
       md += `\`\`\`\n\n`;

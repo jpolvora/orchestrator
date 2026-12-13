@@ -6,6 +6,7 @@ const os = require('os');
 const { followUpRootFlag } = require('./harness_adapters.cjs');
 const { DEFAULT_TEST_PATTERNS, isTestFile } = require('./evidence_validator.cjs');
 const { WORKER_ENVIRONMENT_BLOCK } = require('./worker_environment.cjs');
+const { renderTemplate } = require('./prompt_templates.cjs');
 
 // Spec 00102 (#132): regression test files added by the fixer for a finding
 // fix are omitted from the fixer envelope targetFiles (derived from finding
@@ -56,6 +57,24 @@ function sandboxFenceFor(options = {}) {
     });
   } catch (e) {
     return null;
+  }
+}
+
+function pushRepositoryInstructions(lines, instructions) {
+  if (instructions && instructions.trim()) {
+    lines.push('## Repository Instructions (Project Authority)');
+    lines.push(instructions.trim());
+    lines.push('');
+  }
+}
+
+function pushTraps(lines, traps, heading) {
+  if (Array.isArray(traps) && traps.length > 0) {
+    lines.push(heading);
+    traps.forEach(trap => {
+      lines.push(`- **[${trap.slug || 'trap'}]:** ${trap.scenario || ''} -> ${trap.recommendation || trap.rule || ''}`);
+    });
+    lines.push('');
   }
 }
 
@@ -251,35 +270,15 @@ function buildReviewerPrompt(options = {}) {
   }
   lines.push(WORKER_ENVIRONMENT_BLOCK);
   lines.push('');
-  lines.push('## Fenced Context & Security Guardrails');
-  lines.push('You are an impartial, fresh-context code reviewer. You have no prior conversation turns or implementation transcript.');
-  lines.push('- **PROHIBITION:** You are strictly forbidden from modifying, creating, or deleting files in the workspace.');
-  lines.push('- **PROHIBITION:** Running `git commit`, `git push`, `git checkout`, or any mutating git commands is strictly prohibited.');
-  lines.push('- You must inspect the code diff and touched files against project standards and acceptance criteria.');
+  lines.push(renderTemplate('reviewer-guardrails'));
   lines.push('');
 
-  if (instructions && instructions.trim()) {
-    lines.push('## Repository Instructions (Project Authority)');
-    lines.push(instructions.trim());
-    lines.push('');
-  }
+  pushRepositoryInstructions(lines, instructions);
 
-  lines.push('## Quality Standards & Harness Guardrails (sdw-rules)');
-  lines.push(`Load and apply \`${skillsRoot}/sdw-rules/SKILL.md\` (or \`.agents/skills/sdw-rules/SKILL.md\`) and its anti-patterns reference.`);
-  lines.push('Enforce:');
-  lines.push('1. Architectural simplicity (strict YAGNI, no speculative abstractions, no premature generalizations).');
-  lines.push('2. Surgical scope adherence (only files required for the feature should be touched).');
-  lines.push('3. Implementation soundness, correctness, and edge-case handling.');
-  lines.push('4. Performance efficiency and computational overhead elimination.');
+  lines.push(renderTemplate('reviewer-quality-standards', { SKILLS_ROOT: skillsRoot }));
   lines.push('');
 
-  if (Array.isArray(traps) && traps.length > 0) {
-    lines.push('## Active Project Traps & Invariants (sdw-memory)');
-    traps.forEach(trap => {
-      lines.push(`- **[${trap.slug || 'trap'}]:** ${trap.scenario || ''} -> ${trap.recommendation || trap.rule || ''}`);
-    });
-    lines.push('');
-  }
+  pushTraps(lines, traps, '## Active Project Traps & Invariants (sdw-memory)');
 
   if (Array.isArray(acs) && acs.length > 0) {
     lines.push('## Specification Acceptance Criteria');
@@ -298,36 +297,9 @@ function buildReviewerPrompt(options = {}) {
   lines.push('```');
   lines.push('');
 
-  lines.push('## Defect Aggregation & Reporting Policy');
-  lines.push('Align with `.github/agentic-code-reviewers-prompt.md`:');
-  lines.push('- Aggregate all occurrences of the same underlying defect class into a single finding thread (do not duplicate issues across files).');
-  lines.push('- For each finding, name its defect class and the sibling shapes you probed in the same area, so the fixer sweep starts from your map instead of rediscovering it.');
-  lines.push('- Maximum 6 findings per review round.');
-  lines.push('- Each finding must provide: primary file:line coordinate, concrete evidence, minimal suggested fix diff, severity, and otherLocations list.');
-  lines.push('- Allowed severities: critical, warning, info ("nitpick" is accepted and normalized to info).');
-  lines.push('- Blocking semantics: critical and warning are blocking; info is non-blocking (informational only).');
+  lines.push(renderTemplate('reviewer-defect-policy'));
   lines.push('');
-  lines.push('## Output Contract');
-  lines.push('Write your review verdict JSON to the designated report file. Output JSON only, no surrounding markdown:');
-  lines.push('```json');
-  lines.push('{');
-  lines.push('  "passed": true,');
-  lines.push('  "blockingCount": 0,');
-  lines.push('  "findings": [');
-  lines.push('    {');
-  lines.push('      "id": "CR-001",');
-  lines.push('      "defectClass": "defect-category-identifier",');
-  lines.push('      "file": "path/to/file.js",');
-  lines.push('      "line": 10,');
-  lines.push('      "evidence": "Concrete description of the failing behavior",');
-  lines.push('      "suggestedFix": "- old\\n+ new",');
-  lines.push('      "otherLocations": ["path/to/sibling.js:25"],');
-  lines.push('      "severity": "critical"');
-  lines.push('    }');
-  lines.push('  ],');
-  lines.push('  "summary": "Summary of findings or clean review approval."');
-  lines.push('}');
-  lines.push('```');
+  lines.push(renderTemplate('reviewer-output-contract'));
 
   return lines.join('\n');
 }
@@ -534,34 +506,19 @@ function buildFixerPrompt(options = {}) {
   }
   lines.push(WORKER_ENVIRONMENT_BLOCK);
   lines.push('');
-  lines.push('## Scope Fence & Target Files');
-  lines.push('Your modifications are strictly enclosed by the scope fence below:');
-  lines.push('- **Permitted target files:**');
-  targetFiles.forEach(f => lines.push(`  - \`${f}\``));
-  lines.push('');
   const fixerTestPatterns = resolveFixerTestPatterns(options);
-  lines.push(`- **Permitted regression test files:** Adding regression tests for a finding fix is permitted even when omitted from the target files list, for files matching ${fixerTestPatterns.map(p => `\`${p}\``).join(', ')}.`);
-  lines.push('- **FORBIDDEN:** Modifying any files outside the target files list (other than permitted regression test files above) is strictly prohibited.');
-  lines.push('- **FORBIDDEN:** Do not run `git commit`, `git push`, or direct version control mutations.');
+  lines.push(renderTemplate('fixer-scope-fence', {
+    TARGET_FILES: targetFiles.length > 0 ? targetFiles.map(f => `  - \`${f}\``).join('\n') + '\n' : '',
+    TEST_PATTERNS: fixerTestPatterns.map(p => `\`${p}\``).join(', ')
+  }));
   lines.push('');
 
-  if (instructions && instructions.trim()) {
-    lines.push('## Repository Instructions (Project Authority)');
-    lines.push(instructions.trim());
-    lines.push('');
-  }
+  pushRepositoryInstructions(lines, instructions);
 
-  lines.push('## Quality Standards (sdw-rules)');
-  lines.push(`Load and apply \`${skillsRoot}/sdw-rules/SKILL.md\`. Apply the minimal, surgical fix that resolves the findings without overengineering.`);
+  lines.push(renderTemplate('fixer-quality-standards', { SKILLS_ROOT: skillsRoot }));
   lines.push('');
 
-  if (Array.isArray(traps) && traps.length > 0) {
-    lines.push('## Project Memory Traps (sdw-memory)');
-    traps.forEach(trap => {
-      lines.push(`- **[${trap.slug || 'trap'}]:** ${trap.scenario || ''} -> ${trap.recommendation || trap.rule || ''}`);
-    });
-    lines.push('');
-  }
+  pushTraps(lines, traps, '## Project Memory Traps (sdw-memory)');
 
   lines.push('## Findings to Remediate');
   findings.forEach(f => {
@@ -580,21 +537,11 @@ function buildFixerPrompt(options = {}) {
     lines.push('');
   });
 
-  lines.push('## Post-Fix Re-Audit & Regression Tests');
-  lines.push('- After applying the fix, perform a post-fix re-audit: re-check the producers and consumers of every changed field/behavior, scoped to the fix delta (not the whole repository).');
-  lines.push('- Add regression tests per finding: at least one regression test per finding, covering the fixed behavior.');
-  lines.push('- The evidence `summary` must state which neighboring writers/consumers were re-checked (the sibling writers and producers/consumers re-audited for the fix delta).');
-  lines.push('- After fixing the reported finding, sweep the same function/area for other shapes of the same defect class: enumerate the variants you considered, fix any in-fence gap with a regression test, and list shapes-considered in the evidence summary. Out-of-fence suspicions are noted in the summary only, not fixed.');
+  lines.push(renderTemplate('fixer-reaudit'));
   lines.push('');
 
-  lines.push('## Instructions');
-  lines.push('1. Surgically edit only the permitted target files to resolve the reported findings.');
-  lines.push('2. Run verification checks to confirm fixes are correct and no regressions exist.');
-  lines.push('3. Write the evidence JSON in the exact schema below. `review fix-finish` refuses evidence unless "verification": { "passed": true, "commands": [...] } is present; also record modifiedFiles and findingsFixed so the remediation is auditable.');
+  lines.push(renderTemplate('fixer-instructions'));
   lines.push('');
-  lines.push('## Evidence Schema (required by review fix-finish)');
-  lines.push('Write the evidence JSON with this exact shape (replace the example values; keep the field names and types):');
-  lines.push('```json');
   const exampleFindingIds = findings.map(f => f.id).filter(Boolean);
   const evidenceExample = {
     modifiedFiles: ['path/to/modified-file.js'],
@@ -605,12 +552,7 @@ function buildFixerPrompt(options = {}) {
     },
     summary: '<one-sentence remediation summary>'
   };
-  lines.push(JSON.stringify(evidenceExample, null, 2));
-  lines.push('```');
-  lines.push('- "modifiedFiles": list every file you modified (must stay inside the scope fence above).');
-  lines.push('- "findingsFixed": list the finding ids you fixed.');
-  lines.push('- "verification": { "passed": true, "commands": [...] } where passed must be exactly true and commands lists each verification command you ran; fix-finish refuses to commit otherwise (evidence.verification.passed must be true).');
-  lines.push('- "summary": state which neighboring writers/consumers were re-checked in the post-fix re-audit (sibling writers/producers re-audited for the fix delta); also list shapes-considered from the same-class sweep in the evidence summary.');
+  lines.push(renderTemplate('fixer-evidence-schema', { EVIDENCE_JSON: JSON.stringify(evidenceExample, null, 2) }));
 
   return lines.join('\n');
 }

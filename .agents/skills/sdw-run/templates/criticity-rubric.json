@@ -1,0 +1,5 @@
+{
+  "permissive": "Credit partial satisfaction. A criterion passes when the diff contains any concrete attempt that plausibly addresses it.",
+  "strict": "A criterion passes only when the diff contains the behaviour the criterion demands, including its failure path.",
+  "perfectionist": "A criterion passes only when the diff implements it completely, with tests or explicit verification covering the stated behaviour."
+}

@@ -363,7 +363,7 @@ class GitHubProvider extends ScmProvider {
     if (this._nativeWatchSupport !== undefined) return this._nativeWatchSupport;
     try {
       const help = String(this.executor('gh run watch --help') || '');
-      this._nativeWatchSupport = help.includes('--exit-status');
+      this._nativeWatchSupport = help.includes('--exit-status') && help.includes('--interval');
     } catch (e) {
       this._nativeWatchSupport = false;
     }
@@ -378,18 +378,19 @@ class GitHubProvider extends ScmProvider {
       throw new Error('GitHub CLI does not support native run watch.');
     }
     const seconds = Math.max(1, Number(options.intervalSeconds) || 10);
+    const timeoutMs = Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0
+      ? Number(options.timeoutMs)
+      : 600000;
+    // Derive run ids from checkPrStatus: it already handles gh versions
+    // without `pr checks --json` via the statusCheckRollup fallback, unlike
+    // a direct `gh pr checks --json` call here (unsupported flag there made
+    // association always fail and the caller burn rounds polling blindly).
     let checks = [];
     try {
-      checks = JSON.parse(this.executor(`gh pr checks ${prIdentifier} --json name,state,link`) || '[]');
+      const status = await this.checkPrStatus(prIdentifier);
+      checks = status && Array.isArray(status.checks) ? status.checks : [];
     } catch (e) {
-      // `gh pr checks` exits non-zero while checks are pending/failing but still
-      // prints the JSON payload on stdout.
-      const output = e && e.stdout ? String(e.stdout) : '';
-      try {
-        checks = output.trim() ? JSON.parse(output) : [];
-      } catch (parseErr) {
-        checks = [];
-      }
+      throw new Error('no Actions run is associated with the pull request checks yet');
     }
     const runIds = [];
     for (const check of Array.isArray(checks) ? checks : []) {
@@ -402,11 +403,17 @@ class GitHubProvider extends ScmProvider {
     const watched = [];
     for (const runId of runIds) {
       try {
-        this.executor(`gh run watch ${runId} --exit-status --interval ${seconds}`);
+        // Bounded watch: a queued or never-started run must not hang the
+        // caller forever; on timeout the caller re-reads PR state next round.
+        this.executor(`gh run watch ${runId} --exit-status --interval ${seconds}`, { timeout: timeoutMs });
         watched.push({ runId, ok: true });
       } catch (watchErr) {
-        // A failing run exits non-zero; the caller re-reads the PR state next.
-        watched.push({ runId, ok: false, reason: watchErr.message });
+        const timedOut = watchErr && (watchErr.code === 'ETIMEDOUT' || (watchErr.killed && watchErr.signal === 'SIGTERM'));
+        watched.push({
+          runId,
+          ok: false,
+          reason: timedOut ? `watch timed out after ${timeoutMs}ms` : watchErr.message
+        });
       }
     }
     return JSON.stringify(watched);

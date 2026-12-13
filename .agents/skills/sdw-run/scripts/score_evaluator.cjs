@@ -6,6 +6,7 @@ const { execSync, spawnSync } = require('child_process');
 const { parseAcceptanceCriteria } = require('./dag_planner.cjs');
 const { followUpRootFlag } = require('./harness_adapters.cjs');
 const { WORKER_ENVIRONMENT_BLOCK } = require('./worker_environment.cjs');
+const { renderTemplate, loadJsonTemplate } = require('./prompt_templates.cjs');
 
 const CRITICITY_LEVELS = ['permissive', 'strict', 'perfectionist'];
 const DEFAULT_CRITICITY = 'strict';
@@ -14,11 +15,7 @@ const DIFF_BYTE_LIMIT = 120000;
 const JUDGE_TIMEOUT_MS = 600000;
 const DEFAULT_ENV_ALLOWLIST = ['PATH', 'HOME', 'USERPROFILE', 'SYSTEMROOT', 'TEMP', 'TMP', 'LANG', 'LC_ALL'];
 
-const CRITICITY_RUBRIC = {
-  permissive: 'Credit partial satisfaction. A criterion passes when the diff contains any concrete attempt that plausibly addresses it.',
-  strict: 'A criterion passes only when the diff contains the behaviour the criterion demands, including its failure path.',
-  perfectionist: 'A criterion passes only when the diff implements it completely, with tests or explicit verification covering the stated behaviour.'
-};
+const CRITICITY_RUBRIC = loadJsonTemplate('criticity-rubric');
 
 function normalizePath(p) {
   return p.replace(/\\/g, '/');
@@ -489,40 +486,15 @@ function buildJudgePrompt(options) {
   lines.push('```');
   lines.push('');
   const resolvedSkillsRoot = options.skillsRoot || 'skills';
-  lines.push('## Qualitative evaluation instructions (sdw-rules harness)');
-  lines.push(`Load and apply the \`sdw-rules\` skill (located at \`${resolvedSkillsRoot}/sdw-rules/SKILL.md\` or \`.agents/skills/sdw-rules/SKILL.md\`) and its anti-patterns reference (\`${resolvedSkillsRoot}/sdw-rules/references/anti_patterns.md\`).`);
-  lines.push('Conduct an in-depth qualitative evaluation across the following dimensions:');
-  lines.push('1. Strict Acceptance Criteria verification against actual diff and touched files (verify each criterion independently with concrete file and diff citations).');
-  lines.push('2. Code quality, correctness, and implementation soundness.');
-  lines.push('3. Best practices, idioms, and design consistency.');
-  lines.push('4. Performance efficiency and unnecessary computational overhead.');
-  lines.push('5. Redundancy, duplicated logic, and repeated function calls.');
-  lines.push('6. Simplicity and anti-overengineering (enforce YAGNI; flag excessive abstractions or single-use patterns per sdw-rules).');
-  lines.push('7. File organization and modular structure.');
+  lines.push(renderTemplate('judge-qualitative-instructions', { SKILLS_ROOT: resolvedSkillsRoot }));
   lines.push('');
-  lines.push('## Output contract');
-  lines.push('Reply with JSON only, no prose around it:');
-  lines.push('```json');
-  lines.push('{');
-  lines.push('  "score": 0,');
-  lines.push('  "verdicts": [');
-  lines.push('    { "id": "AC1", "verdict": "verified", "evidence": "path/to/file:line" }');
-  lines.push('  ],');
-  lines.push('  "qualitativeFindings": {');
-  lines.push('    "quality": "assessment of code quality and correctness",');
-  lines.push('    "simplicity": "YAGNI compliance assessment",');
-  lines.push('    "performance": "efficiency assessment"');
-  lines.push('  },');
-  lines.push('  "notes": "optional short justification"');
-  lines.push('}');
-  lines.push('```');
+  lines.push(renderTemplate('judge-output-contract', {
+    INTRO_TAIL: '',
+    EXAMPLE_ID: 'AC1',
+    NOTES_TEXT: 'optional short justification'
+  }));
   lines.push('');
-  lines.push('## Rules');
-  lines.push('- `score` is an integer from 0 to 10 and must equal round(verified criteria / total criteria * 10).');
-  lines.push('- Every criterion above appears exactly once in `verdicts`, with `verdict` set to `verified` or `failed`.');
-  lines.push('- `evidence` cites a file path from the diff; when failing, state the missing behaviour instead.');
-  lines.push('- Judge the criteria and the diff only. Never assume work that is not visible in the diff.');
-  lines.push('- When the diff is truncated, judge only what is visible and say so in `notes`.');
+  lines.push(renderTemplate('judge-rules'));
   // Artifact names are caller-owned (Step 5 writes step-5-judge.* beside
   // the run state; sandbox promote writes promote-judge.* in its eval
   // directory from prePromoteTip), so the truncated-diff guidance below
@@ -534,13 +506,12 @@ function buildJudgePrompt(options) {
   const uncappedDiffEmission = normOpt(options.uncappedDiffEmission) || 'at Step 5';
   if (diff.truncated) {
     lines.push('');
-    lines.push('## Split-judge completion for a truncated diff (diffTruncated)');
-    lines.push('- When `diffTruncated` is true, this prompt may be one of several disjoint criterion subsets: if you were dispatched as a supplementary fresh-context judge, judge only the criteria and the subset diff supplied to you.');
-    lines.push('- State in `notes` that this is a split-judge subset, and judge each criterion supplied to you exactly once from the diff supplied to you.');
-    lines.push('- Do not merge subset verdicts yourself and do not judge any criterion outside your subset diff: merging is host work (the host merges disjoint subset verdicts mechanically before `score submit`), not judge work.');
-    lines.push('- No criterion may be host-judged: judge only what is visible in the diff supplied to you, and say so in `notes` when the diff is truncated.');
-    lines.push(`- The written \`${diffFileName}\` is capped at 120000 bytes: subset diffs are carved from the uncapped full diff only (the \`${uncappedDiffFileName}\` emitted beside it ${uncappedDiffEmission} when truncated, otherwise regenerated with \`git diff <${uncappedDiffBaseLabel}>\`), never from the capped judge diff.`);
-    lines.push('- Each supplementary dispatch prompt restates the verdict output contract (one entry per supplied criterion, non-empty evidence, `qualitativeFindings`, and the subset note in `notes`) and the criticity rubric above; the subset criteria and subset diff files carry criteria and hunks only.');
+    lines.push(renderTemplate('judge-split-truncated', {
+      DIFF_FILE: diffFileName,
+      UNCAPPED_FILE: uncappedDiffFileName,
+      EMISSION: uncappedDiffEmission,
+      BASE_LABEL: uncappedDiffBaseLabel
+    }));
   }
   lines.push('');
 
@@ -640,49 +611,21 @@ function buildSupplementaryJudgePrompt(options) {
   lines.push('```');
   lines.push('');
   const resolvedSkillsRoot = opts.skillsRoot || 'skills';
-  lines.push('## Qualitative evaluation instructions (sdw-rules harness)');
-  lines.push(`Load and apply the \`sdw-rules\` skill (located at \`${resolvedSkillsRoot}/sdw-rules/SKILL.md\` or \`.agents/skills/sdw-rules/SKILL.md\`) and its anti-patterns reference (\`${resolvedSkillsRoot}/sdw-rules/references/anti_patterns.md\`).`);
-  lines.push('Conduct an in-depth qualitative evaluation across the following dimensions:');
-  lines.push('1. Strict Acceptance Criteria verification against actual diff and touched files (verify each criterion independently with concrete file and diff citations).');
-  lines.push('2. Code quality, correctness, and implementation soundness.');
-  lines.push('3. Best practices, idioms, and design consistency.');
-  lines.push('4. Performance efficiency and unnecessary computational overhead.');
-  lines.push('5. Redundancy, duplicated logic, and repeated function calls.');
-  lines.push('6. Simplicity and anti-overengineering (enforce YAGNI; flag excessive abstractions or single-use patterns per sdw-rules).');
-  lines.push('7. File organization and modular structure.');
+  lines.push(renderTemplate('judge-qualitative-instructions', { SKILLS_ROOT: resolvedSkillsRoot }));
   lines.push('Assess these dimensions for this subset only.');
   lines.push('');
-  lines.push('## Output contract');
-  lines.push('Reply with JSON only, no prose around it, written to the subset verdict file:');
-  lines.push('```json');
-  lines.push('{');
-  lines.push('  "score": 0,');
-  lines.push('  "verdicts": [');
   const exampleId = acs.length > 0 ? String(acs[0].id).trim() : 'AC1';
-  lines.push(`    { "id": "${exampleId}", "verdict": "verified", "evidence": "path/to/file:line" }`);
-  lines.push('  ],');
-  lines.push('  "qualitativeFindings": {');
-  lines.push('    "quality": "assessment of code quality and correctness",');
-  lines.push('    "simplicity": "YAGNI compliance assessment",');
-  lines.push('    "performance": "efficiency assessment"');
-  lines.push('  },');
-  lines.push(`  "notes": "split-judge subset ${label}: ..."` );
-  lines.push('}');
-  lines.push('```');
+  lines.push(renderTemplate('judge-output-contract', {
+    INTRO_TAIL: ', written to the subset verdict file',
+    EXAMPLE_ID: exampleId,
+    NOTES_TEXT: `split-judge subset ${label}: ...`
+  }));
   lines.push('');
-  lines.push('## Rules');
-  lines.push(`- \`score\` is an integer from 0 to 10 and must equal round(verified criteria in this subset / ${acs.length} supplied criteria * 10); the host derives the merged score from the merged verdicts.`);
-  lines.push('- One entry per supplied criterion: every supplied criterion above appears exactly once in `verdicts`, with `verdict` set to `verified` or `failed`; judge no criterion outside this subset.');
-  lines.push('- `evidence` is a non-empty string citing a file path visible in the subset diff; when failing, state the missing behaviour instead.');
-  lines.push('- `qualitativeFindings` is required: an object of dimension assessments for this subset.');
-  lines.push(`- \`notes\` must state that this is a split-judge subset (${label}) and judge each criterion supplied exactly once from the diff supplied.`);
-  lines.push('- Never assume work that is not visible in the subset diff, and never verify a criterion from hunks outside the subset diff supplied to you.');
-  lines.push('- This subset diff was carved from the uncapped full diff, never from the capped `step-5-judge.diff.txt`; if a criterion\'s behaviour is not visible in it, mark that criterion `failed` instead of verifying it.');
-  if (truncated) {
-    lines.push('- The subset diff supplied to you is truncated: judge only what is visible and say so in `notes`.');
-  }
-  lines.push('- Do not merge subset verdicts yourself: merging is host work, not judge work.');
-  lines.push('- No criterion may be host-judged: do not defer any supplied criterion to the host.');
+  lines.push(renderTemplate('supplementary-judge-rules', {
+    AC_COUNT: acs.length,
+    LABEL: label,
+    TRUNCATED_LINE: truncated ? '- The subset diff supplied to you is truncated: judge only what is visible and say so in `notes`.\n' : ''
+  }));
   lines.push('');
 
   return {
