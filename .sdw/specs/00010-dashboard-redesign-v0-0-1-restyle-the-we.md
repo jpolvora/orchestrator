@@ -4,7 +4,7 @@ slug: 00010-dashboard-redesign-v0-0-1-restyle-the-we
 title: "Dashboard redesign v0.0.1: issue-tracker shell, sidebar and task board"
 source: local
 type: feature
-status: awaiting-approval
+status: implemented
 specDate: 2026-12-13
 ---
 # Specification — Dashboard Redesign: Issue-Tracker Shell, Sidebar and Task Board

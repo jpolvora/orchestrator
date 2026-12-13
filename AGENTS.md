@@ -168,6 +168,26 @@ starts. See §6.7.
   project form collecting name + `repoUrl` (required) + optional `branch`
   (shown on project detail), and project Prepare (approved-worker select),
   assignments, and tracking-workspace panels with Pull tracking.
+  Redesign (00010, presentation-only in `web/index.html`/`styles.css`/`app.js`;
+  no route/API/auth/session/pairing/lifecycle/WS change, no new dependency,
+  font, or build step): authenticated views share an app shell — left sidebar
+  (`aside` + labelled `nav`, brand/Dashboard/Projects/Workers/WS indicator,
+  `aria-current="page"` active state, `#/projects/:id` links) beside `main`;
+  login stays standalone. Token-driven CSS (custom properties, dark scheme via
+  `prefers-color-scheme`, 13px system-ui, radii ≤8px, no gradients/backdrop
+  blur/glow shadows/emoji chrome/external assets). Project page: read-only
+  `backlog|dispatched|running|done|failed|cancelled` board (label+count
+  headers, muted empty placeholders, cards never drag, Edit/Dispatch/Delete +
+  View-run when known), task creation behind a **New task** toggle, and
+  Prepare/assignments/tracking-workspace in a secondary `aside` rail beside
+  the board; run view in the same shell/tokens. Below ~900px the sidebar
+  collapses to a horizontal top strip, the rail stacks below the board, and
+  board columns scroll horizontally with no action lost. Every interactive
+  control has an accessible name and a visible `:focus-visible` style; status
+  is conveyed by header/card text, never color alone. Regression coverage:
+  `test/web-dashboard-redesign.test.mjs` (shell/active state/board/tokens/
+  anti-slop/responsive/a11y + approve-once, dispatch, prepare, pull tracking,
+  run cancel/log flows) alongside `test/web-dashboard.test.mjs`.
 - Surgical diffs, portable relative paths, no secrets/DBs in repo, tokens per §6.
 - **No backward/legacy compatibility:** this is a new project with no released
   consumers to protect. Specs and implementations must always choose the best

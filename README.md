@@ -309,8 +309,10 @@ After the orchestrator is up and at least one worker is approved + online:
    panel and click **Prepare**. Wait until **Assignments** shows `ready`
    (the worker clones/syncs into `$WORKER_DATA_DIR/projects/{projectId}/clone`;
    only `ready` assignments are claimable).
-4. Create a task, click **Dispatch**, and follow the run view (status + live
-   log tail; a slot must be free, otherwise it stays queued).
+4. Open **New task** on the project page, create a task (it lands in the
+   **Backlog** column of the read-only board), click **Dispatch**, and follow
+   the run view (status + live log tail; a slot must be free, otherwise it
+   stays queued in the **Dispatched** column).
 5. Verify delivery: branch `orchestrator/{dispatchId}` exists on the origin,
    and the project panel's **Tracking workspace** shows `ready` with its head
    at the delivery commit (use **Pull tracking** to refresh on demand).
@@ -358,6 +360,20 @@ orchestrator/
   server-side). Projects: `POST /api/v1/projects/:id/prepare {workerId}`,
   `GET /api/v1/projects/:id/assignments`, tracking workspace at
   `GET /api/v1/projects/:id/workspace` + `POST …/workspace/pull`.
+- Dashboard (00010, presentation-only — no route/API/auth/lifecycle/WS change;
+  product code only in `web/index.html`, `web/styles.css`, `web/app.js`):
+  authenticated views (`#/`, `#/projects/:id`, `#/runs/:dispatchId`) share an
+  app shell with a left sidebar (brand, Dashboard, Projects, Workers
+  status/slots, WS indicator; `aria-current="page"` on the current
+  dashboard/project; login stays standalone). The project page shows a
+  read-only board (`backlog`→`dispatched`→`running`→`done`→`failed`→
+  `cancelled`, label + count headers, cards never drag) with Prepare,
+  assignments, and tracking workspace in a secondary rail, and task creation
+  behind a **New task** toggle. Below ~900px the sidebar collapses to a
+  horizontal top strip, the rail stacks below the board, and board columns
+  scroll horizontally. Landmarks (`nav`/`aside`/`main`), accessible names +
+  visible focus on every control, and status-by-text (never color alone) are
+  asserted by `test/web-dashboard-redesign.test.mjs`.
 - Worker mode: subscribes once (identity persisted in `$WORKER_DATA_DIR`),
   polls `GET /api/v1/dispatches/next?capabilities=…` for an offer, then claims
   it via `POST /api/v1/dispatches/:id/claim` (double-claim → `409` back-off),

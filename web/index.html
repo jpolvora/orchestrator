@@ -7,11 +7,26 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <header>
-    <nav><a href="#/">Orchestrator</a></nav>
-    <div id="ws-banner" class="banner hidden" role="alert"></div>
-  </header>
-  <main id="app" aria-live="polite"></main>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar" aria-label="Sidebar">
+      <div class="brand"><a href="#/">Orchestrator</a></div>
+      <nav class="sidebar-nav" aria-label="Primary">
+        <a id="nav-dashboard" class="nav-link" href="#/">Dashboard</a>
+        <h2 class="sidebar-heading">Projects</h2>
+        <ul id="sidebar-project-list" class="sidebar-list"></ul>
+        <h2 class="sidebar-heading">Workers</h2>
+        <ul id="sidebar-worker-list" class="sidebar-list"></ul>
+      </nav>
+      <div class="sidebar-footer">
+        <div id="ws-indicator" class="ws-indicator">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="ws-indicator-text">Connecting</span>
+        </div>
+        <div id="ws-banner" class="banner hidden" role="alert"></div>
+      </div>
+    </aside>
+    <main id="app" class="content" aria-live="polite"></main>
+  </div>
   <script src="/app.js" defer></script>
 </body>
 </html>

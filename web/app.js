@@ -6,6 +6,12 @@
 (function () {
   var app = document.getElementById('app');
   var banner = document.getElementById('ws-banner');
+  var sidebar = document.getElementById('sidebar');
+  var sidebarProjectList = document.getElementById('sidebar-project-list');
+  var sidebarWorkerList = document.getElementById('sidebar-worker-list');
+  var navDashboard = document.getElementById('nav-dashboard');
+  var wsIndicator = document.getElementById('ws-indicator');
+  var wsIndicatorText = document.getElementById('ws-indicator-text');
   var ws = null;
   var wsReconnects = 0;
   var wsWanted = false;
@@ -28,13 +34,102 @@
   }
 
   function showBanner(text) {
-    banner.textContent = text;
-    banner.classList.remove('hidden');
+    if (banner) {
+      banner.textContent = text;
+      banner.classList.remove('hidden');
+    }
+    if (wsIndicator) wsIndicator.classList.add('is-disconnected');
+    if (wsIndicatorText) wsIndicatorText.textContent = 'Disconnected';
   }
 
   function hideBanner() {
-    banner.classList.add('hidden');
-    banner.textContent = '';
+    if (banner) {
+      banner.classList.add('hidden');
+      banner.textContent = '';
+    }
+    if (wsIndicator) wsIndicator.classList.remove('is-disconnected');
+    if (wsIndicatorText) wsIndicatorText.textContent = 'Connected';
+  }
+
+  function setShell(viewName, currentProjectId) {
+    var isLogin = viewName === 'login';
+    if (document.body) {
+      if (isLogin) document.body.classList.add('is-login');
+      else document.body.classList.remove('is-login');
+    }
+    if (sidebar) {
+      if (isLogin) sidebar.classList.add('hidden');
+      else sidebar.classList.remove('hidden');
+    }
+    if (navDashboard) {
+      if (viewName === 'dashboard') {
+        navDashboard.setAttribute('aria-current', 'page');
+      } else {
+        navDashboard.removeAttribute('aria-current');
+      }
+    }
+    if (sidebarProjectList) {
+      var links = sidebarProjectList.querySelectorAll('a[data-project-id]');
+      for (var i = 0; i < links.length; i++) {
+        var link = links[i];
+        if (viewName === 'project' &&
+            link.getAttribute('data-project-id') === String(currentProjectId || '')) {
+          link.setAttribute('aria-current', 'page');
+        } else {
+          link.removeAttribute('aria-current');
+        }
+      }
+    }
+  }
+
+  function sidebarWorkerItemHtml(w) {
+    var status = String(w.status || '');
+    return '<li><a href="#/">' + escapeHtml(w.name) +
+      ' <span class="status status-' + escapeHtml(status) + '">' + escapeHtml(status) + '</span>' +
+      ' <span class="muted">slots total ' + escapeHtml(String(w.slotsTotal)) +
+      ', busy ' + escapeHtml(String(w.slotsBusy)) +
+      ', available ' + escapeHtml(String(w.slotsAvailable)) + '</span></a></li>';
+  }
+
+  function renderSidebar(projects, workers, viewName, currentProjectId) {
+    if (sidebarProjectList) {
+      var projectRows = Array.isArray(projects) ? projects : [];
+      sidebarProjectList.innerHTML = projectRows.length
+        ? projectRows.map(function (p) {
+          var current = viewName === 'project' &&
+            String(p.id) === String(currentProjectId || '');
+          return '<li><a data-project-id="' + escapeHtml(p.id) +
+            '" href="#/projects/' + encodeURIComponent(p.id) + '"' +
+            (current ? ' aria-current="page"' : '') + '>' +
+            escapeHtml(p.name) + '</a></li>';
+        }).join('')
+        : '<li><span class="muted">No projects</span></li>';
+    }
+    if (sidebarWorkerList) {
+      var workerRows = Array.isArray(workers) ? workers : [];
+      sidebarWorkerList.innerHTML = workerRows.length
+        ? workerRows.map(sidebarWorkerItemHtml).join('')
+        : '<li><span class="muted">No workers</span></li>';
+    }
+    setShell(viewName, currentProjectId);
+  }
+
+  function refreshSidebar(viewName, currentProjectId) {
+    if (!sidebarProjectList && !sidebarWorkerList) return Promise.resolve(null);
+    return Promise.all([
+      api('GET', '/api/v1/projects'),
+      api('GET', '/api/v1/workers')
+    ]).then(function (results) {
+      if (viewName === 'dashboard' && viewState.name !== 'dashboard') return null;
+      if (viewName === 'project' && viewState.name !== 'project') return null;
+      if (viewName === 'run' && viewState.name !== 'run') return null;
+      var projects = results[0].status === 200 && Array.isArray(results[0].body)
+        ? results[0].body : [];
+      var workers = results[1].status === 200 && Array.isArray(results[1].body)
+        ? results[1].body : [];
+      renderSidebar(projects, workers, viewName, currentProjectId);
+      return null;
+    }).catch(function () { return null; });
   }
 
   function escapeHtml(value) {
@@ -142,10 +237,11 @@
     closeWs();
     clearTimers();
     viewState.name = 'login';
+    setShell('login');
     app.innerHTML =
       '<h1>Sign in</h1>' +
       '<form id="login-form"><label>Maintainer password ' +
-      '<input id="login-password" type="password" autocomplete="current-password" /></label> ' +
+      '<input id="login-password" type="password" autocomplete="current-password" aria-label="Maintainer password" /></label> ' +
       '<button type="submit">Sign in</button></form>' +
       '<p id="login-error" class="error" role="alert"></p>';
     document.getElementById('login-form').addEventListener('submit', function (event) {
@@ -176,11 +272,13 @@
     var actions = '';
     if (w.status === 'pending') {
       actions = ' <button type="button" data-action="approve" data-worker-id="' +
-        escapeHtml(w.id) + '">Approve</button>' +
+        escapeHtml(w.id) + '" aria-label="Approve worker ' + escapeHtml(w.name) + '">Approve</button>' +
         ' <button type="button" data-action="deny" data-worker-id="' +
-        escapeHtml(w.id) + '">Deny</button>';
+        escapeHtml(w.id) + '" aria-label="Deny worker ' + escapeHtml(w.name) + '">Deny</button>';
     }
-    return '<li>' + escapeHtml(w.name) +
+    return '<li class="worker-row">' + escapeHtml(w.name) +
+      ' <span class="status status-' + escapeHtml(String(w.status || '')) + '">' +
+      escapeHtml(String(w.status || '')) + '</span>' +
       ' <span class="muted">slots total ' + escapeHtml(String(w.slotsTotal)) +
       ', busy ' + escapeHtml(String(w.slotsBusy)) +
       ', available ' + escapeHtml(String(w.slotsAvailable)) + '</span>' +
@@ -191,6 +289,7 @@
     closeWs();
     clearTimers();
     viewState.name = 'dashboard';
+    setShell('dashboard');
     app.innerHTML = '<h1>Dashboard</h1><p class="muted">Loading…</p>';
     Promise.all([
       api('GET', '/api/v1/projects'),
@@ -213,6 +312,7 @@
       var dispatches = dispatchesRes.body || [];
       var online = onlineCount(workers);
       var queued = dispatches.filter(function (d) { return d.status === 'queued'; }).length;
+      renderSidebar(projects, workers, 'dashboard', null);
       var html = '<h1>Dashboard</h1>';
       html += '<section class="card"><h2>Workers online: ' + online +
         ' <span class="muted">(' + workers.length + ' total)</span></h2>' +
@@ -222,16 +322,22 @@
         workers.map(workerItemHtml).join('') + '</ul></section>';
       html += '<section class="card"><h2>Projects</h2>' +
         '<form id="project-form" class="row"><input id="project-name" type="text" ' +
-        'placeholder="New project name" required /> ' +
-        '<input id="project-repo-url" type="text" placeholder="Repository URL" required /> ' +
-        '<input id="project-branch" type="text" ' +
+        'aria-label="New project name" placeholder="New project name" required /> ' +
+        '<input id="project-repo-url" type="text" aria-label="Repository URL" placeholder="Repository URL" required /> ' +
+        '<input id="project-branch" type="text" aria-label="Branch (defaults to repo default branch)" ' +
         'placeholder="Branch (defaults to repo default branch)" /> ' +
         '<button type="submit">Create</button></form>' +
         '<p id="project-error" class="error" role="alert"></p>' +
         '<ul id="project-list" class="list">' +
         projects.map(function (p) {
-          return '<li><a href="#/projects/' + encodeURIComponent(p.id) + '">' +
-            escapeHtml(p.name) + '</a></li>';
+          return '<li class="project-row"><a href="#/projects/' + encodeURIComponent(p.id) + '">' +
+            escapeHtml(p.name) + '</a>' +
+            (p.repoUrl
+              ? ' <span class="mono muted repo-url">' + escapeHtml(p.repoUrl) + '</span>'
+              : '') +
+            (p.branch
+              ? ' <span class="muted branch">' + escapeHtml(p.branch) + '</span>'
+              : '') + '</li>';
         }).join('') + '</ul></section>';
       html += '<section class="card"><h2>Recent runs</h2>';
       if (!runs.length) {
@@ -253,6 +359,7 @@
           if (viewState.name !== 'dashboard') return;
           if (result.status === 200 && Array.isArray(result.body)) {
             workerList.innerHTML = result.body.map(workerItemHtml).join('');
+            renderSidebar(projects, result.body, 'dashboard', null);
           } else if (onRefreshFailed) {
             onRefreshFailed(result);
           }
@@ -351,11 +458,28 @@
           if (result.status === 201 && result.body) {
             // AC2: show the new project without a reload.
             var li = document.createElement('li');
+            li.className = 'project-row';
             var link = document.createElement('a');
             link.href = '#/projects/' + encodeURIComponent(result.body.id);
             link.textContent = result.body.name;
             li.appendChild(link);
+            if (result.body.repoUrl) {
+              var repoSpan = document.createElement('span');
+              repoSpan.className = 'mono muted repo-url';
+              repoSpan.textContent = result.body.repoUrl;
+              li.appendChild(document.createTextNode(' '));
+              li.appendChild(repoSpan);
+            }
+            if (result.body.branch) {
+              var branchSpan = document.createElement('span');
+              branchSpan.className = 'muted branch';
+              branchSpan.textContent = result.body.branch;
+              li.appendChild(document.createTextNode(' '));
+              li.appendChild(branchSpan);
+            }
             list.appendChild(li);
+            projects.push(result.body);
+            renderSidebar(projects, workers, 'dashboard', null);
             input.value = '';
             repoInput.value = '';
             branchInput.value = '';
@@ -371,24 +495,90 @@
 
   /* ---------- project detail (AC3, AC4) ---------- */
 
-  function taskItemHtml(task) {
-    return '<li data-task-id="' + escapeHtml(task.id) + '">' +
-      '<div class="row"><strong>' + escapeHtml(task.title) + '</strong> ' +
-      '<span class="muted">' + escapeHtml(task.status) + '</span> ' +
-      '<button data-action="edit">Edit</button> ' +
-      '<button data-action="dispatch">Dispatch</button> ' +
-      '<button data-action="delete">Delete</button></div>' +
+  var BOARD_STATUSES = ['backlog', 'dispatched', 'running', 'done', 'failed', 'cancelled'];
+  var BOARD_LABELS = {
+    backlog: 'Backlog', dispatched: 'Dispatched', running: 'Running',
+    done: 'Done', failed: 'Failed', cancelled: 'Cancelled'
+  };
+
+  function boardStatusFor(task) {
+    var status = task && task.status ? String(task.status) : 'backlog';
+    return BOARD_STATUSES.indexOf(status) >= 0 ? status : 'backlog';
+  }
+
+  function specExcerpt(task) {
+    var text = String((task && task.specMarkdown) || '').replace(/\s+/g, ' ').trim();
+    if (text.length > 160) text = text.slice(0, 157).trimEnd() + '...';
+    return text;
+  }
+
+  function taskItemHtml(task, latestDispatchId) {
+    var status = boardStatusFor(task);
+    var runLink = latestDispatchId
+      ? ' <a class="task-run-link run-link" href="#/runs/' +
+        encodeURIComponent(latestDispatchId) + '" aria-label="View run for task ' +
+        escapeHtml(task.title) + '">View run</a>'
+      : '';
+    return '<li data-task-id="' + escapeHtml(task.id) + '" class="task-card">' +
+      '<div class="row"><strong class="task-title">' + escapeHtml(task.title) + '</strong> ' +
+      '<span class="status status-' + status + '">' + status + '</span></div>' +
+      '<p class="task-excerpt muted">' + escapeHtml(specExcerpt(task) || 'No spec excerpt.') + '</p>' +
+      '<div class="row task-actions">' +
+      '<button data-action="edit" aria-label="Edit task ' + escapeHtml(task.title) + '">Edit</button> ' +
+      '<button data-action="dispatch" aria-label="Dispatch task ' + escapeHtml(task.title) + '">Dispatch</button> ' +
+      '<button data-action="delete" aria-label="Delete task ' + escapeHtml(task.title) + '">Delete</button>' + runLink + '</div>' +
       '<div class="task-form"></div>' +
-      '<div class="preview">' + renderMarkdown(task.specMarkdown) + '</div>' +
       '<p class="error task-error" role="alert"></p></li>';
+  }
+
+  function boardHtml(tasks, latestDispatchByTask) {
+    var byStatus = {};
+    BOARD_STATUSES.forEach(function (status) { byStatus[status] = []; });
+    (tasks || []).forEach(function (task) {
+      byStatus[boardStatusFor(task)].push(task);
+    });
+    return '<div id="task-board" class="board">' + BOARD_STATUSES.map(function (status) {
+      var columnTasks = byStatus[status];
+      var label = BOARD_LABELS[status];
+      return '<section class="board-column" data-status="' + status + '">' +
+        '<h3 class="board-column-header">' +
+        '<span class="board-column-label status status-' + status + '">' + label + '</span> ' +
+        '<span class="column-count">' + columnTasks.length + '</span></h3>' +
+        '<ul class="task-list" data-status="' + status + '">' +
+        columnTasks.map(function (task) {
+          return taskItemHtml(task, latestDispatchByTask[task.id]);
+        }).join('') + '</ul>' +
+        (columnTasks.length
+          ? ''
+          : '<p class="muted board-empty">No ' + label.toLowerCase() + ' tasks yet.</p>') +
+        '</section>';
+    }).join('') + '</div>';
+  }
+
+  function refreshBoardColumn(column) {
+    if (!column) return;
+    var count = column.querySelectorAll('li[data-task-id]').length;
+    var countEl = column.querySelector('.column-count');
+    if (countEl) countEl.textContent = String(count);
+    var status = column.getAttribute('data-status') || 'backlog';
+    var label = BOARD_LABELS[status] || status;
+    var empty = column.querySelector('.board-empty');
+    if (count === 0 && !empty) {
+      empty = document.createElement('p');
+      empty.className = 'muted board-empty';
+      empty.textContent = 'No ' + label.toLowerCase() + ' tasks yet.';
+      column.appendChild(empty);
+    } else if (count > 0 && empty) {
+      empty.remove();
+    }
   }
 
   function editFormHtml(task) {
     return '<div class="grid2"><div><label>Title ' +
-      '<input class="edit-title" type="text" value="' + escapeHtml(task.title) + '" /></label>' +
-      '<label>Spec markdown <textarea class="edit-spec">' + escapeHtml(task.specMarkdown) +
-      '</textarea></label><div class="row"><button data-action="save">Save</button> ' +
-      '<button data-action="cancel-edit">Cancel</button></div></div>' +
+      '<input class="edit-title" type="text" aria-label="Title" value="' + escapeHtml(task.title) + '" /></label>' +
+      '<label>Spec markdown <textarea class="edit-spec" aria-label="Spec markdown">' + escapeHtml(task.specMarkdown) +
+      '</textarea></label><div class="row"><button data-action="save" aria-label="Save task ' + escapeHtml(task.title) + '">Save</button> ' +
+      '<button data-action="cancel-edit" aria-label="Cancel editing task ' + escapeHtml(task.title) + '">Cancel</button></div></div>' +
       '<div><span class="muted">Preview</span><div class="preview edit-preview">' +
       renderMarkdown(task.specMarkdown) + '</div></div></div>';
   }
@@ -429,13 +619,16 @@
     closeWs();
     clearTimers();
     viewState.name = 'project';
+    setShell('project', projectId);
     app.innerHTML = '<p class="muted">Loading…</p>';
     Promise.all([
       api('GET', '/api/v1/projects/' + encodeURIComponent(projectId)),
       api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/tasks'),
       api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/assignments'),
       api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/workspace'),
-      api('GET', '/api/v1/workers')
+      api('GET', '/api/v1/workers'),
+      api('GET', '/api/v1/projects'),
+      api('GET', '/api/v1/dispatches')
     ]).then(function (results) {
       if (viewState.name !== 'project') return;
       var projectRes = results[0];
@@ -453,15 +646,43 @@
       var assignments = results[2].status === 200 && Array.isArray(results[2].body)
         ? results[2].body : [];
       var workspace = results[3].status === 200 ? results[3].body : null;
-      var approvedWorkers = results[4].status === 200 && Array.isArray(results[4].body)
-        ? results[4].body.filter(function (w) { return w.status === 'approved'; })
-        : [];
+      var allWorkers = results[4].status === 200 && Array.isArray(results[4].body)
+        ? results[4].body : [];
+      var approvedWorkers = allWorkers.filter(function (w) { return w.status === 'approved'; });
+      var sidebarProjects = results[5] && results[5].status === 200 && Array.isArray(results[5].body)
+        ? results[5].body : [];
+      renderSidebar(sidebarProjects, allWorkers, 'project', projectId);
+      var latestDispatchRecordByTask = {};
+      var allDispatches = results[6] && results[6].status === 200 && Array.isArray(results[6].body)
+        ? results[6].body : [];
+      allDispatches.forEach(function (d) {
+        if (!d || !d.taskId || !d.id) return;
+        var current = latestDispatchRecordByTask[d.taskId];
+        if (!current || String(d.createdAt || '') >= String(current.createdAt || '')) {
+          latestDispatchRecordByTask[d.taskId] = d;
+        }
+      });
+      var latestDispatchByTask = {};
+      Object.keys(latestDispatchRecordByTask).forEach(function (taskId) {
+        latestDispatchByTask[taskId] = latestDispatchRecordByTask[taskId].id;
+      });
       var html = '<p><a href="#/">← Dashboard</a></p><h1>' + escapeHtml(project.name) + '</h1>' +
         '<p class="muted">Repository: ' + escapeHtml(project.repoUrl || '—') +
         ' · Branch: ' + escapeHtml(project.branch || '—') + '</p>';
+      html += '<div class="project-layout"><div class="project-main">';
+      html += '<p class="board-toolbar"><button id="new-task-toggle" type="button" ' +
+        'aria-expanded="false" aria-controls="new-task-panel">New task</button></p>';
+      html += '<section class="card new-task-panel hidden" id="new-task-panel" aria-label="New task">' +
+        '<form id="task-form"><label>Title <input id="task-title" type="text" aria-label="Title" required /></label>' +
+        '<label>Spec markdown <textarea id="task-spec" aria-label="Spec markdown"></textarea></label>' +
+        '<div class="preview" id="task-preview"></div>' +
+        '<p><button type="submit">Create task</button></p></form>' +
+        '<p id="task-error" class="error" role="alert"></p></section>';
+      html += '<section aria-label="Task board">' + boardHtml(tasks, latestDispatchByTask) + '</section>';
+      html += '</div><aside class="project-rail" aria-label="Project setup">';
       html += '<section class="card"><h2>Prepare</h2>';
       if (approvedWorkers.length) {
-        html += '<label>Worker <select id="prepare-worker">' +
+        html += '<label>Worker <select id="prepare-worker" aria-label="Worker">' +
           approvedWorkers.map(function (w) {
             return '<option value="' + escapeHtml(w.id) + '">' +
               escapeHtml(w.name) + '</option>';
@@ -478,14 +699,7 @@
         '<div id="project-workspace">' + workspaceHtml(workspace) + '</div>' +
         '<p><button id="pull-workspace" type="button">Pull tracking</button></p>' +
         '<p id="workspace-error" class="error" role="alert"></p></section>';
-      html += '<section class="card"><h2>New task</h2>' +
-        '<form id="task-form"><label>Title <input id="task-title" type="text" required /></label>' +
-        '<label>Spec markdown <textarea id="task-spec"></textarea></label>' +
-        '<div class="preview" id="task-preview"></div>' +
-        '<p><button type="submit">Create task</button></p></form>' +
-        '<p id="task-error" class="error" role="alert"></p></section>';
-      html += '<section class="card"><h2>Backlog</h2><ul id="task-list" class="list">' +
-        tasks.map(taskItemHtml).join('') + '</ul></section>';
+      html += '</aside></div>';
       app.innerHTML = html;
 
       function refreshAssignments() {
@@ -558,6 +772,18 @@
         });
       }
 
+      var newTaskToggle = document.getElementById('new-task-toggle');
+      var newTaskPanel = document.getElementById('new-task-panel');
+      function setNewTaskOpen(open) {
+        if (newTaskPanel) newTaskPanel.classList.toggle('hidden', !open);
+        if (newTaskToggle) newTaskToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+      }
+      if (newTaskToggle) {
+        newTaskToggle.addEventListener('click', function () {
+          setNewTaskOpen(newTaskPanel.classList.contains('hidden'));
+        });
+      }
+
       var specInput = document.getElementById('task-spec');
       var preview = document.getElementById('task-preview');
       preview.innerHTML = renderMarkdown('');
@@ -575,12 +801,17 @@
           if (result.status === 201 && result.body) {
             var li = document.createElement('li');
             li.setAttribute('data-task-id', result.body.id);
+            li.className = 'task-card';
             li.innerHTML = taskItemHtml(result.body).replace(/^<li[^>]*>|<\/li>$/g, '');
-            document.getElementById('task-list').appendChild(li);
+            var backlogList = document.querySelector(
+              '.board-column[data-status="backlog"] .task-list');
+            if (backlogList) backlogList.appendChild(li);
+            refreshBoardColumn(li.closest('.board-column'));
             document.getElementById('task-title').value = '';
             specInput.value = '';
             preview.innerHTML = renderMarkdown('');
             document.getElementById('task-error').textContent = '';
+            setNewTaskOpen(false);
           } else {
             document.getElementById('task-error').textContent =
               (result.body && result.body.message) || 'Could not create task.';
@@ -588,7 +819,7 @@
         });
       });
 
-      document.getElementById('task-list').addEventListener('click', function (event) {
+      document.getElementById('task-board').addEventListener('click', function (event) {
         var button = event.target.closest('button[data-action]');
         if (!button) return;
         var li = event.target.closest('li[data-task-id]');
@@ -600,7 +831,9 @@
           if (!window.confirm('Delete this task?')) return;
           api('DELETE', '/api/v1/tasks/' + encodeURIComponent(taskId)).then(function (result) {
             if (result.status === 200) {
+              var column = li.closest('.board-column');
               li.remove();
+              refreshBoardColumn(column);
             } else {
               errorEl.textContent = (result.body && result.body.message) || 'Delete failed.';
             }
@@ -634,7 +867,8 @@
             title: title, specMarkdown: specMarkdown
           }).then(function (result) {
             if (result.status === 200 && result.body) {
-              li.innerHTML = taskItemHtml(result.body).replace(/^<li[^>]*>|<\/li>$/g, '');
+              li.innerHTML = taskItemHtml(result.body, latestDispatchByTask[taskId])
+                .replace(/^<li[^>]*>|<\/li>$/g, '');
             } else {
               errorEl.textContent = (result.body && result.body.message) || 'Save failed.';
             }
@@ -847,6 +1081,8 @@
     closeWs();
     clearTimers();
     viewState = { name: 'run', runId: null, dispatchId: dispatchId, status: 'loading', dispatchStatus: 'loading', runStatus: '' };
+    setShell('run');
+    refreshSidebar('run', null);
     app.innerHTML = '<p class="muted">Loading run…</p>';
     api('GET', '/api/v1/dispatches/' + encodeURIComponent(dispatchId)).then(function (result) {
       if (viewState.name !== 'run' || viewState.dispatchId !== dispatchId) return;
@@ -866,19 +1102,21 @@
         '<p><a href="#/">← Dashboard</a> <a href="#/projects/' +
         encodeURIComponent(task.projectId || '') + '">← Project</a></p>' +
         '<h1>Run</h1>' +
-        '<section class="card"><div class="row"><span>Dispatch: <code>' +
+        '<div class="run-view">' +
+        '<section class="card run-section"><div class="row"><span>Dispatch: <code>' +
         escapeHtml(dispatch.id) + '</code></span>' +
         '<span>Task: <strong>' + escapeHtml(task.title || dispatch.taskId) + '</strong></span>' +
         '<span>Status: <strong id="run-status">' + escapeHtml(dispatch.status) +
         '</strong></span></div>' +
-        '<div class="row" id="run-actions"><button id="cancel-run" type="button">Cancel</button> ' +
-        '<button id="retry-run" type="button" style="display:none">Retry</button></div>' +
+        '<div class="row" id="run-actions"><button id="cancel-run" type="button" aria-label="Cancel run">Cancel</button> ' +
+        '<button id="retry-run" type="button" aria-label="Retry run" style="display:none">Retry</button></div>' +
         '<p class="error" id="run-action-error" role="alert"></p>' +
         '<p class="muted" id="run-latency">live · waiting for first event</p></section>' +
-        '<section class="card"><h2>Evidence</h2>' +
+        '<section class="card run-section"><h2>Evidence</h2>' +
         '<div id="run-evidence"><p class="muted">Waiting for the run to finish…</p></div></section>' +
-        '<section class="card"><h2>Log tail</h2>' +
-        '<div class="log-tail" id="log-tail" data-placeholder="1">Waiting for the worker to claim this dispatch…</div></section>';
+        '<section class="card run-section"><h2>Log tail</h2>' +
+        '<div class="log-tail" id="log-tail" data-placeholder="1">Waiting for the worker to claim this dispatch…</div></section>' +
+        '</div>';
       updateRunActions();
       document.getElementById('cancel-run').addEventListener('click', function () {
         var errorEl = document.getElementById('run-action-error');
