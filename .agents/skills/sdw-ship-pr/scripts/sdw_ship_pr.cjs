@@ -1745,8 +1745,14 @@ async function runShipPr(options = {}, customExecutor = null) {
             try {
               const seconds = Math.max(1, Math.ceil(pollIntervalMs / 1000) || 10);
               log(`[sdw-ship-pr] Waiting with native check watch (${scmProviderName} PR #${prResult.number}).`);
-              await provider.watchPrChecks(prResult.number, { intervalSeconds: seconds });
-              return;
+              const watchedRaw = await provider.watchPrChecks(prResult.number, { intervalSeconds: seconds });
+              let watched = [];
+              try { watched = JSON.parse(String(watchedRaw || '[]')); } catch (e) { watched = []; }
+              if (Array.isArray(watched) && watched.length > 0 && watched.every(w => w && w.ok)) return;
+              // No run was watched successfully (for example every watch
+              // failed instantly): fall through to the poll interval so the
+              // round still waits instead of burning the iteration budget.
+              warn('[sdw-ship-pr] Native check watch reported no successful run watch; falling back to the poll interval.');
             } catch (watchErr) {
               // The watch can end early (no checks registered yet, runner errors).
               // Fall through to the interval fallback so the settle period is kept.

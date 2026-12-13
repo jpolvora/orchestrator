@@ -28,7 +28,7 @@ interface ScmProvider {
    * Blocks until the pull-request checks settle, when supported.
    * Rejects with a descriptive error when the capability is unavailable.
    */
-  watchPrChecks(prNumber: string | number, options?: { intervalSeconds?: number }): Promise<string>;
+  watchPrChecks(prNumber: string | number, options?: { intervalSeconds?: number; timeoutMs?: number }): Promise<string>;
 
   /**
    * Reports whether the pull request actually reached the MERGED/completed
@@ -94,3 +94,7 @@ The validator checks `sourceIssue` and `sourceRepo` only when present: a non-int
 - Uses Azure DevOps CLI (`az boards work-item show --id <id> --output json`) or REST API.
 - Normalizes `System.Title`, `System.Description`, `Microsoft.VSTS.Common.AcceptanceCriteria`, `System.State`, `System.Tags`.
 - Converts HTML description/acceptance criteria to clean Markdown.
+- Native check watch: `supportsNativeWatch()` is `false` (inherited from the base contract); convergence always uses the caller's bounded poll-interval fallback, never a provider-side blocking watch.
+
+### Gitea: not a supported provider
+- There is no Gitea provider implementation. The factory (`createScmProvider`) accepts only `github` and `azure-devops` (plus `none` for disabled SCM); any other `scmProvider` value, including `gitea`, is refused. Adding Gitea requires its own provider implementation, factory registration, config-schema enumeration, contract tests, and documentation, as a separate specification.
