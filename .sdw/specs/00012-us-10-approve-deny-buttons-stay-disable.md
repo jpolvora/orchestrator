@@ -7,7 +7,7 @@ sourceIssue: 10
 sourceRepo: jpolvora/orchestrator
 sourceUrl: https://github.com/jpolvora/orchestrator/issues/10
 type: bugfix
-status: ready-to-implement
+status: implemented
 specDate: 2026-12-13
 ---
 # Specification — Approve/Deny buttons stay disabled when post-action worker-list refresh fails
