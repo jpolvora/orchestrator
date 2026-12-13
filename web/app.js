@@ -248,11 +248,13 @@
       app.innerHTML = html;
       var list = document.getElementById('project-list');
       var workerList = document.getElementById('worker-list');
-      function refreshWorkerList() {
+      function refreshWorkerList(onRefreshFailed) {
         return api('GET', '/api/v1/workers').then(function (result) {
           if (viewState.name !== 'dashboard') return;
           if (result.status === 200 && Array.isArray(result.body)) {
             workerList.innerHTML = result.body.map(workerItemHtml).join('');
+          } else if (onRefreshFailed) {
+            onRefreshFailed(result);
           }
         });
       }
@@ -297,7 +299,13 @@
                 errorEl.textContent =
                   (result.body && result.body.message) || 'Approve failed.';
               }
-              return refreshWorkerList();
+              return refreshWorkerList(function () {
+                setActionButtonsDisabled(false);
+                if (errorEl && !errorEl.textContent) {
+                  errorEl.textContent =
+                    'Approve failed. Could not refresh the worker list.';
+                }
+              });
             })
             .catch(function () {
               if (errorEl) errorEl.textContent = 'Approve failed.';
@@ -314,7 +322,13 @@
               } else if (errorEl) {
                 errorEl.textContent = '';
               }
-              return refreshWorkerList();
+              return refreshWorkerList(function () {
+                setActionButtonsDisabled(false);
+                if (errorEl && !errorEl.textContent) {
+                  errorEl.textContent =
+                    'Deny failed. Could not refresh the worker list.';
+                }
+              });
             })
             .catch(function () {
               if (errorEl) errorEl.textContent = 'Deny failed.';
