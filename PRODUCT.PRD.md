@@ -27,13 +27,14 @@ Inspired by `sdw-run` 8-step workflow (spec → DAG → dispatch → evidence �
 
 1. Orchestrator core (Node.js + TypeScript, single package with role config): REST + WebSocket, SQLite persistence, systemd deploy, login auth for web + issued key auth for workers. Config `role: orchestrator | worker` selects runtime mode.
 2. Worker agent (same package, `role: worker`): points to orchestrator URL, subscribes once, waits for one-time approval, stores issued key, then pull/poll loop, claim dispatch, run via `AgentRunner` abstraction (`OpencodeRunner` in v0.0.1), stream logs via WS, post evidence/result. Agents carry SDW skills for consistent principles.
-3. Web UI (minimal dashboard): list/create projects, backlog CRUD, attach spec markdown, dispatch to workers, approve/deny workers, live run status + logs.
+3. Web UI (minimal dashboard): list/create projects (`repoUrl` required in the UI, optional `branch`), backlog CRUD, attach spec markdown, dispatch to workers, approve/deny workers (one-time issued key shown once in the UI, never re-rendered), prepare projects on approved workers with assignments + tracking-workspace panels, live run status + logs — the maintainer completes the first functional run from the dashboard alone, without curl.
 4. Parallel coordination: multiple approved workers, each with a configurable slot pool (default 2 concurrent jobs), multiple concurrent runs; per-run single-flight (one active dispatch per run, like `sdw-run` Step 4).
 5. Capacity-aware dispatch: each worker advertises total, busy, and available slots; the orchestrator assigns work only while the worker has a free slot. Dispatches that cannot be assigned because every matching worker is at capacity stay queued and are released in order as slots free; work is never dropped.
 6. Cancellation: a maintainer can cancel a queued dispatch (it is dequeued and never runs) or a running dispatch (the worker stops the agent, the run is marked cancelled, and its slot is freed so the next queued dispatch starts).
 7. Observable + verifiable: every dispatch has runId, status transitions, log tail, evidence payload, and the worker's slot usage plus the queued backlog are visible.
 8. Handoffs & follow-ups: every finish carries a structured handoff (status, summary, filesChanged, tests, blockers, nextSteps, artifacts); a non-success handoff creates a linked follow-up task, and the origin → follow-up chain stays queryable so the next agent inherits context.
-9. Agent adapters: `AgentRunner` is a configurable adapter registry (`opencode`, `agy`, `cursor` CLI, `custom`) selected by `Dispatch.agentType`; the orchestrator may also run a coordinator agent through the same adapters to summarize handoffs and author follow-ups.
+9. Agent adapters: `AgentRunner` is a configurable adapter registry (`opencode`, `agy`, `cursor` CLI, `custom`) selected by `Dispatch.agentType`; the orchestrator may also run a coordinator agent through the same adapters to summarize handoffs and author follow-ups. When `WORKER_CAPABILITIES` is unset the worker auto-detects installed `opencode`/`agy`/`cursor` CLIs at startup (respecting `*_BIN`) and advertises only detected adapters; explicit env overrides verbatim, and no detected adapter means the worker claims nothing. `custom` is never auto-detected.
+10. MVP first functional version (00008): a real two-host homelab run — systemd install from the env examples, UI-driven pairing/provisioning/dispatch, a real adapter executing a first task in a prepared worktree, the delivery branch pushed to origin, and the orchestrator tracking clone updated — proven automatically by `npm run smoke` (stub adapter by default; `SMOKE_REAL_CLI` mode against an installed provider CLI).
 
 ## 3. Non-goals (v0.0.1 out of scope)
 
@@ -105,8 +106,8 @@ Evidence minimal v0.0.1: `{ summary, filesChanged[], exitCode, delivery?{branch,
 
 ### 5.4 Web UI (v0.0.1 pages)
 
-1. Dashboard: projects, workers online, recent runs.
-2. Project detail: backlog table (create/edit/dispatch), spec preview.
+1. Dashboard: projects (create collects name + `repoUrl` + optional `branch`), workers online, recent runs; pending workers show Approve/Deny with the one-time issued key displayed once plus the `WORKER_KEY` storage instruction.
+2. Project detail: repoUrl/branch, Prepare control (approved-worker select), assignments list (worker name/status/headSha/error from `GET /api/v1/projects/:id/assignments`), tracking workspace status with Pull tracking action, backlog table (create/edit/dispatch), spec preview.
 3. Run view: status timeline, live log tail (WS), evidence summary, retry button.
 
 ### 5.5 Security / deploy
@@ -149,6 +150,8 @@ Evidence minimal v0.0.1: `{ summary, filesChanged[], exitCode, delivery?{branch,
 - Cancel: queued cancel never runs; running cancel stops the agent, frees the slot, and the next queued dispatch starts; both surface `cancelled` over REST/WS.
 - Handoff/follow-up: a failed run creates a follow-up with `originHandoffId`; the follow-up dispatch prompt contains the prior handoff summary plus evidence; the chain is queryable.
 - Adapters: stub `opencode`, `agy`, and `cursor` commands select correctly via `agentType`; an unknown adapter fails fast before claim.
+- Capability detection: with `WORKER_CAPABILITIES` unset the worker advertises only CLIs whose `--version` probe succeeds (`*_BIN` respected); explicit env advertises exactly the configured set; none detected logs an error and claims nothing.
+- Smoke: `npm run smoke` (stub mode against a tmp origin) passes in CI after `npm test`, asserting assignment ready, dispatch success, delivery branch on origin, and tracking HEAD equal to the delivery sha; `SMOKE_REAL_CLI=opencode|agy|cursor` preflights the CLI with `--version` and exits 2 with install/auth instructions when absent, otherwise runs the same flow with the real adapter.
 - Systemd restart preserves SQLite state.
 
 ## 8. Roadmap

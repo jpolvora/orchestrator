@@ -30,7 +30,7 @@ function startOrchestratorMode(): void {
 
   const db = openDatabase(dbPath);
   const workspaceDir = process.env.ORCH_WORKSPACE_DIR?.trim() || undefined;
-  const { httpServer, hub } = createOrchestratorServer(db, {
+  const { httpServer, hub, workspaces } = createOrchestratorServer(db, {
     adminPassword,
     ...(workspaceDir ? { workspaceDir } : {}),
   });
@@ -69,11 +69,13 @@ function startOrchestratorMode(): void {
     }, 5000);
     forceExit.unref();
     hub.close(() => {
-      httpServer.close(() => {
-        db.close();
-        process.exit(0);
+      void workspaces.whenIdle().catch(() => {}).finally(() => {
+        httpServer.close(() => {
+          db.close();
+          process.exit(0);
+        });
+        httpServer.closeAllConnections();
       });
-      httpServer.closeAllConnections();
     });
   }
 

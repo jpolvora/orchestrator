@@ -193,6 +193,7 @@ function makeConfig(harness, { dataDir, key = null, name = 'test-worker', poll =
     ORCHESTRATOR_URL: harness.base,
     WORKER_NAME: name,
     WORKER_DATA_DIR: dataDir,
+    WORKER_CAPABILITIES: 'opencode',
     ...(key ? { WORKER_KEY: key } : {}),
   });
   return { ...base, pollIntervalMs: poll, heartbeatIntervalMs: heartbeat };
@@ -495,4 +496,230 @@ test('unknown agentType fails fast without claiming', () => {
   const prompt = buildPrompt({ title: 't', specMarkdown: '# t spec', agentTemplate: null });
   assert.match(prompt, /# t/);
   assert.match(prompt, /# t spec/);
+});
+
+test('capability config: unset auto-detects, explicit env overrides verbatim (AC5/AC6)', () => {
+  const unset = resolveWorkerConfig({ ORCHESTRATOR_URL: 'http://127.0.0.1:1' });
+  assert.equal(unset.capabilitiesAuto, true);
+  assert.deepEqual(unset.capabilities, []);
+
+  const blank = resolveWorkerConfig({
+    ORCHESTRATOR_URL: 'http://127.0.0.1:1',
+    WORKER_CAPABILITIES: '   ',
+  });
+  assert.equal(blank.capabilitiesAuto, true);
+  assert.deepEqual(blank.capabilities, []);
+
+  const explicit = resolveWorkerConfig({
+    ORCHESTRATOR_URL: 'http://127.0.0.1:1',
+    WORKER_CAPABILITIES: 'opencode, agy,,cursor ',
+  });
+  assert.equal(explicit.capabilitiesAuto, false);
+  assert.deepEqual(explicit.capabilities, ['opencode', 'agy', 'cursor']);
+});
+
+function makeFakeClient(calls) {
+  return {
+    async subscribeWorker(_baseUrl, _name, capabilities) {
+      calls.subscribeCaps = [...capabilities];
+      return { id: calls.workerId };
+    },
+    async pollNext() {
+      calls.poll += 1;
+      return calls.queued
+        ? {
+            dispatch: {
+              id: 'd-cap',
+              taskId: 't-cap',
+              workerId: null,
+              status: 'queued',
+              agentType: 'opencode',
+              agentTemplate: null,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              claimedAt: null,
+              finishedAt: null,
+            },
+            task: {
+              id: 't-cap',
+              projectId: 'p-cap',
+              title: 'cap',
+              specMarkdown: '# cap',
+              status: 'dispatched',
+              originHandoffId: null,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            },
+          }
+        : null;
+    },
+    async claimDispatch() {
+      calls.claim += 1;
+      throw new Error('must not claim');
+    },
+    async postHeartbeat() {},
+    async postRunLog() {},
+    async finishDispatch() {},
+    async listProjectAssignments() {
+      return [];
+    },
+    async reportProjectStatus() {},
+  };
+}
+
+test('auto-detection advertises only the detected subset at subscribe (AC5)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-cap-subset-'));
+  let daemon;
+  try {
+    const calls = {
+      workerId: 'w-cap-subset',
+      subscribeCaps: null,
+      poll: 0,
+      claim: 0,
+      queued: false,
+    };
+    const base = resolveWorkerConfig({
+      ORCHESTRATOR_URL: 'http://127.0.0.1:1',
+      WORKER_NAME: 'cap-subset',
+      WORKER_DATA_DIR: dataDir,
+    });
+    assert.equal(base.capabilitiesAuto, true);
+    daemon = new WorkerDaemon({
+      config: { ...base, pollIntervalMs: 50, heartbeatIntervalMs: 200 },
+      client: makeFakeClient(calls),
+      capabilityProbe: async (agentType) => agentType === 'agy',
+    });
+    await daemon.start();
+    await waitFor(() => calls.subscribeCaps !== null);
+    assert.deepEqual(calls.subscribeCaps, ['agy']);
+    assert.equal(calls.claim, 0);
+  } finally {
+    if (daemon) await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('no detected adapters: subscribes empty and never polls/claims queued work (AC6)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-cap-none-'));
+  let daemon;
+  try {
+    const calls = {
+      workerId: 'w-cap-none',
+      subscribeCaps: null,
+      poll: 0,
+      claim: 0,
+      queued: true,
+    };
+    const base = resolveWorkerConfig({
+      ORCHESTRATOR_URL: 'http://127.0.0.1:1',
+      WORKER_NAME: 'cap-none',
+      WORKER_DATA_DIR: dataDir,
+    });
+    daemon = new WorkerDaemon({
+      config: { ...base, pollIntervalMs: 50, heartbeatIntervalMs: 200 },
+      client: makeFakeClient(calls),
+      capabilityProbe: async () => false,
+    });
+    await daemon.start();
+    await waitFor(() => calls.subscribeCaps !== null);
+    assert.deepEqual(calls.subscribeCaps, []);
+    // Give several poll ticks a chance to (incorrectly) claim the queued dispatch.
+    await sleep(300);
+    assert.equal(calls.poll, 0);
+    assert.equal(calls.claim, 0);
+  } finally {
+    if (daemon) await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('persisted identity re-advertises detected capabilities on first heartbeat (CR-002)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-cap-restart-'));
+  let daemon;
+  try {
+    writeFileSync(
+      join(dataDir, 'identity.json'),
+      JSON.stringify({ workerId: 'w-persisted', workerKey: 'persisted-key', name: 'persisted-worker' }),
+    );
+    const calls = {
+      workerId: 'w-persisted',
+      subscribeCaps: null,
+      poll: 0,
+      claim: 0,
+      queued: false,
+      heartbeats: [],
+    };
+    const base = resolveWorkerConfig({
+      ORCHESTRATOR_URL: 'http://127.0.0.1:1',
+      WORKER_NAME: 'persisted-worker',
+      WORKER_DATA_DIR: dataDir,
+    });
+    assert.equal(base.capabilitiesAuto, true);
+    const client = {
+      ...makeFakeClient(calls),
+      async postHeartbeat(_baseUrl, _key, slots, capabilities) {
+        calls.heartbeats.push({
+          slots,
+          capabilities: capabilities ? [...capabilities] : capabilities,
+        });
+      },
+    };
+    daemon = new WorkerDaemon({
+      config: { ...base, pollIntervalMs: 50, heartbeatIntervalMs: 200 },
+      client,
+      capabilityProbe: async (agentType) => agentType === 'agy',
+    });
+    await daemon.start();
+    await waitFor(() => (calls.heartbeats.length > 0 ? calls.heartbeats : null));
+    // Detection ran before ensureIdentity, so the first heartbeat after a
+    // persisted-identity restart already carries the freshly detected set,
+    // and no fresh subscribe happened.
+    assert.equal(calls.subscribeCaps, null);
+    assert.deepEqual(calls.heartbeats[0].capabilities, ['agy']);
+    assert.equal(calls.heartbeats[0].slots.total, base.slotsTotal);
+  } finally {
+    if (daemon) await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('real heartbeat client advertises capabilities and never sends an empty array (CR-002)', async () => {
+  const harness = await startHarness({ auth: true });
+  try {
+    const session = await loginSession(harness);
+    const { worker, key } = await setupApprovedWorker(harness, session, 'heartbeat-caps');
+    const workerCaps = async () => {
+      const response = await api(harness.base, 'GET', '/api/v1/workers', undefined, {
+        cookie: session.cookie,
+      });
+      assert.equal(response.status, 200);
+      return response.body.find((entry) => entry.id === worker.id)?.capabilities;
+    };
+    assert.deepEqual(await workerCaps(), ['opencode']);
+
+    await realWorkerClient.postHeartbeat(harness.base, key, undefined, ['agy', 'cursor']);
+    assert.deepEqual(await workerCaps(), ['agy', 'cursor']);
+
+    // Empty/omitted capabilities must be omitted from the payload (the
+    // server rejects []) and leave the stored advertisement unchanged.
+    await realWorkerClient.postHeartbeat(
+      harness.base,
+      key,
+      { total: 2, busy: 0, available: 2 },
+      [],
+    );
+    await realWorkerClient.postHeartbeat(harness.base, key, undefined, undefined);
+    assert.deepEqual(await workerCaps(), ['agy', 'cursor']);
+
+    // Slots and capabilities travel together.
+    await realWorkerClient.postHeartbeat(
+      harness.base,
+      key,
+      { total: 3, busy: 1, available: 2 },
+      ['opencode'],
+    );
+    assert.deepEqual(await workerCaps(), ['opencode']);
+  } finally {
+    await harness.stop();
+  }
 });

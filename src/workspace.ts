@@ -55,6 +55,17 @@ export class OrchestratorWorkspaces {
     private readonly baseDir: string,
   ) {}
 
+  /**
+   * Resolve when no ensure/pull operation is in flight (including chained
+   * follow-ups). Shutdown paths await this before closing the DB so a git
+   * child never writes to the workspace after teardown began.
+   */
+  async whenIdle(): Promise<void> {
+    while (this.inflight.size > 0) {
+      await Promise.allSettled([...this.inflight.values()]);
+    }
+  }
+
   private cloneDir(projectId: string): string {
     validateSegment(projectId, 'projectId');
     return join(this.baseDir, projectId, 'clone');

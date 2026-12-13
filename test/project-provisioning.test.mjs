@@ -51,7 +51,7 @@ async function startHarness() {
   const dir = mkdtempSync(join(tmpdir(), 'orchestrator-provisioning-'));
   const db = openDatabase(join(dir, 'test.db'));
   const workspaceDir = join(dir, 'workspaces');
-  const { httpServer, hub } = createOrchestratorServer(db, {
+  const { httpServer, hub, workspaces } = createOrchestratorServer(db, {
     adminPassword: ADMIN_PASSWORD,
     workspaceDir,
   });
@@ -69,6 +69,9 @@ async function startHarness() {
         httpServer.close(resolve);
         httpServer.closeAllConnections();
       });
+      // Tracking-clone git ops are async (prepare-ensure/pull): settle them
+      // before db.close()/rmSync or the clone races the directory removal.
+      await workspaces.whenIdle();
       db.close();
       rmSync(dir, { recursive: true, force: true });
     },
@@ -190,6 +193,7 @@ function makeConfig(harness, { dataDir, key, name = 'provision-worker', slotsTot
     ORCHESTRATOR_URL: harness.base,
     WORKER_NAME: name,
     WORKER_DATA_DIR: dataDir,
+    WORKER_CAPABILITIES: 'opencode',
     WORKER_KEY: key,
   });
   return {
@@ -277,10 +281,10 @@ test('E2E delivery push + tracking workspace pull (AC13a/AC8/AC14)', async () =>
     assert.equal(evidence.delivery.commitSha, deliverySha);
     assert.equal(git(origin, ['show', `orchestrator/${dispatch.id}:b.txt`]), 'delivered');
     assert.ok(run?.id);
-    assert.equal(existsSync(record.workdir), false, 'worktree removed after run');
-    assert.equal(
-      existsSync(join(dataDir, 'projects', project.id, 'worktrees', run.id)),
-      false,
+    // Removal runs asynchronously after finish posts success; wait for it.
+    await waitFor(() => !existsSync(record.workdir));
+    await waitFor(
+      () => !existsSync(join(dataDir, 'projects', project.id, 'worktrees', run.id)),
     );
 
     const workspace = await waitFor(async () => {
@@ -792,6 +796,57 @@ test('invalid branches rejected at create/pull/finish boundaries (CR-005)', asyn
       ),
       JSON.stringify(badFinish.body),
     );
+  } finally {
+    await harness.stop();
+  }
+});
+
+test('maintainer assignments endpoint joins worker name/status in creation order, 404 unknown (AC4)', async () => {
+  const harness = await startHarness();
+  try {
+    const { origin } = createOrigin(harness.dir);
+    const session = await loginSession(harness);
+    const first = await setupApprovedWorker(harness, session, 'assign-a');
+    const second = await setupApprovedWorker(harness, session, 'assign-b');
+    const project = await createProject(harness, session, {
+      name: 'prov-assignments',
+      repoUrl: origin,
+      branch: 'main',
+    });
+
+    await prepareAndWaitReady(harness, session, project, first.worker);
+    await prepareAndWaitReady(harness, session, project, second.worker);
+
+    const listed = await api(
+      harness.base,
+      'GET',
+      `/api/v1/projects/${project.id}/assignments`,
+      undefined,
+      { cookie: session.cookie },
+    );
+    assert.equal(listed.status, 200, JSON.stringify(listed.body));
+    assert.equal(listed.body.length, 2);
+    assert.deepEqual(
+      listed.body.map((row) => row.workerId),
+      [first.worker.id, second.worker.id],
+      'rows ordered by creation',
+    );
+    assert.deepEqual(
+      listed.body.map((row) => row.workerName),
+      ['assign-a', 'assign-b'],
+    );
+    assert.ok(listed.body.every((row) => row.workerStatus === 'approved'));
+    assert.ok(listed.body.every((row) => row.projectId === project.id));
+    assert.ok(listed.body.every((row) => row.status === 'pending'));
+
+    const missing = await api(
+      harness.base,
+      'GET',
+      '/api/v1/projects/nope-id/assignments',
+      undefined,
+      { cookie: session.cookie },
+    );
+    assert.equal(missing.status, 404);
   } finally {
     await harness.stop();
   }

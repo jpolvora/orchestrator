@@ -468,3 +468,100 @@ test('AC9 cancel renders cancelled without reload, terminal cancel rejected', as
     await harness.stop();
   }
 });
+
+test('dashboard pairing, project form and prepare/workspace panels (AC1-AC3)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const harness = await startHarness();
+  try {
+    // Static wiring: approve/deny controls, one-time key panel, project form
+    // with required repoUrl + optional branch, prepare/workspace panels.
+    const appJs = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+    assert.match(appJs, /data-action="approve"/);
+    assert.match(appJs, /data-action="deny"/);
+    assert.match(appJs, />Approve</);
+    assert.match(appJs, />Deny</);
+    assert.match(appJs, /issued-worker-key/);
+    assert.match(appJs, /Copy this key now/);
+    assert.match(appJs, /will not be shown again/);
+    assert.match(appJs, /WORKER_KEY/);
+    assert.match(appJs, /id="project-repo-url"[^>]*required/);
+    assert.match(appJs, /id="project-branch"/);
+    assert.match(appJs, /project\.repoUrl/);
+    assert.match(appJs, /project\.branch/);
+    assert.match(appJs, /id="prepare-worker"/);
+    assert.match(appJs, /id="prepare-project"[^>]*>Prepare</);
+    assert.match(appJs, /id="project-assignments"/);
+    assert.match(appJs, /id="project-workspace"/);
+    assert.match(appJs, /id="pull-workspace"[^>]*>Pull tracking</);
+    assert.match(appJs, /\/assignments/);
+    assert.match(appJs, /\/prepare/);
+    assert.match(appJs, /\/workspace\/pull/);
+
+    // CR-003: project view auto-refreshes assignments + workspace every 5s.
+    assert.match(
+      appJs,
+      /timers\.push\(setInterval\(function \(\) \{[\s\S]*?viewState\.name === 'project'[\s\S]*?refreshAssignments\(\)[\s\S]*?refreshWorkspace\(\)[\s\S]*?\}, 5000\)\)/,
+    );
+
+    // CR-004: approve/deny disable both buttons for the worker while the
+    // POST is in flight, and a failed request surfaces an error + re-enables.
+    assert.match(appJs, /candidate\.getAttribute\('data-worker-id'\) === workerId/);
+    assert.match(appJs, /candidate\.disabled = disabled/);
+    assert.match(appJs, /setActionButtonsDisabled\(true\)/);
+    assert.match(appJs, /setActionButtonsDisabled\(false\)/);
+    assert.match(appJs, /\.catch\(function \(\) \{/);
+    assert.ok((appJs.match(/Approve failed\./g) || []).length >= 2);
+    assert.ok((appJs.match(/Deny failed\./g) || []).length >= 2);
+
+    // API flow behind the panels: approve returns the key once, deny flips
+    // status, and a project created with repoUrl/branch round-trips both.
+    const sub = await api(harness.base, 'POST', '/api/v1/workers/subscribe', {
+      name: 'pair-web',
+      capabilities: ['opencode'],
+    });
+    assert.equal(sub.status, 201);
+    const approved = await api(
+      harness.base,
+      'POST',
+      `/api/v1/workers/${sub.body.id}/approve`,
+      {},
+    );
+    assert.equal(approved.status, 200);
+    assert.ok(approved.body.key, 'approve returns the one-time key');
+    assert.equal(approved.body.worker.status, 'approved');
+
+    const sub2 = await api(harness.base, 'POST', '/api/v1/workers/subscribe', {
+      name: 'deny-web',
+      capabilities: ['opencode'],
+    });
+    assert.equal(sub2.status, 201);
+    const denied = await api(
+      harness.base,
+      'POST',
+      `/api/v1/workers/${sub2.body.id}/deny`,
+      {},
+    );
+    assert.equal(denied.status, 200);
+    assert.equal(denied.body.worker.status, 'denied');
+
+    const created = await api(harness.base, 'POST', '/api/v1/projects', {
+      name: 'repo-web',
+      repoUrl: 'https://example.invalid/repo.git',
+      branch: 'main',
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.repoUrl, 'https://example.invalid/repo.git');
+    assert.equal(created.body.branch, 'main');
+
+    const fetched = await api(
+      harness.base,
+      'GET',
+      `/api/v1/projects/${created.body.id}`,
+    );
+    assert.equal(fetched.status, 200);
+    assert.equal(fetched.body.repoUrl, 'https://example.invalid/repo.git');
+    assert.equal(fetched.body.branch, 'main');
+  } finally {
+    await harness.stop();
+  }
+});

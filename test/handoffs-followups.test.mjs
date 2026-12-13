@@ -555,6 +555,7 @@ test('AC8 unknown adapter and missing command fail fast with a clear error', asy
       ORCHESTRATOR_URL: harness.base,
       WORKER_NAME: 'ac8',
       WORKER_DATA_DIR: dataDir,
+      WORKER_CAPABILITIES: 'opencode',
       WORKER_KEY: 'k-ac8',
     });
     daemon = new WorkerDaemon({

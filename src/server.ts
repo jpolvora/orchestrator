@@ -69,6 +69,8 @@ class HttpError extends Error {
 export interface OrchestratorServer {
   httpServer: Server;
   hub: EventHub;
+  /** Tracking-workspace manager; await `whenIdle()` before closing the DB. */
+  workspaces: OrchestratorWorkspaces;
 }
 
 export interface OrchestratorOptions {
@@ -108,7 +110,7 @@ export function createOrchestratorServer(
   httpServer.on('request', (req, res) => {
     void handleRequest(db, hub, auth, options, workspaces, req, res);
   });
-  return { httpServer, hub };
+  return { httpServer, hub, workspaces };
 }
 
 async function handleRequest(
@@ -235,6 +237,17 @@ async function route(
       req,
       res,
       decodeURIComponent(projectPrepare[1]!),
+    );
+    return;
+  }
+  const projectAssignments =
+    /^\/api\/v1\/projects\/([^/]+)\/assignments$/.exec(path);
+  if (method === 'GET' && projectAssignments) {
+    requireMaintainer(auth, req);
+    listProjectAssignments(
+      db,
+      res,
+      decodeURIComponent(projectAssignments[1]!),
     );
     return;
   }
@@ -764,6 +777,34 @@ async function prepareProject(
   });
   void workspaces.ensure(project).catch(() => {});
   json(res, 200, { ...assignment, project: summary });
+}
+
+function listProjectAssignments(
+  db: Database.Database,
+  res: ServerResponse,
+  projectId: string,
+): void {
+  if (!getProject(db, projectId)) {
+    throw new HttpError(404, 'project_not_found', `Project ${projectId} not found`);
+  }
+  const rows = db
+    .prepare(
+      `SELECT wp.workerId AS workerId,
+              w.name AS workerName,
+              w.status AS workerStatus,
+              wp.projectId AS projectId,
+              wp.status AS status,
+              wp.headSha AS headSha,
+              wp.error AS error,
+              wp.createdAt AS createdAt,
+              wp.updatedAt AS updatedAt
+       FROM worker_projects wp
+       JOIN workers w ON w.id = wp.workerId
+       WHERE wp.projectId = ?
+       ORDER BY wp.createdAt ASC, wp.rowid ASC`,
+    )
+    .all(projectId);
+  json(res, 200, rows);
 }
 
 function getProjectWorkspace(

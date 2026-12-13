@@ -32,8 +32,13 @@ export interface DaemonOptions {
   config: WorkerConfig;
   client?: WorkerClient;
   runnerFactory?: (agentType: string) => AgentRunner;
+  capabilityProbe?: (agentType: string) => Promise<boolean>;
   projectManager?: ProjectManager;
 }
+
+export type WorkerDaemonOptions = DaemonOptions;
+
+const AUTO_CAPABILITY_TYPES = ['opencode', 'agy', 'cursor'] as const;
 
 const NO_DELIVERY: DeliveryInfo = {
   branch: null,
@@ -115,6 +120,8 @@ export class WorkerDaemon {
   private readonly config: WorkerConfig;
   private readonly client: WorkerClient;
   private readonly runnerFactory: (agentType: string) => AgentRunner;
+  private readonly capabilityProbe: (agentType: string) => Promise<boolean>;
+  private noAdaptersLogged = false;
   private readonly projectManager: ProjectManager;
   private readonly preparingProjects = new Map<string, Promise<void>>();
   private identity: WorkerIdentity | null = null;
@@ -131,6 +138,16 @@ export class WorkerDaemon {
     this.config = options.config;
     this.client = options.client ?? realWorkerClient;
     this.runnerFactory = options.runnerFactory ?? createRunner;
+    this.capabilityProbe =
+      options.capabilityProbe ??
+      (async (agentType: string): Promise<boolean> => {
+        try {
+          await this.runnerFactory(agentType).checkAvailable();
+          return true;
+        } catch {
+          return false;
+        }
+      });
     this.projectManager =
       options.projectManager ??
       new GitProjectManager(options.config.projectsDir);
@@ -154,7 +171,35 @@ export class WorkerDaemon {
     }
     this.running = true;
     this.wsClosed = false;
+    if (this.config.capabilitiesAuto) {
+      this.noAdaptersLogged = false;
+      const detected: string[] = [];
+      for (const agentType of AUTO_CAPABILITY_TYPES) {
+        try {
+          if (await this.capabilityProbe(agentType)) {
+            detected.push(agentType);
+          }
+        } catch {
+          // A throwing probe counts as "not detected" for that adapter.
+        }
+      }
+      this.config.capabilities = detected;
+      if (detected.length > 0) {
+        logEvent('info', 'worker_capabilities_detected', {
+          capabilities: detected,
+        });
+      } else {
+        this.noAdaptersLogged = true;
+        logEvent('error', 'worker_no_adapters_detected', {
+          capabilities: detected,
+        });
+      }
+    }
     await this.ensureIdentity();
+    // Re-advertise current capabilities/slots after a persisted-identity
+    // restart (detection above ran before ensureIdentity, so the config is
+    // current); syncSlots no-ops without an effective key.
+    await this.syncSlots();
     this.connectWs();
     logEvent('info', 'worker_loop_started', {
       workerName: this.config.workerName,
@@ -280,6 +325,15 @@ export class WorkerDaemon {
       logEvent('warn', 'project_reconcile_failed', {
         message: messageOf(error),
       });
+    }
+    if (this.config.capabilities.length === 0) {
+      if (!this.noAdaptersLogged) {
+        this.noAdaptersLogged = true;
+        logEvent('error', 'worker_no_adapters_detected', {
+          capabilities: [],
+        });
+      }
+      return;
     }
     if (this.activeJobs.size >= this.config.slotsTotal) {
       return;
@@ -562,30 +616,32 @@ export class WorkerDaemon {
     const baseUrl = this.config.orchestratorUrl;
     const key = this.effectiveKey();
     const heartbeatTimer = setInterval(() => {
-      void this.client.postHeartbeat(baseUrl, key, this.slotStatus()).then(
-        () => {
-          entry.heartbeatFailures = 0;
-          this.refreshGlobalHeartbeatFailures();
-        },
-        (error: unknown) => {
-          entry.heartbeatFailures += 1;
-          this.refreshGlobalHeartbeatFailures();
-          logEvent('warn', 'heartbeat_failed', {
-            dispatchId: dispatch.id,
-            runId: run.id,
-            consecutiveFailures: entry.heartbeatFailures,
-            message: messageOf(error),
-          });
-          if (entry.heartbeatFailures >= HEARTBEAT_KILL_THRESHOLD) {
-            killedByHeartbeat = true;
-            logEvent('error', 'heartbeat_kill_switch', {
+      void this.client
+        .postHeartbeat(baseUrl, key, this.slotStatus(), this.config.capabilities)
+        .then(
+          () => {
+            entry.heartbeatFailures = 0;
+            this.refreshGlobalHeartbeatFailures();
+          },
+          (error: unknown) => {
+            entry.heartbeatFailures += 1;
+            this.refreshGlobalHeartbeatFailures();
+            logEvent('warn', 'heartbeat_failed', {
               dispatchId: dispatch.id,
               runId: run.id,
+              consecutiveFailures: entry.heartbeatFailures,
+              message: messageOf(error),
             });
-            controller.abort();
-          }
-        },
-      );
+            if (entry.heartbeatFailures >= HEARTBEAT_KILL_THRESHOLD) {
+              killedByHeartbeat = true;
+              logEvent('error', 'heartbeat_kill_switch', {
+                dispatchId: dispatch.id,
+                runId: run.id,
+              });
+              controller.abort();
+            }
+          },
+        );
     }, this.config.heartbeatIntervalMs);
     let logChain: Promise<void> = Promise.resolve();
     const onChunk = (chunk: string): void => {
@@ -795,6 +851,7 @@ export class WorkerDaemon {
         this.config.orchestratorUrl,
         this.effectiveKey(),
         this.slotStatus(),
+        this.config.capabilities,
       );
     } catch (error) {
       logEvent('warn', 'slots_sync_failed', {

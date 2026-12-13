@@ -160,6 +160,7 @@ function makeConfig(harness, { dataDir, key = null, name = 'test-worker', poll =
     ORCHESTRATOR_URL: harness.base,
     WORKER_NAME: name,
     WORKER_DATA_DIR: dataDir,
+    WORKER_CAPABILITIES: 'opencode',
     WORKER_SLOTS: '2',
     ...extraEnv,
     ...(key ? { WORKER_KEY: key } : {}),
