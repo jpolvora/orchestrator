@@ -16,6 +16,12 @@ import {
 } from './client.js';
 import type { WorkerConfig } from './config.js';
 import { loadIdentity, saveIdentity, type WorkerIdentity } from './identity.js';
+import {
+  FileJobJournal,
+  MAX_LOG_TAIL_CHARS,
+  type JobJournal,
+  type JobOutcomeStatus,
+} from './journal.js';
 import { GitProjectManager, type ProjectManager } from './project.js';
 import type { DeliveryInfo, ProjectSummary } from '../types.js';
 
@@ -34,6 +40,8 @@ export interface DaemonOptions {
   runnerFactory?: (agentType: string) => AgentRunner;
   capabilityProbe?: (agentType: string) => Promise<boolean>;
   projectManager?: ProjectManager;
+  /** Local terminal-job journal (00011 AC9); defaults to the data-dir file. */
+  journal?: JobJournal;
 }
 
 export type WorkerDaemonOptions = DaemonOptions;
@@ -150,6 +158,7 @@ export class WorkerDaemon {
 
   lastRun: LocalRunRecord | null = null;
   consecutiveHeartbeatFailures = 0;
+  readonly journal: JobJournal;
 
   private readonly config: WorkerConfig;
   private readonly client: WorkerClient;
@@ -189,6 +198,7 @@ export class WorkerDaemon {
     this.projectManager =
       options.projectManager ??
       new GitProjectManager(options.config.projectsDir);
+    this.journal = options.journal ?? new FileJobJournal(options.config.dataDir);
   }
 
   /** Current slot occupancy for heartbeats, logs, and tests. */
@@ -722,7 +732,58 @@ export class WorkerDaemon {
         );
     }, this.config.heartbeatIntervalMs);
     let logChain: Promise<void> = Promise.resolve();
+    let logTail = '';
+    let journalWritten = false;
+    // Single terminal-journal helper (00011 AC9): every outcome path in
+    // executeJob funnels through here exactly once, best-effort — a journal
+    // failure is logged and swallowed, never altering the job (AC13).
+    const appendJournal = (
+      status: JobOutcomeStatus,
+      exitCode: number,
+      summary: string,
+      changed: string[],
+      delivery: DeliveryInfo,
+      error?: string,
+    ): void => {
+      if (journalWritten) {
+        return;
+      }
+      journalWritten = true;
+      const finishedAt = new Date().toISOString();
+      const startedMs = Date.parse(entry.startedAt);
+      try {
+        this.journal.append({
+          runId: run.id,
+          dispatchId: dispatch.id,
+          taskId: task.id,
+          taskTitle: task.title,
+          projectId: project.id,
+          projectName: project.name,
+          agentType: dispatch.agentType,
+          status,
+          exitCode,
+          summary,
+          filesChanged: [...changed],
+          prompt,
+          logTail,
+          delivery: { branch: delivery.branch ?? null, pushed: delivery.pushed === true },
+          startedAt: entry.startedAt,
+          finishedAt,
+          durationMs: Number.isFinite(startedMs)
+            ? Math.max(Date.parse(finishedAt) - startedMs, 0)
+            : 0,
+          ...(error ? { error } : {}),
+        });
+      } catch (journalError) {
+        logEvent('warn', 'journal_append_failed', {
+          dispatchId: dispatch.id,
+          runId: run.id,
+          message: messageOf(journalError),
+        });
+      }
+    };
     const onChunk = (chunk: string): void => {
+      logTail = (logTail + chunk).slice(-MAX_LOG_TAIL_CHARS);
       for (const piece of splitChunk(chunk)) {
         logChain = logChain.then(() =>
           this.client.postRunLog(baseUrl, key, run.id, piece).catch(
@@ -751,12 +812,9 @@ export class WorkerDaemon {
         prepareAttempted = true;
         prepared = await this.projectManager.prepareRunWorktree(project, run.id);
       } catch (error) {
-        await this.finishFailed(
-          claimed,
-          `git preparation failed: ${messageOf(error)}`,
-          [],
-          NO_DELIVERY,
-        );
+        const summary = `git preparation failed: ${messageOf(error)}`;
+        await this.finishFailed(claimed, summary, [], NO_DELIVERY);
+        appendJournal('failed', 1, summary, [], NO_DELIVERY, summary);
         return;
       }
       workdir = prepared.workdir;
@@ -808,6 +866,13 @@ export class WorkerDaemon {
           status: 'cancelled',
           exitCode: result?.exitCode ?? 1,
         });
+        appendJournal(
+          'cancelled',
+          result?.exitCode ?? 1,
+          result?.summary?.trim() ? result.summary : 'cancelled',
+          filesChanged,
+          NO_DELIVERY,
+        );
         logEvent('info', 'run_cancelled', {
           dispatchId: dispatch.id,
           runId: run.id,
@@ -816,12 +881,10 @@ export class WorkerDaemon {
         return;
       }
       if (killedByHeartbeat || controller.signal.aborted) {
-        await this.finishFailed(
-          claimed,
-          'heartbeat failed three times in a row; agent process terminated',
-          filesChanged,
-          NO_DELIVERY,
-        );
+        const summary =
+          'heartbeat failed three times in a row; agent process terminated';
+        await this.finishFailed(claimed, summary, filesChanged, NO_DELIVERY);
+        appendJournal('failed', 1, summary, filesChanged, NO_DELIVERY, summary);
         return;
       }
       if (runError !== null || result === null) {
@@ -830,14 +893,16 @@ export class WorkerDaemon {
           runId: run.id,
           message: messageOf(runError),
         });
-        await this.finishFailed(
-          claimed,
-          `agent runner failed: ${messageOf(runError)}`,
-          filesChanged,
-          NO_DELIVERY,
-        );
+        const summary = `agent runner failed: ${messageOf(runError)}`;
+        await this.finishFailed(claimed, summary, filesChanged, NO_DELIVERY);
+        appendJournal('failed', 1, summary, filesChanged, NO_DELIVERY, summary);
         return;
       }
+      let terminalDelivery: DeliveryInfo = {
+        branch: null,
+        commitSha: baseSha,
+        pushed: false,
+      };
       if (result.exitCode === 0) {
         let delivery: DeliveryInfo;
         try {
@@ -848,12 +913,9 @@ export class WorkerDaemon {
             message: result.summary?.trim() || task.title,
           });
         } catch (error) {
-          await this.finishFailed(
-            claimed,
-            `git delivery failed: ${messageOf(error)}`,
-            filesChanged,
-            NO_DELIVERY,
-          );
+          const summary = `git delivery failed: ${messageOf(error)}`;
+          await this.finishFailed(claimed, summary, filesChanged, NO_DELIVERY);
+          appendJournal('failed', 1, summary, filesChanged, NO_DELIVERY, summary);
           return;
         }
         try {
@@ -863,12 +925,14 @@ export class WorkerDaemon {
             exitCode: result.exitCode,
             delivery,
           });
+          terminalDelivery = delivery;
         } catch (error) {
           logEvent('warn', 'finish_failed', {
             dispatchId: dispatch.id,
             runId: run.id,
             message: messageOf(error),
           });
+          terminalDelivery = delivery;
         }
       } else {
         try {
@@ -892,6 +956,13 @@ export class WorkerDaemon {
         status: result.exitCode === 0 ? 'succeeded' : 'failed',
         exitCode: result.exitCode,
       });
+      appendJournal(
+        result.exitCode === 0 ? 'succeeded' : 'failed',
+        result.exitCode,
+        result.summary ?? '',
+        filesChanged,
+        terminalDelivery,
+      );
       logEvent('info', 'run_finished', {
         dispatchId: dispatch.id,
         runId: run.id,

@@ -3,6 +3,15 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isLoopbackHost, type WorkerConfig } from './config.js';
+import type { JobJournal, JobJournalRecord } from './journal.js';
+
+/** Structural journal reader the history endpoints need (00011 AC10/AC11). */
+export interface WorkerUiJournalLike {
+  list?(limit?: number): JobJournalRecord[] | unknown[];
+  get?(runId: string): JobJournalRecord | null | unknown;
+  getByRunId?(runId: string): JobJournalRecord | null | unknown;
+  readAll?(): JobJournalRecord[] | unknown[];
+}
 
 export type WorkerUiLog = (
   level: 'info' | 'warn' | 'error',
@@ -18,6 +27,8 @@ export interface WorkerUiServerOptions {
   staticDir?: string;
   stylesPath?: string;
   getSnapshot?: () => unknown;
+  /** Local job journal for /api/history (00011 AC9–AC11); absent = empty. */
+  journal?: WorkerUiJournalLike | JobJournal | JobJournalRecord[] | null;
   log?: WorkerUiLog;
 }
 
@@ -78,10 +89,77 @@ export function createWorkerUiServer(options: WorkerUiServerOptions): Server {
   const staticDir = options.staticDir ?? DEFAULT_STATIC_DIR;
   const stylesPath = options.stylesPath ?? DEFAULT_STYLES_PATH;
   const token = options.token?.trim() ? options.token.trim() : null;
+  const journal = options.journal ?? null;
+
+  const historyLimit = (url: URL): number => {
+    const raw = url.searchParams.get('limit');
+    if (raw === null) {
+      return 50;
+    }
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed)) {
+      return 50;
+    }
+    return Math.min(200, Math.max(1, parsed));
+  };
+
+  const readHistory = (limit: number): unknown[] => {
+    if (!journal) {
+      return [];
+    }
+    try {
+      let records: unknown[] = [];
+      if (Array.isArray(journal)) {
+        records = [...journal].reverse().slice(0, limit);
+        return records;
+      }
+      const like = journal as WorkerUiJournalLike;
+      if (typeof like.list === 'function') {
+        const listed = like.list(limit);
+        records = Array.isArray(listed) ? listed : [];
+      } else if (typeof like.readAll === 'function') {
+        const all = like.readAll();
+        records = Array.isArray(all) ? [...all].reverse() : [];
+      }
+      return records.slice(0, limit);
+    } catch {
+      return [];
+    }
+  };
+
+  const readHistoryRecord = (runId: string): unknown | null => {
+    if (!journal || !runId) {
+      return null;
+    }
+    try {
+      if (Array.isArray(journal)) {
+        const found = [...journal]
+          .reverse()
+          .find((entry) => (entry as JobJournalRecord)?.runId === runId);
+        return found ?? null;
+      }
+      const like = journal as WorkerUiJournalLike;
+      if (typeof like.get === 'function') {
+        return like.get(runId) ?? null;
+      }
+      if (typeof like.getByRunId === 'function') {
+        return like.getByRunId(runId) ?? null;
+      }
+      const found = readHistory(200).find(
+        (entry) => (entry as JobJournalRecord)?.runId === runId,
+      );
+      return found ?? null;
+    } catch {
+      return null;
+    }
+  };
+
   return createServer((req, res) => {
     let pathname: string;
+    let parsedUrl: URL;
     try {
-      pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      pathname = parsedUrl.pathname;
     } catch {
       sendJson(res, 404, { error: 'not_found', message: 'Route not found' });
       return;
@@ -126,6 +204,29 @@ export function createWorkerUiServer(options: WorkerUiServerOptions): Server {
           jobs = [];
         }
         sendJson(res, 200, jobs);
+        return;
+      }
+      if (pathname === '/api/history') {
+        sendJson(res, 200, readHistory(historyLimit(parsedUrl)));
+        return;
+      }
+      if (pathname.startsWith('/api/history/')) {
+        const rawRunId = pathname.slice('/api/history/'.length).split('/')[0] ?? '';
+        let runId = rawRunId;
+        try {
+          runId = decodeURIComponent(rawRunId);
+        } catch {
+          runId = rawRunId;
+        }
+        const record = runId ? readHistoryRecord(runId) : null;
+        if (!record) {
+          sendJson(res, 404, {
+            error: 'not_found',
+            message: `No journal record for run ${runId || '(missing)'}`,
+          });
+          return;
+        }
+        sendJson(res, 200, record);
         return;
       }
       sendJson(res, 404, { error: 'not_found', message: 'Route not found' });

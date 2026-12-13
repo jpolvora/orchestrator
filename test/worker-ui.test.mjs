@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,7 @@ import {
 } from '../dist/worker/ui-server.js';
 import { WorkerDaemon } from '../dist/worker/loop.js';
 import { WorkerApiError } from '../dist/worker/client.js';
+import { FileJobJournal } from '../dist/worker/journal.js';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
@@ -728,5 +729,348 @@ test('running job appears in daemon status and GET /api/jobs (AC8)', async () =>
     await ui?.close();
     await daemon.stop();
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+// ---- 00011 task-3: journal (AC9), history/detail APIs (AC10), schedules (AC11) ----
+
+function journalRecord(i, over = {}) {
+  const startedAt = new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString();
+  const finishedAt = new Date(Date.UTC(2026, 0, 1, 0, 0, i) + 1500).toISOString();
+  return {
+    runId: `run-${i}`,
+    dispatchId: `dispatch-${i}`,
+    taskId: `task-${i}`,
+    taskTitle: `Title ${i}`,
+    projectId: 'proj-1',
+    projectName: 'Proj',
+    agentType: 'opencode',
+    status: 'succeeded',
+    exitCode: 0,
+    summary: `summary ${i}`,
+    filesChanged: ['src/a.ts'],
+    prompt: `prompt ${i}`,
+    logTail: `log ${i}`,
+    delivery: { branch: `orchestrator/dispatch-${i}`, pushed: true },
+    startedAt,
+    finishedAt,
+    durationMs: 1500,
+    ...over,
+  };
+}
+
+test('journal appends newest-first, caps fields, retains 200, skips corrupt lines (AC9)', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-journal-'));
+  try {
+    const journal = new FileJobJournal(dataDir);
+    assert.deepEqual(journal.list(), []);
+    assert.equal(journal.get('missing'), null);
+    for (let i = 1; i <= 201; i += 1) {
+      journal.append(journalRecord(i));
+    }
+    const all = journal.list(200);
+    assert.equal(all.length, 200);
+    assert.equal(all[0].runId, 'run-201');
+    assert.equal(all[199].runId, 'run-2', 'oldest record dropped by retention cap');
+    assert.equal(journal.get('run-1'), null);
+    assert.equal(journal.list().length, 50, 'default history limit is 50');
+    assert.equal(statSync(journal.filePath).mode & 0o777, 0o600);
+
+    journal.append(
+      journalRecord(999, { prompt: 'x'.repeat(300_000), logTail: 'y'.repeat(9_000) }),
+    );
+    const capped = journal.get('run-999');
+    assert.equal(capped.prompt.length, 256_000);
+    assert.equal(capped.logTail.length, 4_000);
+
+    const lines = readFileSync(journal.filePath, 'utf8').split('\n');
+    lines.splice(5, 0, '{corrupt');
+    writeFileSync(journal.filePath, lines.join('\n'));
+    const reread = new FileJobJournal(dataDir);
+    assert.equal(reread.list(200).length, 200, 'corrupt line skipped, valid records intact');
+    assert.equal(reread.get('run-999').runId, 'run-999');
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('history API is newest-first with limit; detail 404s unknown runs (AC10)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-journal-api-'));
+  const journal = new FileJobJournal(dataDir);
+  journal.append(journalRecord(1));
+  journal.append(journalRecord(2, { status: 'failed', exitCode: 3 }));
+  journal.append(journalRecord(3, { status: 'cancelled', exitCode: 1 }));
+  const { log } = logCapture();
+  const handle = await startWorkerUiServer({
+    host: '127.0.0.1',
+    port: await freePort(),
+    token: null,
+    log,
+    journal,
+    getSnapshot: () => ({ workerName: 'history-worker', activeJobs: [] }),
+  });
+  try {
+    assert.ok(handle, 'expected the UI server to listen');
+    const history = await (await fetch(`http://127.0.0.1:${handle.port}/api/history`)).json();
+    assert.deepEqual(history.map((r) => r.runId), ['run-3', 'run-2', 'run-1']);
+    const limited = await (
+      await fetch(`http://127.0.0.1:${handle.port}/api/history?limit=2`)
+    ).json();
+    assert.deepEqual(limited.map((r) => r.runId), ['run-3', 'run-2']);
+
+    const detailRes = await fetch(`http://127.0.0.1:${handle.port}/api/history/run-2`);
+    assert.equal(detailRes.status, 200);
+    const detail = await detailRes.json();
+    assert.equal(detail.status, 'failed');
+    assert.equal(detail.exitCode, 3);
+    assert.equal(detail.prompt, 'prompt 2');
+    assert.deepEqual(detail.filesChanged, ['src/a.ts']);
+    assert.equal(detail.delivery.branch, 'orchestrator/dispatch-2');
+    assert.equal(detail.delivery.pushed, true);
+
+    const missing = await fetch(`http://127.0.0.1:${handle.port}/api/history/run-nope`);
+    assert.equal(missing.status, 404);
+    const post = await fetch(`http://127.0.0.1:${handle.port}/api/history`, { method: 'POST' });
+    assert.equal(post.status, 404, 'history stays read-only');
+  } finally {
+    await handle?.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+function journalDaemonScenario(dataDir, { runner, projectOver = {} }) {
+  const task = {
+    id: 'task-1',
+    projectId: 'proj-1',
+    title: 'Journal job title',
+    specMarkdown: '# Journal spec body',
+  };
+  const dispatch = { id: 'dispatch-1', taskId: 'task-1', agentType: 'opencode', agentTemplate: null };
+  const run = { id: 'run-1', dispatchId: 'dispatch-1', taskId: 'task-1' };
+  const project = { id: 'proj-1', name: 'Proj One', repoUrl: 'https://example.invalid/repo.git', branch: 'main' };
+  let polls = 0;
+  const finishes = [];
+  const client = fakeDaemonClient({
+    async pollNext() {
+      polls += 1;
+      return polls === 1 ? { dispatch, task, project } : null;
+    },
+    async claimDispatch() {
+      return { dispatch, run, task, project };
+    },
+    async finishDispatch(_url, _key, _id, body) {
+      finishes.push(body);
+    },
+  });
+  const projects = {
+    async prepareProject() {
+      return { headSha: 'fake-head-sha' };
+    },
+    hasClone() {
+      return true;
+    },
+    async prepareRunWorktree(proj, runId) {
+      const workdir = join(dataDir, 'projects', proj.id, 'worktrees', runId);
+      mkdirSync(workdir, { recursive: true });
+      return { workdir, headSha: 'fake-head-sha' };
+    },
+    async captureFilesChanged() {
+      return ['src/changed.ts'];
+    },
+    async deliverWorktree() {
+      return { branch: 'orchestrator/dispatch-1', commitSha: 'abc123', pushed: true };
+    },
+    async removeWorktree(proj, runId) {
+      rmSync(join(dataDir, 'projects', proj.id, 'worktrees', runId), {
+        recursive: true,
+        force: true,
+      });
+    },
+    ...projectOver,
+  };
+  const daemon = new WorkerDaemon({
+    config: statusDaemonConfig(dataDir),
+    client,
+    runnerFactory: () => runner,
+    capabilityProbe: async () => true,
+    projectManager: projects,
+  });
+  return { daemon, finishes };
+}
+
+test('daemon journals a succeeded job with prompt, delivery and log tail (AC9)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-journal-job-'));
+  const runner = {
+    agentType: 'opencode',
+    async checkAvailable() {},
+    async run(_prompt, _workdir, onChunk) {
+      onChunk('hello log line\nsecond tail');
+      return { exitCode: 0, summary: 'did the thing', filesChanged: ['runner-lie.ts'] };
+    },
+  };
+  const { daemon, finishes } = journalDaemonScenario(dataDir, { runner });
+  try {
+    await daemon.start();
+    const journaled = await waitUntil(async () =>
+      new FileJobJournal(dataDir).list(10).length === 1,
+    );
+    assert.ok(journaled, 'expected one journal record after the job finished');
+    const [record] = new FileJobJournal(dataDir).list(10);
+    assert.equal(record.runId, 'run-1');
+    assert.equal(record.dispatchId, 'dispatch-1');
+    assert.equal(record.taskId, 'task-1');
+    assert.equal(record.taskTitle, 'Journal job title');
+    assert.equal(record.projectId, 'proj-1');
+    assert.equal(record.projectName, 'Proj One');
+    assert.equal(record.agentType, 'opencode');
+    assert.equal(record.status, 'succeeded');
+    assert.equal(record.exitCode, 0);
+    assert.equal(record.summary, 'did the thing');
+    assert.deepEqual(record.filesChanged, ['src/changed.ts']);
+    assert.equal(record.delivery.branch, 'orchestrator/dispatch-1');
+    assert.equal(record.delivery.pushed, true);
+    assert.match(record.prompt, /Journal job title/);
+    assert.match(record.prompt, /Journal spec body/);
+    assert.match(record.logTail, /hello log line/);
+    assert.match(record.logTail, /second tail/);
+    assert.ok(!Number.isNaN(Date.parse(record.startedAt)));
+    assert.ok(!Number.isNaN(Date.parse(record.finishedAt)));
+    assert.ok(record.durationMs >= 0);
+    assert.equal(finishes.length, 1);
+  } finally {
+    await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('daemon journals a git-preparation failure job (AC9)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-journal-gitfail-'));
+  const runner = {
+    agentType: 'opencode',
+    async checkAvailable() {},
+    async run() {
+      throw new Error('runner should not run after a preparation failure');
+    },
+  };
+  const { daemon } = journalDaemonScenario(dataDir, {
+    runner,
+    projectOver: {
+      async prepareRunWorktree() {
+        throw new Error('clone exploded');
+      },
+    },
+  });
+  try {
+    await daemon.start();
+    const journaled = await waitUntil(async () =>
+      new FileJobJournal(dataDir).list(10).length === 1,
+    );
+    assert.ok(journaled, 'expected a journal record for the preparation failure');
+    const [record] = new FileJobJournal(dataDir).list(10);
+    assert.equal(record.status, 'failed');
+    assert.equal(record.exitCode, 1);
+    assert.match(record.summary, /git preparation failed: clone exploded/);
+    assert.equal(record.delivery.branch, null);
+    assert.equal(record.delivery.pushed, false);
+    assert.match(record.prompt, /Journal spec body/);
+  } finally {
+    await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('daemon journals a cancelled job (AC9)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-journal-cancel-'));
+  const runner = {
+    agentType: 'opencode',
+    async checkAvailable() {},
+    async run(_prompt, _workdir, onChunk, signal) {
+      onChunk('partial output before cancel');
+      await new Promise((resolve) => {
+        if (signal.aborted) return resolve();
+        signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      return { exitCode: 1, summary: 'stopped early', filesChanged: [] };
+    },
+  };
+  const { daemon } = journalDaemonScenario(dataDir, { runner });
+  try {
+    await daemon.start();
+    const running = await waitUntil(async () => daemon.status().activeJobs.length === 1);
+    assert.ok(running, 'expected the job to be running');
+    const entry = daemon.activeJobs.get('dispatch-1');
+    assert.ok(entry, 'expected an active job entry');
+    entry.cancelled = true;
+    entry.controller.abort();
+    const journaled = await waitUntil(async () =>
+      new FileJobJournal(dataDir).list(10).length === 1,
+    );
+    assert.ok(journaled, 'expected a journal record for the cancelled job');
+    const [record] = new FileJobJournal(dataDir).list(10);
+    assert.equal(record.status, 'cancelled');
+    assert.match(record.logTail, /partial output before cancel/);
+  } finally {
+    await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('daemon journals a runner failure job (AC9)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-journal-runfail-'));
+  const runner = {
+    agentType: 'opencode',
+    async checkAvailable() {},
+    async run() {
+      throw new Error('agent exploded');
+    },
+  };
+  const { daemon, finishes } = journalDaemonScenario(dataDir, { runner });
+  try {
+    await daemon.start();
+    const journaled = await waitUntil(async () =>
+      new FileJobJournal(dataDir).list(10).length === 1,
+    );
+    assert.ok(journaled, 'expected a journal record for the runner failure');
+    const [record] = new FileJobJournal(dataDir).list(10);
+    assert.equal(record.status, 'failed');
+    assert.equal(record.exitCode, 1);
+    assert.match(record.summary, /agent runner failed: agent exploded/);
+    assert.equal(finishes.length, 1);
+  } finally {
+    await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('worker UI history, job detail and schedules views use journal and snapshot fields (AC10/AC11)', () => {
+  const appJs = readFileSync(join(repoRoot, 'web-worker', 'app.js'), 'utf8');
+  for (const key of [
+    '/api/history',
+    '/api/history/',
+    'record.prompt',
+    'record.summary',
+    'record.exitCode',
+    'record.filesChanged',
+    'record.delivery',
+    'record.logTail',
+    'record.startedAt',
+    'record.finishedAt',
+    'record.durationMs',
+    'record.agentType',
+    'encodeURIComponent(record.runId',
+    'Back to history',
+  ]) {
+    assert.ok(appJs.includes(key), `history/detail rendering must use ${key}`);
+  }
+  for (const key of [
+    'pollIntervalMs',
+    'heartbeatIntervalMs',
+    'slotsTotal',
+    'lastPollAt',
+    'lastHeartbeatAt',
+    '/api/history?limit=10',
+    'Recent job durations',
+  ]) {
+    assert.ok(appJs.includes(key), `schedules rendering must use ${key}`);
   }
 });

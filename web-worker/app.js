@@ -184,20 +184,139 @@
       '<div class="card"><p class="muted">' + escapeHtml(text) + '</p></div>';
   }
 
+  function normalizeRecords(body) {
+    if (Array.isArray(body)) return body;
+    if (body && Array.isArray(body.records)) return body.records;
+    if (body && Array.isArray(body.history)) return body.history;
+    if (body && Array.isArray(body.items)) return body.items;
+    return [];
+  }
+
+  function statusChipFor(status) {
+    var known = status === 'succeeded' || status === 'failed' || status === 'cancelled';
+    return chip(textOrDash(status), known ? status : 'pending');
+  }
+
+  function renderHistory(records) {
+    if (!records.length) {
+      app.innerHTML =
+        '<h1>History</h1>' +
+        '<div class="card"><p class="muted">No finished jobs to show yet.</p></div>';
+      return;
+    }
+    var cards = records.map(function (record) {
+      var title = record.taskTitle || record.title || record.runId || 'Untitled job';
+      var href = '#/history/' + encodeURIComponent(record.runId || '');
+      return '<div class="card">' +
+        '<div class="row"><strong><a href="' + escapeHtml(href) + '">' + escapeHtml(title) + '</a></strong> ' +
+        statusChipFor(record.status) + '</div>' +
+        field('Status', statusChipFor(record.status)) +
+        field('Agent type', textOrDash(record.agentType)) +
+        field('Task id', textOrDash(record.taskId)) +
+        field('Finished at', textOrDash(record.finishedAt)) +
+        field('Duration', escapeHtml(formatDuration(record.durationMs))) +
+        field('Run id', textOrDash(record.runId)) +
+        '</div>';
+    }).join('');
+    app.innerHTML = '<h1>History</h1>' + cards;
+  }
+
+  function renderHistoryDetail(record) {
+    var title = record.taskTitle || record.title || record.runId || 'Job detail';
+    var filesChanged = Array.isArray(record.filesChanged) && record.filesChanged.length
+      ? escapeHtml(record.filesChanged.join(', '))
+      : '<span class="muted">—</span>';
+    var deliveryBranch = record.delivery && record.delivery.branch
+      ? String(record.delivery.branch)
+      : '—';
+    var deliveryPushed = record.delivery && record.delivery.pushed ? 'Yes' : 'No';
+    var delivery = escapeHtml(deliveryBranch) +
+      ' <span class="muted">(pushed: ' + deliveryPushed + ')</span>';
+    var promptText = record.prompt ? escapeHtml(record.prompt) : '—';
+    var logText = record.logTail ? escapeHtml(record.logTail) : '—';
+    var projectText = record.projectName || record.projectId || '';
+    app.innerHTML =
+      '<h1>Job detail</h1>' +
+      '<p><a href="#/history">Back to history</a></p>' +
+      '<div class="card">' +
+      '<div class="row"><strong>' + escapeHtml(title) + '</strong> ' + statusChipFor(record.status) + '</div>' +
+      field('Status', statusChipFor(record.status)) +
+      field('Agent type', textOrDash(record.agentType)) +
+      field('Task id', textOrDash(record.taskId)) +
+      field('Project', projectText ? escapeHtml(projectText) : '—') +
+      field('Dispatch id', textOrDash(record.dispatchId)) +
+      field('Run id', textOrDash(record.runId)) +
+      field('Started at', textOrDash(record.startedAt)) +
+      field('Finished at', textOrDash(record.finishedAt)) +
+      field('Duration', escapeHtml(formatDuration(record.durationMs))) +
+      field('Exit code', escapeHtml(String(record.exitCode ?? '—'))) +
+      field('Result summary', textOrDash(record.summary)) +
+      field('Files changed', filesChanged) +
+      field('Delivery', delivery) +
+      (record.error ? field('Error', textOrDash(record.error)) : '') +
+      '</div>' +
+      '<div class="card"><h2>Prompt</h2><pre class="log-tail">' + promptText + '</pre></div>' +
+      '<div class="card"><h2>Log tail</h2><pre class="log-tail">' + logText + '</pre></div>';
+  }
+
+  function renderSchedules(snapshot, records) {
+    var durations = records.length
+      ? records.map(function (record) {
+          var label = record.taskTitle || record.title || record.runId || record.taskId || 'Job';
+          return '<div class="card">' +
+            '<div class="row"><strong>' + escapeHtml(label) + '</strong> ' + statusChipFor(record.status) + '</div>' +
+            field('Finished at', textOrDash(record.finishedAt)) +
+            field('Duration', escapeHtml(formatDuration(record.durationMs)) +
+              ' <span class="muted">(' + escapeHtml(String(record.durationMs ?? '—')) + ' ms)</span>') +
+            field('Run id', textOrDash(record.runId)) +
+            '</div>';
+        }).join('')
+      : '<div class="card"><p class="muted">No recent job durations.</p></div>';
+    app.innerHTML =
+      '<h1>Schedules</h1>' +
+      '<div class="card">' +
+      field('Poll interval', escapeHtml(formatDuration(snapshot.pollIntervalMs)) +
+        ' <span class="muted">(' + escapeHtml(String(snapshot.pollIntervalMs ?? '—')) + ' ms)</span>') +
+      field('Heartbeat interval', escapeHtml(formatDuration(snapshot.heartbeatIntervalMs)) +
+        ' <span class="muted">(' + escapeHtml(String(snapshot.heartbeatIntervalMs ?? '—')) + ' ms)</span>') +
+      field('Slot capacity', escapeHtml(String(snapshot.slotsTotal ?? '—')) + ' total (' +
+        escapeHtml(String(snapshot.slotsBusy ?? '—')) + ' busy, ' +
+        escapeHtml(String(snapshot.slotsAvailable ?? '—')) + ' available)') +
+      field('Last poll', textOrDash(snapshot.lastPollAt)) +
+      field('Last heartbeat', textOrDash(snapshot.lastHeartbeatAt)) +
+      '</div>' +
+      '<h2>Recent job durations</h2>' +
+      durations;
+  }
+
   function currentRoute() {
     var hash = window.location.hash || '#/';
     if (hash.indexOf('#/jobs') === 0) return 'jobs';
+    if (hash.indexOf('#/history/') === 0) return 'history-detail';
     if (hash.indexOf('#/history') === 0) return 'history';
     if (hash.indexOf('#/schedules') === 0) return 'schedules';
     if (hash.indexOf('#/config') === 0) return 'config';
     return 'overview';
   }
 
+  function currentRunId() {
+    var hash = window.location.hash || '';
+    var prefix = '#/history/';
+    if (hash.indexOf(prefix) !== 0) return '';
+    var rest = hash.slice(prefix.length).split('/')[0] || '';
+    try {
+      return decodeURIComponent(rest);
+    } catch {
+      return rest;
+    }
+  }
+
   function setActiveNav(route) {
+    var navName = route === 'history-detail' ? 'history' : route;
     Object.keys(navLinks).forEach(function (name) {
       var link = navLinks[name];
       if (!link) return;
-      if (name === route) {
+      if (name === navName) {
         link.setAttribute('aria-current', 'page');
       } else {
         link.removeAttribute('aria-current');
@@ -225,11 +344,57 @@
       return;
     }
     if (route === 'history') {
-      renderPlaceholder('History', 'No finished jobs to show yet.');
+      var historyBody = await loadJson('/api/history');
+      if (historyBody === null || currentRoute() !== 'history') return;
+      renderHistory(normalizeRecords(historyBody));
+      return;
+    }
+    if (route === 'history-detail') {
+      var runId = currentRunId();
+      try {
+        var detailResponse = await apiGet('/api/history/' + encodeURIComponent(runId));
+        if (currentRoute() !== 'history-detail') return;
+        if (detailResponse.status === 401) {
+          sessionStorage.removeItem(TOKEN_KEY);
+          renderMessage('Unauthorized — reload to enter the UI token.');
+          return;
+        }
+        if (detailResponse.status === 404) {
+          app.innerHTML =
+            '<h1>Job detail</h1>' +
+            '<p><a href="#/history">Back to history</a></p>' +
+            '<div class="card"><p class="muted">Job not found: no journal record for run ' +
+            escapeHtml(runId || '—') + '.</p></div>';
+          return;
+        }
+        if (!detailResponse.ok) {
+          renderMessage('Status unavailable (' + detailResponse.status + ').');
+          return;
+        }
+        var record = await detailResponse.json();
+        if (currentRoute() !== 'history-detail') return;
+        renderHistoryDetail(record);
+      } catch (error) {
+        if (currentRoute() === 'history-detail') {
+          renderMessage('Status unavailable.');
+        }
+      }
       return;
     }
     if (route === 'schedules') {
-      renderPlaceholder('Schedules', 'No schedule information to show yet.');
+      var schedulesSnapshot = await loadJson('/api/status');
+      if (schedulesSnapshot === null || currentRoute() !== 'schedules') return;
+      var recentRecords = [];
+      try {
+        var historyResponse = await apiGet('/api/history?limit=10');
+        if (historyResponse.ok) {
+          recentRecords = normalizeRecords(await historyResponse.json());
+        }
+      } catch (error) {
+        recentRecords = [];
+      }
+      if (currentRoute() !== 'schedules') return;
+      renderSchedules(schedulesSnapshot, recentRecords);
       return;
     }
     renderPlaceholder('Config', 'No configuration to show yet.');
