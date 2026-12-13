@@ -78,6 +78,15 @@ function toEarsCriterion(text) {
   return `The system shall ${cleanedAction}`;
 }
 
+// Spec 00105 AC5: retro invariant/consumer hints are optional arrays of
+// non-empty strings; anything else contributes no hint lines.
+function hintLines(value, label) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item) => typeof item === 'string' && item.trim() !== '')
+    .map((item) => `- ${label}: ${item.trim()}`);
+}
+
 function synthesizeCanonicalSpec(options) {
   const {
     id = null,
@@ -93,6 +102,8 @@ function synthesizeCanonicalSpec(options) {
     specDate = new Date().toISOString().slice(0, 10),
     description = '',
     acceptanceCriteria = [],
+    invariantsTouched = [],
+    knownConsumers = [],
     isTracker = false
   } = options;
 
@@ -102,6 +113,29 @@ function synthesizeCanonicalSpec(options) {
 
   const priorWorkSweep = isTracker
     ? `\n### Prior Work Sweep\n\nReviewed existing workspace implementations and tracker references prior to specification formulation.\n`
+    : '';
+
+  // Spec 00105 AC1: imported specs scaffold the Invariants & Edge Cases
+  // section with a prompt per topic. The scaffold sentinel lets authoring
+  // validation flag a section that still holds only untouched prompts
+  // (CR-002) instead of treating the prompt wording as filled facts.
+  // Spec 00105 AC5: retro hints lift verbatim into the section, after the
+  // per-topic prompts, so hint-free imports keep the AC1 template unchanged.
+  const retroHintLines = [
+    ...hintLines(invariantsTouched, 'Invariants touched (retro hint)'),
+    ...hintLines(knownConsumers, 'Known consumers (retro hint)')
+  ];
+  const invariantsSection = isTracker
+    ? `
+## Invariants & Edge Cases
+
+<!-- sdw-spec-import-scaffold: replace each prompt below with filled facts, or state n/a because <reason> -->
+- Producers: name every known producer of each touched field, symbol, or state file (including other skills), or state \`n/a because ...\` when none applies.
+- Consumers: name every known consumer of each touched field, symbol, or state file (including other skills), or state \`n/a because ...\` when none applies.
+- Ordering keys: name the ordering keys selection logic depends on (timestamps, mtimes, sequence fields) and how ties or stale values are handled, or state \`n/a because ...\`.
+- Legacy data: describe legacy on-disk data written before this change and how it is read or handled, or state \`n/a because ...\`.
+- Multi-attempt and failure-after-success sequences: describe multi-attempt sequences, failure after success/completion, and read-only inputs, or state \`n/a because ...\`.
+${retroHintLines.length > 0 ? retroHintLines.join('\n') + '\n' : ''}`
     : '';
 
   // Spec 00051 AC2: an imported specification names its source item in Notes.
@@ -142,7 +176,7 @@ ${priorWorkSweep}
 ## Acceptance Criteria
 
 ${acLines}
-
+${invariantsSection}
 ## Notes
 
 ${importNote}- All helper scripts and tooling anchors must use Node.js CommonJS (.cjs) using standard library modules only.
@@ -413,18 +447,24 @@ async function importRemoteSpec(options = {}) {
     throw new Error(`SCM Import Failed: Provider returned empty or invalid data for item #${itemId}.`);
   }
 
-  // Check if a spec already exists for this remote work item (AC17)
+  // Check if a spec already exists for this remote work item (AC17).
+  // Only frontmatter counts, and only when its source matches this provider:
+  // local specs carry sequential string ids (e.g. id: "47" on a 00047-... file)
+  // that must not collide with tracker item numbers from the provider.
   const existingFiles = fs.readdirSync(specsDir).filter(f => f.endsWith('.md') && f !== 'index.specs.md');
   for (const f of existingFiles) {
     const fullPath = path.join(specsDir, f);
     const content = fs.readFileSync(fullPath, 'utf8');
-    const fmMatch = content.match(/id:\s*(["']?[^"'\r\n]+["']?)/);
-    if (fmMatch) {
-      const existingId = fmMatch[1].replace(/['"]/g, '').trim();
-      if (existingId === String(item.id)) {
-        if (!options.force) {
-          throw new Error(`Specification for remote work item #${item.id} already exists on disk (${f}). Overwrite rejected without --force.`);
-        }
+    const fmMatch = content.match(/^---\s*\n([\s\S]*?)\n---/);
+    if (!fmMatch) continue;
+    const idMatch = fmMatch[1].match(/^id:\s*(["']?[^"'\r\n]+["']?)\s*$/m);
+    const sourceMatch = fmMatch[1].match(/^source:\s*(\S+)\s*$/m);
+    if (!idMatch) continue;
+    const existingId = idMatch[1].replace(/['"]/g, '').trim();
+    const existingSource = sourceMatch ? sourceMatch[1].replace(/['"]/g, '').trim() : null;
+    if (existingId === String(item.id) && existingSource === providerName) {
+      if (!options.force) {
+        throw new Error(`Specification for remote work item #${item.id} already exists on disk (${f}). Overwrite rejected without --force.`);
       }
     }
   }
@@ -438,6 +478,17 @@ async function importRemoteSpec(options = {}) {
     ? item.acceptanceCriteria
     : [`The system shall deliver requirements for remote work item #${item.id}: ${item.title}`];
 
+  // Spec 00105 AC5: lift retro hints from the retro candidate, the fetched
+  // work item, or explicit import options, whichever source carries them.
+  const dedupeHints = (...sources) => [...new Set(
+    sources.flatMap((value) => (Array.isArray(value) ? value : []))
+      .filter((entry) => typeof entry === 'string' && entry.trim() !== '')
+      .map((entry) => entry.trim())
+  )];
+  const candidateHints = (options.candidate && typeof options.candidate === 'object') ? options.candidate : {};
+  const invariantsTouched = dedupeHints(candidateHints.invariantsTouched, item.invariantsTouched, options.invariantsTouched);
+  const knownConsumers = dedupeHints(candidateHints.knownConsumers, item.knownConsumers, options.knownConsumers);
+
   const specContent = synthesizeCanonicalSpec({
     id: String(item.id),
     slug,
@@ -450,6 +501,8 @@ async function importRemoteSpec(options = {}) {
     sourceUrl: item.url || null,
     description: item.description || `Imported remote item #${item.id} from ${item.source}.`,
     acceptanceCriteria,
+    invariantsTouched,
+    knownConsumers,
     isTracker: true
   });
 

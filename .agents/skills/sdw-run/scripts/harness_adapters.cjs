@@ -6,7 +6,7 @@ const os = require('os');
 const sandbox = require('./sandbox.cjs');
 
 const VALID_ADAPTERS = ['auto', 'antigravity', 'claude-code', 'opencode', 'cursor', 'generic', 'dsh'];
-const VALID_EFFORTS = ['low', 'medium', 'high'];
+const VALID_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'default'];
 
 // Single sandbox-root flag shared by every follow-up command emitter
 // (sdw_run, score_evaluator, review_evaluator). Emits --root only when

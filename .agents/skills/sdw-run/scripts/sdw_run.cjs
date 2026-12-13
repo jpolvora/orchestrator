@@ -90,9 +90,11 @@ function parseArgs(args) {
   const result = {
     subcommand: null,
     specPath: null,
+    spec: null,
     specPaths: [],
     dryRun: false,
     runId: null,
+    runIds: [],
     root: null,
     minScore: undefined,
     skipReview: false,
@@ -107,6 +109,7 @@ function parseArgs(args) {
     json: false,
     latest: false,
     unattended: false,
+    interactive: false,
     skipSecurity: false,
     sandbox: false,
     noWorktrees: false,
@@ -123,15 +126,26 @@ function parseArgs(args) {
     skillsRoot: null,
     implementationMode: null,
     refineMode: false,
-    newRun: false
+    newRun: false,
+    ackPrepare: undefined,
+    harnessReload: null
   };
 
   const positional = [];
+  const addRunId = (value) => {
+    const id = String(value || '').trim();
+    if (!id) return;
+    result.runIds.push(id);
+    result.runId = id;
+  };
+  const addRunIds = (value) => {
+    for (const id of String(value || '').split(',')) addRunId(id);
+  };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--json') result.json = true;
-    else if (arg === '--unattended') result.unattended = true;
-    else if (arg === '--interactive') result.unattended = false;
+    else if (arg === '--unattended') { result.unattended = true; result.interactive = false; }
+    else if (arg === '--interactive') { result.unattended = false; result.interactive = true; }
     else if (arg === '--skip-security') result.skipSecurity = true;
     else if (arg === '--no-worktrees') result.noWorktrees = true;
     else if (arg === '--worktrees') result.worktrees = true;
@@ -157,8 +171,10 @@ function parseArgs(args) {
     else if (arg.startsWith('--root=')) result.root = arg.slice(7);
     else if (arg === '--skills-root') result.skillsRoot = args[++i];
     else if (arg.startsWith('--skills-root=')) result.skillsRoot = arg.slice(14);
-    else if (arg === '--run-id') result.runId = args[++i];
-    else if (arg.startsWith('--run-id=')) result.runId = arg.slice(9);
+    else if (arg === '--run-ids') addRunIds(args[++i]);
+    else if (arg.startsWith('--run-ids=')) addRunIds(arg.slice(10));
+    else if (arg === '--run-id') addRunId(args[++i]);
+    else if (arg.startsWith('--run-id=')) addRunId(arg.slice(9));
     else if (arg === '--task' || arg === '--task-id') result.taskId = args[++i];
     else if (arg.startsWith('--task=')) result.taskId = arg.slice(7);
     else if (arg.startsWith('--task-id=')) result.taskId = arg.slice(10);
@@ -176,6 +192,12 @@ function parseArgs(args) {
     else if (arg.startsWith('--review-max-iterations=')) result.reviewMaxIterations = parseInt(arg.slice(24), 10);
     else if (arg === '--reason') result.reason = args[++i];
     else if (arg.startsWith('--reason=')) result.reason = arg.slice(9);
+    else if (arg === '--ack-prepare') result.ackPrepare = args[++i] || '';
+    else if (arg.startsWith('--ack-prepare=')) result.ackPrepare = arg.slice(14);
+    else if (arg === '--harness-reload') result.harnessReload = args[++i];
+    else if (arg.startsWith('--harness-reload=')) result.harnessReload = arg.slice(17);
+    else if (arg === '--spec') result.spec = args[++i];
+    else if (arg.startsWith('--spec=')) result.spec = arg.slice(7);
     else if (arg === '--step') result.step = parseInt(args[++i], 10);
     else if (arg.startsWith('--step=')) result.step = parseInt(arg.slice(7), 10);
     else if (arg === '--min-score') result.minScore = parseInt(args[++i], 10);
@@ -189,7 +211,8 @@ function parseArgs(args) {
     'task abandon': 'task-abandon',
     'score submit': 'score-submit',
     'review submit': 'review-submit',
-    'review fix-finish': 'review-fix-finish'
+    'review fix-finish': 'review-fix-finish',
+    'dag preview': 'dag-preview'
   };
   const combinedMatch = COMBINED[positional.slice(0, 2).join(' ')];
   if (combinedMatch) {
@@ -197,17 +220,19 @@ function parseArgs(args) {
     const rest = positional.slice(2);
     result.specPaths = [];
     result.specPath = null;
-    if (!result.taskId && rest[0]) result.taskId = rest[0];
+    if (combinedMatch !== 'dag-preview' && !result.taskId && rest[0]) result.taskId = rest[0];
+    if (combinedMatch === 'dag-preview') result.specPath = result.spec || rest[0] || null;
     if (combinedMatch === 'task-finish' && !result.evidencePath && rest[1]) result.evidencePath = rest[1];
     if (combinedMatch === 'task-abandon' && !result.reason && rest[1]) result.reason = rest[1];
     if (combinedMatch === 'review-submit' && !result.reportPath && rest[0]) result.reportPath = rest[0];
     if (combinedMatch === 'review-fix-finish' && !result.evidencePath && rest[0]) result.evidencePath = rest[0];
-  } else if (['task-finish', 'task-next', 'task-abandon', 'score-submit', 'review-submit', 'review-fix-finish'].includes(positional[0])) {
+  } else if (['task-finish', 'task-next', 'task-abandon', 'score-submit', 'review-submit', 'review-fix-finish', 'dag-preview'].includes(positional[0])) {
     result.subcommand = positional[0];
     const rest = positional.slice(1);
     result.specPaths = [];
     result.specPath = null;
-    if (!result.taskId && rest[0]) result.taskId = rest[0];
+    if (result.subcommand === 'dag-preview') result.specPath = result.spec || rest[0] || null;
+    else if (!result.taskId && rest[0]) result.taskId = rest[0];
     if (result.subcommand === 'task-finish' && !result.evidencePath && rest[1]) result.evidencePath = rest[1];
     if (result.subcommand === 'task-abandon' && !result.reason && rest[1]) result.reason = rest[1];
     if (result.subcommand === 'review-submit' && !result.reportPath && rest[0]) result.reportPath = rest[0];
@@ -219,6 +244,16 @@ function parseArgs(args) {
   }
 
   return result;
+}
+
+// --ack-prepare is optional; when present it must carry a non-empty note
+// (spec 00100 AC1). Absent (undefined/null) forwards nothing at Step 8.
+function ackPrepareError(options) {
+  if (!options || options.ackPrepare === undefined || options.ackPrepare === null) return null;
+  if (typeof options.ackPrepare !== 'string' || !options.ackPrepare.trim()) {
+    return '--ack-prepare requires a non-empty note value (missing or empty note)';
+  }
+  return null;
 }
 
 function getBaseCommit(projectRoot) {
@@ -542,6 +577,36 @@ function isAutonomousDelivery(config) {
   return automation.autoShip === true && automation.autoMerge === true;
 }
 
+// Spec 00120 (issue #171, RETRO-102): a run whose steps all resolved can
+// still have undelivered Step 8 work. Producers record the pending facts at
+// top level and in steps[8].output (sdw-run Step 8 re-applies prPayload at
+// top level after updateStepState; sdw-ship-pr writes both in one save):
+// shipStatus review_pending/awaiting_merge, or a merge recorded ok:false
+// (attempted/refused or accepted but never observed MERGED; the shape
+// sdw-batch awaiting-merge reconciliation also reads via state.merge.ok).
+// merge.ok === null with requested true is a merge that never applied
+// (review convergence disabled, no pull request, SCM provider disabled,
+// dry-run, or delivery never reached the merge step): producers re-record
+// that exact shape on every re-drive, so treating it as pending would
+// re-drive Step 8 forever. ok therefore decides, not requested/attempted.
+// Legacy records predating both markers carry no proven pending delivery.
+// Mirror divergence: an observed merge (shipStatus delivered and
+// merge.ok === true in either mirror) settles the run before the ok:false
+// check. A direct sdw-ship-pr invocation predating top-level merge
+// mirroring wrote the observed merge only to steps[8].output.merge, leaving
+// top-level merge.ok stale false; re-driving would attack an already-merged
+// PR. An explicit review_pending/awaiting_merge shipStatus in either mirror
+// still re-drives: that marker, not the merge record, is the pending fact.
+function hasPendingShipDelivery(state) {
+  if (!state || typeof state !== 'object') return false;
+  const sources = [state, state.steps && state.steps[8] && state.steps[8].output]
+    .filter((source) => source && typeof source === 'object');
+  if (sources.some((source) => source.shipStatus === 'review_pending' || source.shipStatus === 'awaiting_merge')) return true;
+  if (sources.some((source) => source.shipStatus === 'delivered'
+    && source.merge && typeof source.merge === 'object' && source.merge.ok === true)) return false;
+  return sources.some((source) => source.merge && typeof source.merge === 'object' && source.merge.ok === false);
+}
+
 // Spec 00071 AC4: fail closed. When any delivery gate fails, the orchestrator
 // must not attempt ship or merge and must record which gate blocked delivery
 // in the run state (state.blockedGate), a field the parent can read back.
@@ -838,7 +903,7 @@ function loadProjectConfig(targetRoot, options = {}) {
     config = {
       specsDir: path.join(root, '.sdw', 'specs').replace(/\\/g, '/'),
       enableTestingFeatures: false,
-      scoreMin: 8,
+      scoreMin: 9,
       scmCodeReviewEnabled: false,
       pushDelivery: false,
       stateDir: path.join(root, '.sdw', 'state').replace(/\\/g, '/'),
@@ -986,7 +1051,7 @@ function printRunDryRunPlan(context) {
     '8 pr_preparation'
   ];
   const settings = {
-    scoreMin: config.scoreMin !== undefined ? config.scoreMin : 8,
+    scoreMin: config.scoreMin !== undefined ? config.scoreMin : 9,
     pushDelivery: Boolean(config.pushDelivery),
     scmProvider: config.scmProvider || 'none',
     useFeatureBranches: Boolean(config.useFeatureBranches),
@@ -1036,12 +1101,20 @@ function printRunDryRunPlan(context) {
  * refusal names the bucket rule or the declaration the specification must add.
  */
 function refuseDagPlan(targetRoot, state, plan, options) {
+  const isCapRefusal = plan.reason === 'cap-exceeded';
   const detail = plan.reason === 'missing-target-file'
     ? `fallback rule "${plan.fallbackRule}" names files the repository lacks: ${plan.missingFiles.join(', ')}`
     : `the specification names no implementation file and declares no new file; ${plan.declaration}`;
-  const message = `DAG plan refused (${plan.reason}): ${detail}.`;
+  const message = isCapRefusal
+    ? (plan.error || `split-required tasks-needed=${plan.tasksNeeded} cap=5`)
+    : `DAG plan refused (${plan.reason}): ${detail}.`;
   console.error(`[Step 3: DAG Generation] ${message}`);
-  let next = stateManager.updateStepState(targetRoot, state.runId, 3, 'failed', { refused: plan.reason, error: message });
+  if (isCapRefusal) {
+    for (const entry of plan.splitProposal || []) {
+      console.error(`[Step 3: DAG Generation] splitProposal: ${entry.slug} acIds=${(entry.acIds || []).join(',')} files=${(entry.targetFiles || []).join(',')}`);
+    }
+  }
+  let next = stateManager.updateStepState(targetRoot, state.runId, 3, 'failed', { ...plan, refused: plan.reason, error: message, tasks: plan.tasks || [] });
   next.status = 'failed';
   stateManager.saveRunState(targetRoot, next);
   options._runResult = { runId: state.runId, status: 'failed', error: message };
@@ -1049,6 +1122,19 @@ function refuseDagPlan(targetRoot, state, plan, options) {
 }
 
 function cmdRun(options) {
+  const ackError = ackPrepareError(options);
+  if (ackError) {
+    console.error(`[sdw-run] Error: ${ackError}`);
+    options._runResult = { error: ackError };
+    return 1;
+  }
+  // Spec 00113 AC3: sdw-batch hands the reload record over as a JSON CLI
+  // argument (fresh delegations) or an object (programmatic callers).
+  let harnessReload = options.harnessReload || null;
+  if (typeof harnessReload === 'string') {
+    try { harnessReload = JSON.parse(harnessReload); } catch (e) { harnessReload = null; }
+  }
+  if (!harnessReload || typeof harnessReload !== 'object' || Array.isArray(harnessReload)) harnessReload = null;
   let targetRoot = options.root ? path.resolve(options.root) : process.cwd();
   const sourceRoot = targetRoot;
   let sandboxMeta = null;
@@ -1088,7 +1174,7 @@ function cmdRun(options) {
   const resolveOptions = (detectedSkillsRoot && !options.skillsRoot)
     ? { ...options, skillsRoot: detectedSkillsRoot }
     : options;
-  const effectiveMinScore = options.minScore !== undefined ? options.minScore : (config.scoreMin !== undefined ? config.scoreMin : 8);
+  const effectiveMinScore = options.minScore !== undefined ? options.minScore : (config.scoreMin !== undefined ? config.scoreMin : 9);
 
   const resolvedSpec = resolveSpecPath(options.specPath, targetRoot, config);
   if (!resolvedSpec || !fs.existsSync(resolvedSpec)) {
@@ -1483,6 +1569,13 @@ function cmdRun(options) {
     state = stateManager.saveRunState(targetRoot, state);
   }
 
+  // Spec 00113 AC3: a delegated reload record rides in run state verbatim;
+  // a resume without the record preserves the one already stored.
+  if (harnessReload && JSON.stringify(state.harnessReload || null) !== JSON.stringify(harnessReload)) {
+    state.harnessReload = harnessReload;
+    state = stateManager.saveRunState(targetRoot, state);
+  }
+
   console.log(`[sdw-run] Run "${state.runId}" active at step ${startStep}/8.`);
   console.log(`[sdw-run] State file: ${stateManager.getStateFilePath(targetRoot, state.runId)}`);
 
@@ -1553,7 +1646,8 @@ function cmdRun(options) {
       runId: state.runId,
       grillingResult,
       effectiveSpecContent,
-      artifactsDir: state.artifactsDir
+      artifactsDir: state.artifactsDir,
+      harnessReload: state.harnessReload || harnessReload
     });
     state = stateManager.updateStepState(targetRoot, state.runId, 2, 'completed', refinementOutput, null, { artifact: step2Artifact });
   }
@@ -1636,7 +1730,9 @@ function cmdRun(options) {
       return 1;
     }
 
-    if (useWorktrees && (dagPlan.tasks.length <= 1 || (dagPlan.complexity && !dagPlan.complexity.isComplex))) {
+    const planLevel = dagPlan.complexity && (typeof dagPlan.complexity === 'string' ? dagPlan.complexity : dagPlan.complexity.level);
+    const planUnitCount = new Set((Array.isArray(dagPlan.tasks) ? dagPlan.tasks : []).map((t) => String(t.id).replace(/-(test|impl)$/, ''))).size;
+    if (useWorktrees && (planUnitCount <= 1 || planLevel === 'low' || planLevel === 'simple')) {
       state.worktreeSkipReason = 'single low-complexity task';
       useWorktrees = false;
       state = stateManager.saveRunState(targetRoot, state);
@@ -1807,8 +1903,33 @@ function cmdRun(options) {
 
         const evidenceData = evValidation.data;
 
-        // Verify changes exist (AC14, AC15)
-        const hasChanges = implementationRunner.checkTaskChanges(
+        // Verify changes exist (AC14, AC15); spec 00123 noChange evidence
+        // was already validated (reason, named passing test, explicit
+        // "success" status) and needs no listed edits, but the tree is
+        // corroborated below. The status is re-checked here so this path
+        // never relies on the validator alone.
+        const commandNoChange = evidenceData.noChange === true
+          && String(evidenceData.status || '').trim().toLowerCase() === 'success'
+          && Array.isArray(evidenceData.filesChanged)
+          && evidenceData.filesChanged.length === 0;
+
+        // Corroborate the empty claim against the tree (spec 00123 review),
+        // mirroring `task finish`: reject when tracked changes were made
+        // since the command baseline so the edits are never accepted
+        // unattributed or orphaned in the task worktree.
+        if (commandNoChange) {
+          const unattributedChanges = useWorktrees && wtInfo
+            ? implementationRunner.hasWorktreeChanges(wtInfo.worktreeAbs, targetRoot)
+            : implementationRunner.hasNewTrackedChanges(targetRoot, commandBaseline);
+          if (unattributedChanges) {
+            const errMsg = `Task ${task.id} claims no change but the ${useWorktrees && wtInfo ? 'task working tree' : 'primary working tree'} contains tracked changes made since dispatch; refusing the no-change completion.`;
+            console.error(`[Step 4: Implementation] ${errMsg}`);
+            state = stateManager.updateStepState(targetRoot, state.runId, 4, 'failed', { error: errMsg, task: task.id });
+            return 1;
+          }
+        }
+
+        const hasChanges = commandNoChange || implementationRunner.checkTaskChanges(
           targetRoot,
           wtInfo ? wtInfo.worktreeAbs : null,
           useWorktrees,
@@ -1826,7 +1947,7 @@ function cmdRun(options) {
         }
 
         let commitSha = null;
-        if (useWorktrees && wtInfo) {
+        if (useWorktrees && wtInfo && !commandNoChange) {
           try {
             const intRes = implementationRunner.integrateTaskWorktree({
               targetRoot,
@@ -1851,12 +1972,31 @@ function cmdRun(options) {
             return 1;
           }
         } else {
+          // Spec 00123 (CR-002): a no-change completion skips integration, so
+          // its worktree and branch are cleaned up (or recorded for pruning)
+          // instead of leaking until the run ends.
+          if (useWorktrees && wtInfo && commandNoChange) {
+            const cleaned = cleanupNoChangeTaskWorktree(targetRoot, {
+              worktreeRel: wtInfo.worktreeRel,
+              branches: [wtInfo.branch]
+            });
+            state.worktrees = state.worktrees || [];
+            state.worktrees.push({
+              taskId: task.id,
+              path: wtInfo.worktreeRel,
+              branch: wtInfo.branch,
+              status: cleaned.pruneRequired ? 'prune_required_no_change' : 'removed_no_change',
+              branchesDeleted: cleaned.branchesDeleted,
+              branchesRemaining: cleaned.branchesRemaining,
+              noChange: true
+            });
+          }
           commitSha = getBaseCommit(targetRoot);
         }
 
         const taskRole = task.role || (task.id.endsWith('-impl') ? 'implementation' : (task.id.endsWith('-test') ? 'test_author' : undefined));
         let checkpointTag = null;
-        if (taskRole === 'test_author' && !options.noTaskCheckpoint && !state.refineMode) {
+        if (taskRole === 'test_author' && !options.noTaskCheckpoint && !state.refineMode && !commandNoChange) {
           try {
             const checkpoint = checkpointTask(targetRoot, {
               specSlug,
@@ -1887,6 +2027,7 @@ function cmdRun(options) {
           checkpointTag,
           filesChanged: evidenceData.filesChanged,
           acIds: evidenceData.acIds,
+          ...(commandNoChange ? { noChange: true, noChangeReason: evidenceData.noChangeReason } : {}),
           completedAt: new Date().toISOString()
         };
         completedTaskIds.add(task.id);
@@ -1964,6 +2105,14 @@ function cmdRun(options) {
     });
     const scoringTouchedFiles = scoreEvaluator.getTouchedFiles(state.baseCommit, targetRoot);
 
+    // Spec 00119 round 3 (CR-002): judgeUncappedDiffPath is advertised only
+    // for the uncapped artifact written by THIS Step 5 capture. A fresh
+    // non-truncated capture clears both variables (and deletes any stale
+    // artifact from an earlier iteration); a verdict reused from a prior
+    // capture keeps that capture's recorded path in the scored output.
+    let uncappedDiffRel = null;
+    let uncappedCapturedThisRun = false;
+
     const failClosedScoring = (message, judgeMeta, extra = {}) => {
       const failedReport = {
         score: 0,
@@ -1990,6 +2139,7 @@ function cmdRun(options) {
           diffTruncated: judgeMeta ? Boolean(judgeMeta.diffTruncated) : false
         },
         feedback: `Conformance scoring failed closed: ${message}`,
+        ...(uncappedDiffRel ? { judgeUncappedDiffPath: uncappedDiffRel } : {}),
         ...extra
       };
       const failedArtifact = artifactWriter.writeStep5Artifact({
@@ -2098,6 +2248,23 @@ function cmdRun(options) {
       fs.mkdirSync(judgePaths.dir, { recursive: true });
       fs.writeFileSync(judgePaths.promptFileAbs, judgeBundle.prompt, 'utf8');
       fs.writeFileSync(judgePaths.diffFileAbs, judgeDiff.text || '', 'utf8');
+      // Spec 00119 round 2: the capped judge diff above can never be the
+      // carve source for split-judge subsets. When truncated, freeze the
+      // full uncapped diff beside it at Step 5 capture time so subset
+      // diffs are carved from this artifact instead of a later
+      // regeneration that could drift with HEAD or the worktree.
+      uncappedCapturedThisRun = true;
+      if (judgeBundle.diffTruncated && typeof scoreEvaluator.collectUncappedDiff === 'function') {
+        const uncappedDiff = scoreEvaluator.collectUncappedDiff(targetRoot, state.baseCommit);
+        fs.writeFileSync(judgePaths.uncappedDiffFileAbs, uncappedDiff.text || '', 'utf8');
+        uncappedDiffRel = judgePaths.uncappedDiffFileRel;
+      } else {
+        // Non-truncated capture: no uncapped artifact belongs to this
+        // iteration, so remove any stale artifact an earlier truncated
+        // iteration left in this run directory and advertise none.
+        fs.rmSync(judgePaths.uncappedDiffFileAbs, { force: true });
+        uncappedDiffRel = null;
+      }
       fs.writeFileSync(judgePaths.criteriaFileAbs, judgeBundle.criteriaText, 'utf8');
 
       judgeMeta = {
@@ -2164,6 +2331,7 @@ function cmdRun(options) {
           dispatchedAt: continuingSubagentWait ? priorScoring.dispatchedAt : new Date().toISOString(),
           judgePromptPath: judgePaths.promptFileRel,
           judgeVerdictPath: judgePaths.verdictFileRel,
+          ...(uncappedDiffRel ? { judgeUncappedDiffPath: uncappedDiffRel } : {}),
           judgeAcIds: specAcs.map(ac => ac.id),
           judgeResolution: isSubagent ? 'subagent' : 'host',
           judgeTimedOut: false,
@@ -2185,6 +2353,7 @@ function cmdRun(options) {
           console.log(`Judge context is fenced to the acceptance criteria and the generated diff only (${judgeBundle.diffBytes} bytes${judgeBundle.diffTruncated ? ', truncated' : ''}).`);
           console.log(`  Prompt:  ${judgePaths.promptFileRel}`);
           console.log(`  Verdict: ${judgePaths.verdictFileRel}`);
+          if (uncappedDiffRel) console.log(`  Uncapped diff (split-judge carve source, never the capped diff above): ${uncappedDiffRel}`);
           console.log(`\nJudge each criterion against the diff, write the verdict JSON, then submit it with:`);
           console.log(`  node "${runCommandPath()}" score submit --run-id ${state.runId} --verdict <verdictFile>${followUpRootFlag(targetRoot)}`);
         }
@@ -2194,6 +2363,7 @@ function cmdRun(options) {
           currentStep: 5,
           judgePromptPath: judgePaths.promptFileRel,
           judgeVerdictPath: judgePaths.verdictFileRel,
+          ...(uncappedDiffRel ? { judgeUncappedDiffPath: uncappedDiffRel } : {}),
           envelope: envelope || undefined
         };
         return 5;
@@ -2237,6 +2407,9 @@ function cmdRun(options) {
       judgeResolution,
       judgePromptPath: judgePaths.promptFileRel,
       judgeVerdictPath: judgePaths.verdictFileRel,
+      ...(uncappedCapturedThisRun
+        ? (uncappedDiffRel ? { judgeUncappedDiffPath: uncappedDiffRel } : {})
+        : (priorScoring && priorScoring.judgeUncappedDiffPath ? { judgeUncappedDiffPath: priorScoring.judgeUncappedDiffPath } : {})),
       judgeAcIds: judgeCriteria.map(ac => ac.id),
       judgedAt: new Date().toISOString()
     };
@@ -2804,10 +2977,20 @@ function cmdRun(options) {
   const hasShipPr = fs.existsSync(shipPrScript);
 
   const refineSkipShip = refineMode && state.deliveryCommitCreated === false;
+  // Spec 00120 (issue #171): resume on a completed review_pending /
+  // awaiting_merge (or requested-but-unobserved merge) run re-drives Step 8
+  // instead of declaring workflow-completed; delivered+observed-merge and
+  // legacy no-marker runs keep the exact no-op fallback.
+  const pendingShipDelivery = hasPendingShipDelivery(state);
+  const redriveStep8 = pendingShipDelivery && !refineSkipShip
+    && (state.steps[8].status === 'completed' || state.steps[8].status === 'skipped');
   if (refineSkipShip && state.steps[8].status !== 'completed' && state.steps[8].status !== 'skipped') {
     console.log('[Step 8: PR Preparation] Second pass produced no new commit; nothing to ship.');
     state = stateManager.updateStepState(targetRoot, state.runId, 8, 'skipped', { reason: 'second pass produced no code to ship' });
-  } else if (startStep <= 8 && state.steps[8].status !== 'completed' && !options.skipPr) {
+  } else if (startStep <= 8 && (state.steps[8].status !== 'completed' || redriveStep8) && !options.skipPr) {
+    if (redriveStep8) {
+      console.log(`[sdw-run Step 8] Re-driving ship convergence/merge for pending delivery (shipStatus: ${state.shipStatus || (state.steps[8].output && state.steps[8].output.shipStatus) || 'pending'}).`);
+    }
     state = stateManager.updateStepState(targetRoot, state.runId, 8, 'in_progress');
 
     // If sdw-ship-pr is available and no unit-test fixer hooks are passed, delegate pre-PR gates to sdw-ship-pr as single owner
@@ -3021,9 +3204,11 @@ function cmdRun(options) {
         // false), ship, converge, and merge ride in this same invocation.
         // Otherwise the flags below are exactly the legacy behavior (no merge).
         const autonomous = isAutonomousDelivery(config);
-        const wantPush = Boolean(options.push || config.pushDelivery || autonomous);
-        const wantPoll = Boolean(pollPr || autonomous);
-        const wantMerge = Boolean(autonomous);
+        // Spec 00120: a pending-delivery re-drive converges and merges like
+        // the manual sdw-ship-pr workaround, regardless of autonomous config.
+        const wantPush = Boolean(options.push || config.pushDelivery || autonomous || pendingShipDelivery);
+        const wantPoll = Boolean(pollPr || autonomous || pendingShipDelivery);
+        const wantMerge = Boolean(autonomous || pendingShipDelivery);
         if (autonomous) {
           console.log(`[sdw-run Step 8] Autonomous delivery enabled: invoking sdw-ship-pr with --push --poll-pr --merge.`);
         }
@@ -3036,6 +3221,7 @@ function cmdRun(options) {
           ...(wantPoll ? ['--poll-pr'] : []),
           ...(wantMerge ? ['--merge'] : []),
           ...(options.dryRun || options.sandbox || options._sandbox ? ['--dry-run'] : []),
+          ...(options.ackPrepare ? ['--ack-prepare', options.ackPrepare] : []),
           '--json'
         ];
 
@@ -3551,6 +3737,45 @@ function cmdTaskAbandon(options) {
   return 0;
 }
 
+// Spec 00123 (CR-002): a no-change completion never integrates its task
+// worktree, so the worktree and task branch must not leak: remove them (or
+// record them for pruning when git refuses, e.g. stray untracked files) and
+// leave a run-state record either way. Uncommitted-but-real edits are never
+// force-discarded; `git worktree remove` without --force refuses instead.
+function cleanupNoChangeTaskWorktree(targetRoot, { worktreeRel, branches }) {
+  const root = targetRoot ? path.resolve(targetRoot) : process.cwd();
+  const rel = String(worktreeRel || '');
+  const branchList = Array.isArray(branches) ? branches.filter(Boolean) : [];
+  const result = { worktreeRel: rel, worktreeRemoved: false, branchesDeleted: [], branchesRemaining: [], pruneRequired: false };
+  if (rel) {
+    const rmProc = spawnSync('git', ['worktree', 'remove', rel], { cwd: root, stdio: 'ignore' });
+    if (rmProc.status === 0) {
+      result.worktreeRemoved = true;
+    } else {
+      result.pruneRequired = true;
+      console.warn(`[sdw-run] Warning: no-change task worktree ${rel} could not be removed; recorded for manual pruning.`);
+    }
+  }
+  for (const branch of branchList) {
+    const delProc = spawnSync('git', ['branch', '-D', branch], { cwd: root, stdio: 'ignore' });
+    if (delProc.status === 0) {
+      result.branchesDeleted.push(branch);
+    } else if (branchExistsLocally(root, branch)) {
+      // The branch still exists after a failed delete (checked out elsewhere,
+      // locked, or a stale lock file): surface it so state records the leak.
+      result.branchesRemaining.push(branch);
+      result.pruneRequired = true;
+      console.warn(`[sdw-run] Warning: no-change task branch ${branch} could not be deleted; recorded for manual pruning.`);
+    }
+  }
+  return result;
+}
+
+function branchExistsLocally(root, branch) {
+  const proc = spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: root, stdio: 'ignore' });
+  return proc.status === 0;
+}
+
 function cmdTaskFinish(options) {
   const targetRoot = options.root ? path.resolve(options.root) : process.cwd();
   let state = null;
@@ -3674,12 +3899,29 @@ function cmdTaskFinish(options) {
     || (taskId.endsWith('-impl') ? 'implementation' : (taskId.endsWith('-test') ? 'test_author' : undefined));
   const testPatterns = (config.implementation && config.implementation.testPatterns) || undefined;
 
+  // Evidence fence (spec 00097 AC22): only the dispatched task's own
+  // assigned criteria may be claimed; criteria of completed or pending
+  // tasks assigned elsewhere are outside this task's fence.
+  const baseAssignedAcIds = (Array.isArray(targetTask.coveredAcs) && targetTask.coveredAcs.length > 0)
+    ? targetTask.coveredAcs
+    : (((state.steps[4].tasks[taskId] || {}).coveredAcs) || []);
+  const assignedAcIds = [...new Set([...baseAssignedAcIds])];
+
   // Validate evidence schema & content (AC8, AC28, AC29)
+  // Spec 00123 (RETRO-105): an explicit noChange claim in the evidence also
+  // allows empty filesChanged; the validator still requires its reason,
+  // named passing tests, and a success status.
+  let evidenceNoChange = false;
+  try {
+    const peekedEvidence = JSON.parse(fs.readFileSync(evidenceFileAbs, 'utf8'));
+    evidenceNoChange = Boolean(peekedEvidence && peekedEvidence.noChange === true);
+  } catch (e) {}
   const evValidation = evidenceValidator.validateEvidenceFile(evidenceFileAbs, {
     expectedTaskId: taskId,
     specAcs,
+    assignedAcIds,
     projectRoot: targetRoot,
-    allowEmptyFilesChanged: Boolean(state.refineMode),
+    allowEmptyFilesChanged: Boolean(state.refineMode || evidenceNoChange),
     taskRole,
     testPatterns,
     ...sandboxFenceOptionsFor(targetRoot, options)
@@ -3718,7 +3960,35 @@ function cmdTaskFinish(options) {
     && Array.isArray(evidenceData.filesChanged)
     && evidenceData.filesChanged.length === 0;
 
-  const hasChanges = refineNoChange || implementationRunner.checkTaskChanges(
+  // Spec 00123: an explicit evidence noChange completion (already validated
+  // above: reason, named passing test, explicit "success" status) likewise
+  // needs no listed edits, checkpoint, or integration; the tree itself is
+  // corroborated below. The status is re-checked here so this path never
+  // relies on the validator alone.
+  const noChangeCompletion = evidenceData.noChange === true
+    && String(evidenceData.status || '').trim().toLowerCase() === 'success'
+    && Array.isArray(evidenceData.filesChanged)
+    && evidenceData.filesChanged.length === 0;
+
+  // Corroborate the empty claim against the tree (spec 00123 review): a
+  // no-change or refine-empty completion is accepted only when no tracked
+  // change was made since dispatch. Worktree mode rejects any porcelain
+  // entry or worktree commit; primary mode rejects tracked paths that are
+  // new or hash-changed versus the dispatch baseline (inherited baseline
+  // dirt with an unchanged hash stays accepted, untracked files are
+  // ignored). On rejection the task stays dispatched so the edits are
+  // attributed by a retry or block delivery, never shipped unattributed.
+  if (refineNoChange || noChangeCompletion) {
+    const unattributedChanges = effectiveUseWorktrees
+      ? implementationRunner.hasWorktreeChanges(taskWorktreeAbs, targetRoot)
+      : implementationRunner.hasNewTrackedChanges(targetRoot, dispatch.baseline);
+    if (unattributedChanges) {
+      console.error(`Error: Task "${taskId}" claims no change, but the ${effectiveUseWorktrees ? 'task working tree' : 'primary working tree'} contains tracked changes made since dispatch. The task stays dispatched; list the changed files in "filesChanged" and retry, or revert the changes and retry the no-change completion.`);
+      return 1;
+    }
+  }
+
+  const hasChanges = refineNoChange || noChangeCompletion || implementationRunner.checkTaskChanges(
     targetRoot,
     effectiveUseWorktrees ? taskWorktreeAbs : null,
     effectiveUseWorktrees,
@@ -3738,7 +4008,7 @@ function cmdTaskFinish(options) {
   // secret scan. It runs before integration and before the checkpoint commit, over
   // the tree that holds the task's change, so a leak is rejected before any commit
   // or cherry-pick exists. The task stays dispatched for a clean retry.
-  if (!options.noTaskCheckpoint && !state.refineMode && config.securityChecksEnabled && !options.skipSecurity) {
+  if (!options.noTaskCheckpoint && !state.refineMode && !noChangeCompletion && config.securityChecksEnabled && !options.skipSecurity) {
     const scanRoot = effectiveUseWorktrees ? taskWorktreeAbs : targetRoot;
     const scanResult = runSecurityGate(scanRoot, { staged: false });
     if (scanResult.exitCode !== 0) {
@@ -3758,7 +4028,25 @@ function cmdTaskFinish(options) {
 
   // Integrate worktree if used (AC10, AC11)
   let checkpointTag = null;
-  if (effectiveUseWorktrees) {
+  if (effectiveUseWorktrees && noChangeCompletion) {
+    // Spec 00123 (CR-002): no integration runs for a no-change completion, so
+    // clean up the task worktree and branch (or record them for pruning).
+    const cleaned = cleanupNoChangeTaskWorktree(targetRoot, {
+      worktreeRel: taskWorktreeRel,
+      branches: [`task/${state.runId}/${taskId}`, `sdw-${state.runId}-${taskId}`]
+    });
+    state.worktrees = state.worktrees || [];
+    state.worktrees.push({
+      taskId,
+      path: taskWorktreeRel,
+      branch: `task/${state.runId}/${taskId}`,
+      status: cleaned.pruneRequired ? 'prune_required_no_change' : 'removed_no_change',
+      branchesDeleted: cleaned.branchesDeleted,
+      branchesRemaining: cleaned.branchesRemaining,
+      noChange: true
+    });
+  }
+  if (effectiveUseWorktrees && !noChangeCompletion) {
     try {
       const intRes = implementationRunner.integrateTaskWorktree({
         targetRoot,
@@ -3788,7 +4076,7 @@ function cmdTaskFinish(options) {
   // commit and aggregates whatever this checkpoint did not already commit.
   // Second-pass runs are excluded: their explicit `refine(...)` Step 6 commit is
   // the save, and `deliveryCommitCreated` must still describe it.
-  if (!options.noTaskCheckpoint && !state.refineMode) {
+  if (!options.noTaskCheckpoint && !state.refineMode && !noChangeCompletion) {
     try {
       const checkpoint = checkpointTask(targetRoot, {
         specSlug: state.specSlug,
@@ -3811,7 +4099,7 @@ function cmdTaskFinish(options) {
       console.error(`Error: Failed to checkpoint task "${taskId}": ${cpErr.message}`);
       return 1;
     }
-  } else if (!effectiveUseWorktrees) {
+  } else if (!effectiveUseWorktrees || noChangeCompletion) {
     commitSha = getBaseCommit(targetRoot);
   }
 
@@ -3831,6 +4119,7 @@ function cmdTaskFinish(options) {
     acIds: evidenceData.acIds,
     summary: evidenceData.summary,
     evidenceStatus: 'success',
+    ...(noChangeCompletion ? { noChange: true, noChangeReason: evidenceData.noChangeReason } : {}),
     completedAt: new Date().toISOString()
   };
 
@@ -3887,6 +4176,11 @@ function cmdTaskFinish(options) {
 }
 
 function cmdResume(options) {
+  const ackError = ackPrepareError(options);
+  if (ackError) {
+    console.error(`[sdw-run] Error: ${ackError}`);
+    return 1;
+  }
   const targetRoot = options.root ? path.resolve(options.root) : process.cwd();
   let state = null;
   if (options.runId) {
@@ -4070,6 +4364,79 @@ function cmdResume(options) {
   });
 }
 
+function cmdDagPreview(options) {
+  const targetRoot = options.root ? path.resolve(options.root) : process.cwd();
+  const specRel = options.specPath || options.spec;
+  if (!specRel) {
+    console.error('Error: dag preview requires --spec <path>.');
+    return 1;
+  }
+  const specAbs = path.isAbsolute(specRel) ? specRel : path.resolve(targetRoot, specRel);
+  if (!fs.existsSync(specAbs)) {
+    console.error(`Error: Specification file not found: "${specRel}"`);
+    return 1;
+  }
+  const specContent = fs.readFileSync(specAbs, 'utf8');
+  const slugMatch = specContent.match(/slug:\s*([^\r\n]+)/);
+  const slug = slugMatch ? slugMatch[1].trim() : path.basename(specAbs, path.extname(specAbs));
+  const namedFiles = [...new Set([
+    ...specGrilling.extractTargetFiles(specContent),
+    ...specGrilling.extractDeclaredNewFiles(specContent)
+  ])];
+  // Preview must print the plan the configured run would execute, so derive
+  // segregation and test patterns exactly as cmdRun does (spec 00097 AC19/AC20).
+  const config = loadProjectConfig(targetRoot, options);
+  const configuredSegregate = config && config.implementation && config.implementation.segregateTests !== undefined
+    ? Boolean(config.implementation.segregateTests)
+    : true;
+  const segregateTests = options.segregateTests !== undefined
+    ? Boolean(options.segregateTests)
+    : (options.implementation && options.implementation.segregateTests !== undefined
+        ? Boolean(options.implementation.segregateTests)
+        : configuredSegregate);
+  const testPatterns = (config.implementation && config.implementation.testPatterns) || undefined;
+  const plan = dagPlanner.generateDagPlan(specContent, {
+    slug,
+    blueprint: namedFiles.length > 0 ? { targetFiles: namedFiles } : undefined,
+    targetRoot,
+    segregateTests,
+    testPatterns,
+    config,
+    quiet: true
+  });
+  const previewPlan = {
+    ...plan,
+    tasks: (plan.tasks || []).map((task) => ({
+      ...task,
+      acIds: task.coveredAcs || task.acIds || [],
+      dependencies: task.dependencies || [],
+      targetFiles: task.targetFiles || []
+    }))
+  };
+
+  if (options.json) {
+    console.log(JSON.stringify(previewPlan, null, 2));
+    return plan.refused ? 1 : 0;
+  }
+
+  const level = plan.complexity && (typeof plan.complexity === 'string' ? plan.complexity : plan.complexity.level);
+  console.log(`[dag preview] complexity=${level || 'unknown'} execMode=${plan.execMode || 'sequential'} tasks=${plan.taskCount !== undefined ? plan.taskCount : plan.totalTasks}`);
+  if (plan.refused) {
+    console.log(`[dag preview] ${plan.error || plan.reason || 'refused'}`);
+    for (const entry of plan.splitProposal || []) {
+      console.log(`[dag preview] splitProposal: ${entry.slug} acIds=${(entry.acIds || []).join(',')} files=${(entry.targetFiles || []).join(',')}`);
+    }
+    return 1;
+  }
+  for (const task of previewPlan.tasks) {
+    console.log(`${task.id} | ${(task.acIds || []).join(',')} | deps=${(task.dependencies || []).join(',') || 'none'} | level=${task.level} | parallelizable=${task.parallelizable} | files=${(task.targetFiles || []).join(',')}`);
+  }
+  if (Array.isArray(plan.levels)) {
+    console.log(`[dag preview] levels=${plan.levels.map((wave) => wave.join(',')).join(' | ')}`);
+  }
+  return 0;
+}
+
 function cmdStatus(options) {
   const targetRoot = options.root ? path.resolve(options.root) : process.cwd();
   let state = null;
@@ -4080,6 +4447,54 @@ function cmdStatus(options) {
     if (!state) {
       console.error('No run state files found.');
       return 1;
+    }
+  }
+
+  // Spec 00101 (issue #131): a run whose steps all completed (e.g. via a
+  // direct ship/merge redelivery) reconciles to completed even when an
+  // earlier Step 8 error is still recorded. Persist the reconciled
+  // terminal state so the run stops reporting 'failed' on disk, then
+  // restore the previous atime/mtime and updatedAt: findLatestRunState
+  // orders runs by file mtime and findPriorDeliveryCommit by updatedAt,
+  // and inspecting a run must not change either selection.
+  // Retro remains advisory here (run retroCommand manually); execute it
+  // on the redelivery completion path when config.retro.enabled, as
+  // cmdRun does.
+  if (stateManager.reconcileCompletedState) {
+    const beforeReconcile = JSON.stringify(state);
+    const reconciled = stateManager.reconcileCompletedState(state);
+    if (reconciled && !state.retroCommand) {
+      state.retroCommand = retroCommandFor(targetRoot, state.runId);
+    }
+    if (reconciled && JSON.stringify(state) !== beforeReconcile) {
+      const stateFile = stateManager.getStateFilePath(targetRoot, state.runId);
+      let previousTimes = null;
+      try {
+        const stat = fs.statSync(stateFile);
+        previousTimes = { atime: stat.atime, mtime: stat.mtime };
+      } catch (e) {}
+      const previousUpdatedAt = state.updatedAt;
+      let persisted = null;
+      try {
+        persisted = stateManager.saveRunState(targetRoot, state);
+      } catch (e) {
+        console.warn(`[sdw-run] status: reconciled state not persisted: ${e.message}`);
+      }
+      state = persisted || state;
+      if (previousUpdatedAt) {
+        // findPriorDeliveryCommit orders delivered runs by updatedAt; inspecting
+        // a run must not make it the second-pass base (same invariant as mtime).
+        // Rewrite with the previous updatedAt before restoring mtime below.
+        state.updatedAt = previousUpdatedAt;
+        if (persisted) {
+          try { fs.writeFileSync(stateFile, JSON.stringify(state, null, 2) + '\n', 'utf8'); } catch (e) {}
+        }
+      }
+      if (persisted && previousTimes) {
+        try {
+          fs.utimesSync(stateFile, previousTimes.atime, previousTimes.mtime);
+        } catch (e) {}
+      }
     }
   }
 
@@ -4105,6 +4520,17 @@ function cmdStatus(options) {
   console.log(`Score:        ${state.score !== null ? `${state.score}/10` : 'Not evaluated yet'}`);
   console.log(`Created:      ${state.createdAt}`);
   console.log(`Updated:      ${state.updatedAt}`);
+  const queueTasks = (Array.isArray(state.dagTasks) && state.dagTasks.length > 0)
+    ? state.dagTasks
+    : ((state.steps[3] && state.steps[3].output && state.steps[3].output.tasks) || []);
+  if (queueTasks.length > 0) {
+    const completedQueueIds = new Set(
+      Object.entries((state.steps[4] && state.steps[4].tasks) || {})
+        .filter(([, record]) => record && record.status === 'completed')
+        .map(([taskId]) => taskId)
+    );
+    console.log(`Queue: ${queueTasks.filter((task) => !completedQueueIds.has(task.id)).length} remaining`);
+  }
   if (state.worktrees && state.worktrees.length > 0) {
     console.log(`\nWorktrees:`);
     state.worktrees.forEach(w => {
@@ -4259,7 +4685,7 @@ function cmdScoreSubmit(options) {
 
   const minScore = options.minScore !== undefined
     ? options.minScore
-    : (config.scoreMin !== undefined ? config.scoreMin : 8);
+    : (config.scoreMin !== undefined ? config.scoreMin : 9);
   const report = scoreEvaluator.applyVerdict(validation.data, {
     acs: judgeCriteria,
     minScore,
@@ -4275,6 +4701,7 @@ function cmdScoreSubmit(options) {
     judgeResolution: 'submitted',
     judgePromptPath: priorOutput.judgePromptPath || null,
     judgeVerdictPath: priorOutput.judgeVerdictPath || null,
+    ...(priorOutput.judgeUncappedDiffPath ? { judgeUncappedDiffPath: priorOutput.judgeUncappedDiffPath } : {}),
     judgedAt: new Date().toISOString(),
     ...(judgeTimeoutWarning ? { judgeTimeoutWarning } : {})
   };
@@ -4460,6 +4887,7 @@ function cmdReviewSubmit(options) {
     skillsRoot: activeSkillsRoot,
     instructions,
     traps,
+    testPatterns: config.implementation && config.implementation.testPatterns,
     ...sandboxFenceOptionsFor(targetRoot, options)
   });
 
@@ -4538,14 +4966,16 @@ function cmdReviewFixFinish(options) {
     ? evidence.modifiedFiles
     : getStatusFiles(targetRoot);
 
-  const scopeValidation = reviewEvaluator.validateFixScope(modifiedFiles, targetFiles);
+  const config = loadProjectConfig(targetRoot, options);
+  const scopeValidation = reviewEvaluator.validateFixScope(modifiedFiles, targetFiles, {
+    testPatterns: config.implementation && config.implementation.testPatterns
+  });
   if (!scopeValidation.allowed) {
     console.error(`Error: Fixer modified files outside target scope fence:`);
     scopeValidation.violations.forEach(v => console.error(`  - ${v}`));
     return 1;
   }
 
-  const config = loadProjectConfig(targetRoot, options);
   if (Boolean(config.securityChecksEnabled) && !options.skipSecurity) {
     console.log(`[Step 7: Security Gate] Running pre-commit leak scan before review fix commit...`);
     const scanResult = runSecurityGate(targetRoot, { staged: false });
@@ -4661,6 +5091,23 @@ function cmdReviewFixFinish(options) {
   return 0;
 }
 
+// Read one line from stdin synchronously, byte at a time so a piped
+// multi-promote keeps later answer lines for later prompts. EOF yields ''.
+function readStdinLine() {
+  const chunks = [];
+  const buffer = Buffer.alloc(1);
+  try {
+    for (;;) {
+      const bytesRead = fs.readSync(0, buffer, 0, 1, null);
+      if (bytesRead === 0) break;
+      const ch = buffer.toString('utf8');
+      if (ch === '\n') break;
+      chunks.push(ch);
+    }
+  } catch (e) {}
+  return chunks.join('');
+}
+
 function cmdSandbox(options) {
   const sourceRoot = options.root ? path.resolve(options.root) : process.cwd();
   const action = String((options.specPaths && options.specPaths[0]) || options.target || 'list').trim().split(/\s+/)[0] || 'list';
@@ -4727,29 +5174,110 @@ function cmdSandbox(options) {
   }
 
   if (action === 'promote') {
-    if (!options.runId) {
+    const runIds = Array.isArray(options.runIds) && options.runIds.length > 0
+      ? options.runIds
+      : (options.runId ? [options.runId] : []);
+    if (runIds.length === 0) {
       console.error('Error: --run-id is required for "sandbox promote".');
       return 1;
     }
-    try {
-      const result = sandbox.promoteSandbox(sourceRoot, options.runId, sandboxDir, {
-        dryRun: Boolean(options.dryRun),
-        config: loadedConfig
-      });
-      if (result && (result.message || result.plan)) {
-        console.log(result.message || result.plan);
-      } else {
-        console.log(`[sandbox] Promotion for run "${options.runId}" completed.`);
-      }
-      if (result && result.dryRun) return 0;
-      return 0;
-    } catch (err) {
-      console.error(`[sandbox] ${err.message}`);
-      return err && err.exitCode ? err.exitCode : 1;
+    // AC5 outcome lines need the feature branch promoteSandbox resolved.
+    // Derive it from sandbox metadata the same way promoteSandbox does
+    // (promoted branch, else featurePrefix + slug); 'unavailable' with no metadata.
+    let outcomeFeaturePrefix = 'feature/';
+    if (loadedConfig && loadedConfig.branching && typeof loadedConfig.branching.featurePrefix === 'string') {
+      outcomeFeaturePrefix = loadedConfig.branching.featurePrefix;
     }
+    try {
+      const sdwConfig = require('../../sdw-config/scripts/sdw_config.cjs');
+      if (sdwConfig && typeof sdwConfig.resolveBranching === 'function') {
+        outcomeFeaturePrefix = sdwConfig.resolveBranching(loadedConfig).featurePrefix || outcomeFeaturePrefix;
+      }
+    } catch (e) {}
+    const outcomeFeatureBranch = (runId, result) => {
+      if (result && typeof result === 'object') {
+        const fromResult = result.featureBranch || result.promotedFeatureBranch;
+        if (fromResult) return fromResult;
+      }
+      let metadata = null;
+      try { metadata = sandbox.readMetadata(sourceRoot, runId, sandboxDir); } catch (e) {}
+      if (metadata) {
+        const fromMetadata = metadata.promotedFeatureBranch || metadata.featureBranch || (metadata.promotion && metadata.promotion.featureBranch);
+        if (fromMetadata && fromMetadata !== '-') return fromMetadata;
+        if (metadata.slug) return `${outcomeFeaturePrefix}${metadata.slug}`;
+      }
+      return 'unavailable';
+    };
+    const printOutcome = (runId, status, result) => {
+      console.log(`[sandbox] Promotion outcome for run "${runId}" on feature branch "${outcomeFeatureBranch(runId, result)}": ${status}`);
+    };
+    const results = [];
+    const promptedRunIds = new Set();
+    let dryRunFailed = false;
+    for (let index = 0; index < runIds.length; index++) {
+      const runId = runIds[index];
+      try {
+        const result = sandbox.promoteSandbox(sourceRoot, runId, sandboxDir, {
+          dryRun: Boolean(options.dryRun),
+          config: loadedConfig
+        });
+        results.push({ runId, result });
+        if (result && (result.message || result.plan)) {
+          console.log(result.message || result.plan);
+        } else {
+          console.log(`[sandbox] Promotion for run "${runId}" completed.`);
+        }
+        if (result && (result.dryRun || result.status === 'dry-run')) {
+          printOutcome(runId, 'dry-run', result);
+        } else if (result && (result.promoteStatus === 'ship-ready' || result.status === 'ship-ready')) {
+          // A repeat occurrence (already promoted, or already prompted in
+          // this invocation) never prompts again: re-prompting would consume
+          // the next run's piped answer and misalign the sequence.
+          const skipPrompt = Boolean(result.alreadyPromoted) || promptedRunIds.has(runId);
+          const canPrompt = !skipPrompt && !options.unattended && (Boolean(options.interactive) || Boolean(process.stdin && process.stdin.isTTY));
+          if (!canPrompt) {
+            if (!skipPrompt) {
+              console.log(`[sandbox] Sandbox clone kept for run "${runId}". To remove it later, run: node skills/sdw-run/scripts/sdw_run.cjs sandbox clean --run-id ${runId}`);
+            }
+          } else {
+            promptedRunIds.add(runId);
+            process.stdout.write(`Remove the sandbox clone for run "${runId}" now? [y/N] (default: no) `);
+            const answer = readStdinLine().trim().toLowerCase();
+            if (/^y(es)?$/.test(answer)) {
+              try {
+                sandbox.cleanSandbox(sourceRoot, runId, sandboxDir);
+              } catch (cleanErr) {
+                console.error(`[sandbox] ${cleanErr.message}`);
+                for (const laterRunId of runIds.slice(index + 1)) {
+                  printOutcome(laterRunId, 'not-attempted');
+                }
+                return 1;
+              }
+              console.log(`[sandbox] Removed clone for run "${runId}". Report kept at ${sandbox.normalizePath(path.relative(sourceRoot, sandbox.getReportPath(sourceRoot, runId, sandboxDir)))}.`);
+            } else {
+              console.log(`[sandbox] Kept sandbox clone for run "${runId}". To remove it later, run: node skills/sdw-run/scripts/sdw_run.cjs sandbox clean --run-id ${runId}`);
+            }
+          }
+        }
+      } catch (err) {
+        console.error(`[sandbox] ${err.message}`);
+        if (options.dryRun) {
+          console.log(`[sandbox] Dry-run promotion plan for run "${runId}" (dry run, refused, no mutations): ${err.message}`);
+          printOutcome(runId, /pending[- ]eval/i.test(String((err && err.message) || '')) ? 'pending-eval' : 'refused');
+          dryRunFailed = true;
+          continue;
+        }
+        printOutcome(runId, /pending[- ]eval/i.test(String((err && err.message) || '')) ? 'pending-eval' : 'refused');
+        for (const laterRunId of runIds.slice(index + 1)) {
+          printOutcome(laterRunId, 'not-attempted');
+        }
+        return err && err.exitCode ? err.exitCode : 1;
+      }
+    }
+    return dryRunFailed ? 1 : 0;
   }
 
-  console.error(`Unknown sandbox action "${action}". Use: sandbox list | sandbox report --run-id <id> | sandbox clean --run-id <id> | sandbox promote --run-id <id>`);
+  console.error(`Unknown sandbox action "${action}". Use: sandbox list | sandbox report --run-id <id> | sandbox clean --run-id <id> | sandbox promote --run-id <id> (repeatable) | --run-ids <id1,id2>`);
   return 1;
 }
 
@@ -4766,14 +5294,16 @@ Subcommands:
   review submit          Submit code review report for Step 7
   review fix-finish      Submit fix evidence and advance review-and-fix round
   status                 Check status of current or specified run state
+  dag preview --spec <path> [--json]  Print the DAG plan for a specification without side effects
   sandbox list           List isolated sandboxes created by --sandbox
   sandbox report         Regenerate and print the report for a sandbox (--run-id)
   sandbox clean          Delete a sandbox clone, keeping its report (--run-id)
-  sandbox promote        Promote a successful sandbox run to its feature branch (--run-id, --dry-run for plan only)
+  sandbox promote        Promote a successful sandbox run to its feature branch (--run-id/--run-ids for multi-promote, --dry-run for plan only)
   help                   Display this help documentation
 
 Options:
-  --run-id <id>          Explicit run identifier (default: auto-generated or latest)
+  --run-id <id>          Explicit run identifier (repeatable for sandbox promote; default: auto-generated or latest)
+  --run-ids <ids>        Comma-separated run identifiers for sandbox promote (multi-promote)
   --new-run              Start a new run even when another run for the same specification is open
   --task <id>            DAG task ID for task next/finish/abandon (alias: --task-id)
   --evidence <path>      Path to evidence JSON file (alias: --evidence-path)
@@ -4788,8 +5318,9 @@ Options:
   --interactive          Require manual confirmation at decision gates
   --root <path>          Target workspace project root directory
   --step <n>             Start or run specific step (1-8)
-  --min-score <n>        Minimum acceptable conformance score (default: 8)
+  --min-score <n>        Minimum acceptable conformance score (default: 9)
   --poll-pr              Enable remote PR review polling
+  --ack-prepare <note>   Forward acknowledgement note to sdw-ship-pr at Step 8 (run/resume)
   --abort-on-gaps        Halt at grilling gate if decision gaps are detected (ignored in unattended mode)
   --simulate-failure     Simulate subagent unrecoverable failure for testing
   --latest               (status/resume/task finish) Target the most recent run state
@@ -4857,6 +5388,9 @@ function main() {
     case 'status':
       code = cmdStatus(options);
       break;
+    case 'dag-preview':
+      code = cmdDagPreview(options);
+      break;
     case 'sandbox':
       code = cmdSandbox(options);
       break;
@@ -4895,15 +5429,19 @@ module.exports = {
   cmdReviewSubmit,
   cmdReviewFixFinish,
   cmdSandbox,
+  cmdDagPreview,
   printRunDryRunPlan,
+  parseArgs,
   showHelp,
   loadProjectConfig,
   resolveSpecPath,
   collectDeliveryFiles,
   isAutonomousDelivery,
+  hasPendingShipDelivery,
   failedDeliveryGates,
   recordBlockedGate,
   clearBlockedGate,
+  cleanupNoChangeTaskWorktree,
   syncSpecHeaderImplemented,
   stageAndCommitOnly,
   getStatusFiles,

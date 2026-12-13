@@ -528,7 +528,7 @@ function runSmokeTest(options = {}) {
       specsDir: '{projectRoot}/.sdw/specs',
       stateDir: '{projectRoot}/.sdw/state',
       sandboxDir: '{projectRoot}/.sdw/sandbox',
-      scoreMin: 8,
+      scoreMin: 9,
       scoring: { judgeCommand: 'node .sdw/smoke/judge.cjs' },
       codeReview: { mode: 'cli' },
       implementation: {

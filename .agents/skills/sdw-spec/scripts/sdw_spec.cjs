@@ -32,7 +32,11 @@ function parseArgs(args) {
     json: false,
     dryRun: false,
     order: null,
-    mode: 'authoring'
+    mode: 'authoring',
+    candidatePath: null,
+    candidate: null,
+    invariantsTouched: [],
+    knownConsumers: []
   };
 
   const positional = [];
@@ -59,6 +63,12 @@ function parseArgs(args) {
     else if (arg.startsWith('--slug=')) result.slug = arg.slice(7);
     else if (arg === '--mode') result.mode = args[++i];
     else if (arg.startsWith('--mode=')) result.mode = arg.slice(7);
+    else if (arg === '--candidate') result.candidatePath = args[++i];
+    else if (arg.startsWith('--candidate=')) result.candidatePath = arg.slice('--candidate='.length);
+    else if (arg === '--invariants-touched') result.invariantsTouched.push(args[++i]);
+    else if (arg.startsWith('--invariants-touched=')) result.invariantsTouched.push(arg.slice('--invariants-touched='.length));
+    else if (arg === '--known-consumers') result.knownConsumers.push(args[++i]);
+    else if (arg.startsWith('--known-consumers=')) result.knownConsumers.push(arg.slice('--known-consumers='.length));
     else if (!arg.startsWith('-')) positional.push(arg);
   }
 
@@ -91,6 +101,9 @@ Options:
   --order=priority         Order rows by priority rank (high, medium, low), archived last
   --provider <name>        SCM provider for import (github, azure-devops)
   --id <id>                Work item or issue ID for remote import
+  --candidate <path>       Retro candidate JSON whose invariantsTouched/knownConsumers hints import lifts
+  --invariants-touched <h> Retro invariant hint for import (repeatable)
+  --known-consumers <h>    Known-consumer hint for import (repeatable)
   --title <title>          Explicit title for newly synthesized specification
   --slug <slug>            Explicit slug for newly synthesized specification
   --mode <mode>            Validation mode (authoring | compat, default: authoring)
@@ -254,6 +267,10 @@ function cmdNew(options) {
 
 async function cmdImport(options) {
   try {
+    if (options.candidatePath && !options.candidate) {
+      const candidateFile = path.resolve(options.candidatePath);
+      options.candidate = JSON.parse(fs.readFileSync(candidateFile, 'utf8'));
+    }
     const imported = await importRemoteSpec(options);
     if (options.json) {
       console.log(JSON.stringify({ status: 'ok', ...imported }, null, 2));

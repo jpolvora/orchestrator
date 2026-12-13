@@ -440,6 +440,9 @@ git switch develop && git merge --no-ff origin/master && git push
 - Reviewer: `github.com/jpolvora/agentic-code-reviewers` (`--stack Custom`,
   policy in `.github/agentic-code-reviewers-prompt.md`), same model as `wzp`.
 - Config: `ORCH_CODE_REVIEW_*` variables, `OPENCODE_API_KEY` secret (fork-safe skip).
+- Full details: [`.github/AUTOMATION.md`](.github/AUTOMATION.md) (workflow inventory, variables, secrets,
+  branch-protection payload). It is not named `README.md` on purpose — GitHub would render it
+  instead of this page.
 
 ## SDW workflow
 

@@ -1,5 +1,10 @@
 # GitHub Actions: CI & Agentic Code Review
 
+> Filename note: this document is deliberately **not** `.github/README.md`.
+> GitHub renders `.github/README.md` instead of the repository root `README.md`
+> on the repository landing page, so the automation guide lives here and the
+> root `README.md` stays the public entry point.
+
 Automation for **orchestrator** is deliberately small and gitflow-shaped: integration work
 lands on `develop` through a pull request, releases and hotfixes land on `master` through a
 pull request, and each pull request is gated by an automated code review plus a lightweight

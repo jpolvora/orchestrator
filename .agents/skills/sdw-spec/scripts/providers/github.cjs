@@ -9,7 +9,8 @@ const {
   assertSafeRef,
   assertResolutionComment,
   extractAcceptanceCriteria,
-  cliFailure
+  cliFailure,
+  validateCloseIssueInput
 } = require('./base.cjs');
 
 // Spec 00080: the item URL carries the repository that owns the issue, so the
@@ -20,14 +21,18 @@ function repoFromIssueUrl(url) {
 }
 
 class GitHubProvider extends ScmProvider {
-  async fetchWorkItem(itemId) {
+  async fetchWorkItem(itemId, options = {}) {
     if (!itemId || !/^\d+$/.test(String(itemId).trim())) {
       throw new Error(`Item identifier must be a valid numeric ID for GitHub fetchWorkItem: ${itemId}`);
     }
+    // Cross-repository reads qualify with --repo like closeIssue; validate
+    // the coordinate with the shared contract so it never reaches the shell.
+    const { repo } = validateCloseIssueInput({ issueId: itemId, repo: options && options.repo });
 
     try {
       const safeId = String(itemId).trim();
-      const cmd = `gh issue view ${safeId} --json number,title,body,url,state,labels`;
+      const repoArg = repo ? ` --repo ${repo}` : '';
+      const cmd = `gh issue view ${safeId}${repoArg} --json number,title,body,url,state,labels`;
       const stdout = this.executor(cmd);
       const data = JSON.parse(stdout);
 
@@ -230,16 +235,16 @@ class GitHubProvider extends ScmProvider {
 
     let tempBodyFile = null;
     try {
-      let bodyArg = '';
-      if (finalBody) {
+      const payload = {};
+      if (title) payload.title = title;
+      if (finalBody) payload.body = finalBody;
+      if (Object.keys(payload).length > 0) {
         const tmpDir = os.tmpdir();
-        tempBodyFile = path.join(tmpDir, `sdw-pr-update-${Date.now()}-${Math.random().toString(36).slice(2)}.md`);
-        fs.writeFileSync(tempBodyFile, finalBody, 'utf8');
-        bodyArg = `--body-file "${tempBodyFile.replace(/\\/g, '/')}"`;
-      }
-      const titleArg = title ? `--title "${title.replace(/["`$\\]/g, '\\$&')}"` : '';
-      if (bodyArg || titleArg) {
-        this.executor(`gh pr edit ${prNumber} ${titleArg} ${bodyArg}`.trim());
+        tempBodyFile = path.join(tmpDir, `sdw-pr-update-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
+        fs.writeFileSync(tempBodyFile, JSON.stringify(payload), 'utf8');
+        // REST pulls endpoint, not `gh pr edit`: the GraphQL updatePullRequest
+        // behind `gh pr edit` is broken by the Projects-classic deprecation.
+        this.executor(`gh api repos/:owner/:repo/pulls/${prNumber} -X PATCH --input "${tempBodyFile.replace(/\\/g, '/')}"`);
       }
       return {
         number: String(prNumber),
@@ -304,7 +309,6 @@ class GitHubProvider extends ScmProvider {
           return { name: parts[0] || 'check', state: parts[1] || 'unknown', bucket: parts[1] || 'unknown' };
         });
       }
-      const pendingStates = new Set(['pending', 'in_progress', 'queued', 'waiting']);
       const failedStates = new Set([
         'fail',
         'failure',
@@ -314,12 +318,30 @@ class GitHubProvider extends ScmProvider {
         'action_required',
         'startup_failure'
       ]);
+      // Only known terminal pass states count as passed (spec 00099): an
+      // unknown/non-terminal state is pending, never a pass. Skipped and
+      // neutral are terminal GitHub conclusions that do not fail a check.
+      const passedStates = new Set([
+        'pass',
+        'passed',
+        'success',
+        'successful',
+        'succeeded',
+        'neutral',
+        'skipped',
+        'skipping',
+        'approved',
+        'notapplicable'
+      ]);
       const checkState = c => String(c.state || '').toLowerCase();
       const checkBucket = c => String(c.bucket || '').toLowerCase();
+      const isFailedCheck = c => failedStates.has(checkState(c)) || failedStates.has(checkBucket(c));
+      const isPassedCheck = c => !isFailedCheck(c) && (passedStates.has(checkState(c)) || passedStates.has(checkBucket(c)));
 
-      const pendingCount = checks.filter(c => pendingStates.has(checkState(c)) || pendingStates.has(checkBucket(c))).length;
       // A cancelled check is not a passing check: count it as failed so allPassed cannot become true.
-      const failedCount = checks.filter(c => failedStates.has(checkState(c)) || failedStates.has(checkBucket(c))).length;
+      const failedCount = checks.filter(isFailedCheck).length;
+      const passedCount = checks.filter(isPassedCheck).length;
+      const pendingCount = checks.length - failedCount - passedCount;
       const allPassed = checks.length > 0 && pendingCount === 0 && failedCount === 0;
 
       return {
@@ -602,11 +624,21 @@ class GitHubProvider extends ScmProvider {
   }
 
   /**
-   * Merges a pull request with the GitHub CLI. Callers treat the outcome as
-   * advisory: permissions and branch protection are outside this contract.
+   * Merges a pull request with the GitHub CLI, optionally enabling GitHub
+   * auto-merge (`auto: true` appends `--auto`). Callers verify the result
+   * with isPullRequestMerged: an accepted command is not proof of a merge.
    */
   async mergePullRequest(options = {}) {
-    const { prNumber, method = 'merge', deleteBranch = false, dryRun = false } = options;
+    const { prNumber, method = 'merge', deleteBranch = false, auto = false, dryRun = false } = options;
+    if (typeof auto !== 'boolean') {
+      throw new Error(`auto must be a boolean for GitHub merge: ${auto}`);
+    }
+    if (typeof deleteBranch !== 'boolean') {
+      throw new Error(`deleteBranch must be a boolean for GitHub merge: ${deleteBranch}`);
+    }
+    if (!['merge', 'squash', 'rebase'].includes(method)) {
+      throw new Error(`Invalid merge method "${method}": expected "merge", "squash", or "rebase".`);
+    }
     if (!prNumber) {
       throw new Error('prNumber is required to merge a GitHub pull request.');
     }
@@ -615,14 +647,35 @@ class GitHubProvider extends ScmProvider {
     }
     const strategy = method === 'squash' ? '--squash' : (method === 'rebase' ? '--rebase' : '--merge');
     if (dryRun) {
-      return { merged: true, dryRun: true, prNumber: Number(prNumber), method };
+      return { merged: true, dryRun: true, prNumber: Number(prNumber), method, auto };
     }
+    const autoFlag = auto ? ' --auto' : '';
     const deleteFlag = deleteBranch ? ' --delete-branch' : '';
     try {
-      this.executor(`gh pr merge ${prNumber} ${strategy}${deleteFlag}`);
-      return { merged: true, dryRun: false, prNumber: Number(prNumber), method };
+      this.executor(`gh pr merge ${prNumber} ${strategy}${autoFlag}${deleteFlag}`);
+      return { merged: true, dryRun: false, prNumber: Number(prNumber), method, auto };
     } catch (err) {
       throw cliFailure('GitHub mergePullRequest', err);
+    }
+  }
+
+  /**
+   * Closes a GitHub issue, optionally in an explicit owner/repo and with a
+   * delivery-reference comment. Callers observe the merge first; an
+   * accepted close command is the mutation, never a merge proof.
+   */
+  async closeIssue(options = {}) {
+    const { issueId, repo, comment, dryRun } = validateCloseIssueInput(options);
+    if (dryRun) {
+      return { closed: true, dryRun: true, issueId };
+    }
+    const repoArg = repo ? ` --repo ${repo}` : '';
+    const commentArg = comment ? ` --comment "${comment.replace(/(["\\$`])/g, '\\$1')}"` : '';
+    try {
+      this.executor(`gh issue close ${issueId}${repoArg}${commentArg}`);
+      return { closed: true, dryRun: false, issueId };
+    } catch (err) {
+      throw cliFailure('GitHub closeIssue', err);
     }
   }
 }

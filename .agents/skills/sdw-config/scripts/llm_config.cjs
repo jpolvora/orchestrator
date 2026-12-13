@@ -1,7 +1,7 @@
 'use strict';
 
 const LLM_ROLES = ['orch', 'implement', 'test', 'judge', 'reviewer', 'fixer', 'ship', 'retro', 'refine'];
-const VALID_EFFORTS = ['low', 'medium', 'high'];
+const VALID_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'default'];
 
 function normStr(value) {
   if (typeof value !== 'string') return null;
