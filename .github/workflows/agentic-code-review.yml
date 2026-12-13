@@ -2,10 +2,12 @@ name: Agentic Code Review
 
 # Agentic Code Review Workflow (powered by agentic-code-reviewers)
 #
-# Scope of this repository: every pull request targets `master` (or `main`
-# if the default branch is ever renamed). Any branch
-# (feature, fix, chore, fork) may open a PR against `master`; there is no
-# develop/release lane and no promotion guard.
+# Scope of this repository: gitflow. `develop` is the default integration
+# branch and the PR target for `feature/*`, `bugfix/*`, `chore/*` and
+# `refactor/*` branches. `master` is the release lane and only accepts
+# `release/<version>` or `hotfix/<version>` promotion PRs (enforced by the
+# `gitflow-guard` job in ci.yml). This workflow reviews every PR into either
+# lane.
 #
 # Repository Variables (Settings -> Secrets and variables -> Actions -> Variables):
 #   - ORCH_CODE_REVIEW_ENGINE: Review engine ('opencode-v2', 'opencode' or 'cursor-sdk', default: 'opencode-v2')
@@ -28,15 +30,19 @@ name: Agentic Code Review
 #   - contents: read
 #   - pull-requests: write
 #
-# Branch Protection Expectations (master):
-#   - Require the 'review' status check from this workflow.
-#   - Require the 'test' status check from ci.yml.
-#   - Enable "Require conversation resolution before merging" so the
-#     unresolved-thread gate below is meaningful.
+# Branch Protection Expectations (gitflow):
+#   - `develop`: require the 'review' + 'test' status checks, require a pull
+#     request, and enable "Require conversation resolution before merging".
+#   - `master`: require 'review' + 'test' + 'gitflow-guard' status checks,
+#     require a pull request, and enable "Require conversation resolution
+#     before merging" so the unresolved-thread gate below is meaningful.
+#
+# 'main' stays listed as a trigger so a future rename of the release lane does
+# not silently disable review.
 
 on:
   pull_request:
-    branches: [master, main]
+    branches: [develop, master, main]
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:

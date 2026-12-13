@@ -1,6 +1,7 @@
 name: CI
 
-# Lightweight gate for pull requests into `master`/`main`.
+# Gitflow gate for the two long-lived lanes: `develop` (integration, default
+# branch) and `master` (release).
 #
 # CI validates the SDW workspace: every `.sdw/specs/*.md` must pass authoring
 # validation, the workspace health check must pass, and the workspace
@@ -8,12 +9,17 @@ name: CI
 # landed (`src/`, `test/`), so the `test` job also runs `npm ci`,
 # `npm run build`, `npm test`, and `npm run smoke` after the spec gate — keep
 # this spec gate as the first step.
+#
+# The `gitflow-guard` job enforces the promotion rule: a pull request into
+# `master` must come from `release/<version>` or `hotfix/<version>`. It always
+# runs (and exits 0 for `develop` PRs and push runs) so it can be a required
+# status check on `master` without leaving checks pending.
 
 on:
   pull_request:
-    branches: [master, main]
+    branches: [develop, master, main]
   push:
-    branches: [master, main]
+    branches: [develop, master, main]
 
 permissions:
   contents: read
@@ -23,6 +29,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  gitflow-guard:
+    name: gitflow-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enforce gitflow promotion branches into master
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" || ! "$BASE_REF" =~ ^(master|main)$ ]]; then
+            echo "Not a pull request into the release lane (event=${EVENT_NAME:-unknown} base=${BASE_REF:-none}); gitflow promotion guard not applicable."
+            exit 0
+          fi
+          if [[ "$HEAD_REF" =~ ^(release|hotfix)/[^/]+$ ]]; then
+            echo "Promotion branch '${HEAD_REF}' -> '${BASE_REF}' is allowed."
+            exit 0
+          fi
+          echo "::error::Gitflow violation: pull requests into '${BASE_REF}' must come from 'release/<version>' or 'hotfix/<version>' (got '${HEAD_REF}'). Integrate the change into 'develop' and promote it through a release branch."
+          exit 1
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10

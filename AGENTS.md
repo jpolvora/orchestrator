@@ -314,15 +314,33 @@ Real values live in `/etc/orchestrator/*.env` (systemd) or the shell env
 own throwaway values (`WORKER_POLL_INTERVAL_MS=100`, heartbeat `200`, stub
 `CUSTOM_AGENT_BIN`) — never copy those to a real host.
 
-## 7. CI/CD & agentic code review
+## 7. Branching (gitflow), CI/CD & agentic code review
 
-- `master` is the only long-lived branch and the only PR target (plus `main` alias).
-  Any branch may PR into `master`. Merging requires `review` + `test` checks plus
-  conversation resolution.
+Gitflow is the repository branch model; it is enforced by GitHub branch
+protection plus the `gitflow-guard` CI job, not by convention alone.
+
+| Branch | Role | Opened from | PR target | Protection / rules |
+|---|---|---|---|---|
+| `master` | Release lane; always the last shipped state | — | — | required checks `test` + `review` + `gitflow-guard`, conversation resolution, no direct push, no force-push/delete |
+| `develop` | Integration lane; GitHub **default branch** | `master` (bootstrap only) | — | required checks `test` + `review`, conversation resolution, no direct push, no force-push/delete |
+| `feature/<slug>`, `bugfix/<slug>`, `chore/<slug>`, `refactor/<slug>` | One unit of work | `develop` | `develop` | auto-deleted after merge |
+| `release/<version>` | Freeze + stabilize a release; only fixes land here | `develop` | `master` | after merge, back-merge `master` → `develop` |
+| `hotfix/<version>` | Urgent production fix | `master` | `master` | after merge, back-merge `master` → `develop` |
+
+- Merge method: **merge commits only** (squash and rebase are disabled repo-wide)
+  so release merges and back-merges keep their history; merged branches are
+  deleted automatically.
+- `gitflow-guard` (job in `ci.yml`) fails any PR into `master` whose head is not
+  `release/*` or `hotfix/*`; it passes immediately for `develop` PRs and push runs.
+  `main` remains accepted as an alias of the release lane.
+- `.sdw/config.json` mirrors the model: `branching.strategy: gitflow` with
+  `workBranch`/`integrationBranch` = `develop`, so SDW feature branches start on
+  `develop` and delivery PRs target it.
 - `.github/workflows/agentic-code-review.yml` (job `review`): runs
   `jpolvora/agentic-code-reviewers` (`--stack Custom`, policy in
-  `.github/agentic-code-reviewers-prompt.md`), publishes threads, fails while any
-  thread is unresolved. Draft PRs skipped. Based on `wzp`.
+  `.github/agentic-code-reviewers-prompt.md`) on PRs into `develop` and `master`,
+  publishes threads, fails while any thread is unresolved. Draft PRs skipped.
+  Based on `wzp`.
 - `.github/workflows/ci.yml` (job `test`): validates every `.sdw/specs/0*.md` +
   `sdw-doctor` + the workspace configuration check (`sdw-config check`), then runs
   `npm ci`, `npm run build`, `npm test`, and `npm run smoke` (runtime source landed in `src/` + `test/`).

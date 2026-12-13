@@ -337,7 +337,7 @@ worker daemon + git against a temporary origin with a stub adapter by default;
 
 ```text
 orchestrator/
-├── .github/                  # CI + agentic code review (required on PRs to master)
+├── .github/                  # CI + agentic code review (gitflow gates on develop/master)
 ├── .agents/skills/           # SDW skills (pinned in skills-lock.json)
 ├── .sdw/
 │   ├── config.json           # SDW workspace config (scmProvider: github, role-aware)
@@ -411,10 +411,30 @@ Placeholder names used in docs/examples — real values live only in
 | `$ORCH_WORKSPACE_DIR` | Orchestrator tracking-workspace root (via `ORCH_WORKSPACE_DIR`; default beside the SQLite DB) |
 | `$WORKER_DATA_DIR` | Worker data root (via `WORKER_DATA_DIR`; holds `projects/{projectId}/clone` + per-run worktrees) |
 
-## CI/CD & code review
+## Branching model (gitflow) & CI/CD
 
-- `master` is the only long-lived branch; any branch may PR into `master`.
-- Merging requires `review` (agentic review) + `test` (CI) checks plus conversation resolution.
+Two long-lived branches; everything else is short-lived and deleted on merge.
+
+| Branch | Purpose | PR target |
+|---|---|---|
+| `develop` | Integration lane, GitHub **default branch** | `feature/*`, `bugfix/*`, `chore/*`, `refactor/*` PRs target it |
+| `master` | Release lane (last shipped state) | only `release/<version>` / `hotfix/<version>` PRs target it |
+
+```bash
+git switch develop && git pull --ff-only
+git switch -c feature/my-change        # work here, PR into develop
+# release:
+git switch -c release/0.0.2 develop    # freeze scope, PR into master
+# after the release PR merges: back-merge master into develop
+git switch develop && git merge --no-ff origin/master && git push
+# hotfix: branch hotfix/<version> from master, PR into master, then back-merge
+```
+
+- Merge commits are the only allowed merge method (squash/rebase disabled), and
+  merged branches are deleted automatically.
+- `develop` requires `review` (agentic review) + `test` (CI) plus conversation
+  resolution. `master` additionally requires `gitflow-guard`, which fails any PR
+  whose head is not `release/*` or `hotfix/*`.
 - The `test` job runs the workspace configuration check (`sdw-config check`) in addition to
   the spec validation, `sdw-doctor`, build, test, and `npm run smoke` gates.
 - Reviewer: `github.com/jpolvora/agentic-code-reviewers` (`--stack Custom`,

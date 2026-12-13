@@ -36,12 +36,12 @@
   "useWorktrees": false,
   "useFeatureBranches": true,
   "branching": {
-    "strategy": "github",
+    "strategy": "gitflow",
     "featurePrefix": "feature/",
-    "workBranch": null,
-    "integrationBranch": "master",
-    "updateWorkBranch": false,
-    "syncWorkBranchAfterMerge": false,
+    "workBranch": "develop",
+    "integrationBranch": "develop",
+    "updateWorkBranch": true,
+    "syncWorkBranchAfterMerge": true,
     "pushSyncedWorkBranch": false
   },
   "scmProvider": "github",
