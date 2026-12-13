@@ -6,6 +6,12 @@
 (function () {
   var app = document.getElementById('app');
   var banner = document.getElementById('ws-banner');
+  var sidebar = document.getElementById('sidebar');
+  var sidebarProjectList = document.getElementById('sidebar-project-list');
+  var sidebarWorkerList = document.getElementById('sidebar-worker-list');
+  var navDashboard = document.getElementById('nav-dashboard');
+  var wsIndicator = document.getElementById('ws-indicator');
+  var wsIndicatorText = document.getElementById('ws-indicator-text');
   var ws = null;
   var wsReconnects = 0;
   var wsWanted = false;
@@ -28,13 +34,102 @@
   }
 
   function showBanner(text) {
-    banner.textContent = text;
-    banner.classList.remove('hidden');
+    if (banner) {
+      banner.textContent = text;
+      banner.classList.remove('hidden');
+    }
+    if (wsIndicator) wsIndicator.classList.add('is-disconnected');
+    if (wsIndicatorText) wsIndicatorText.textContent = 'Disconnected';
   }
 
   function hideBanner() {
-    banner.classList.add('hidden');
-    banner.textContent = '';
+    if (banner) {
+      banner.classList.add('hidden');
+      banner.textContent = '';
+    }
+    if (wsIndicator) wsIndicator.classList.remove('is-disconnected');
+    if (wsIndicatorText) wsIndicatorText.textContent = 'Connected';
+  }
+
+  function setShell(viewName, currentProjectId) {
+    var isLogin = viewName === 'login';
+    if (document.body) {
+      if (isLogin) document.body.classList.add('is-login');
+      else document.body.classList.remove('is-login');
+    }
+    if (sidebar) {
+      if (isLogin) sidebar.classList.add('hidden');
+      else sidebar.classList.remove('hidden');
+    }
+    if (navDashboard) {
+      if (viewName === 'dashboard') {
+        navDashboard.setAttribute('aria-current', 'page');
+      } else {
+        navDashboard.removeAttribute('aria-current');
+      }
+    }
+    if (sidebarProjectList) {
+      var links = sidebarProjectList.querySelectorAll('a[data-project-id]');
+      for (var i = 0; i < links.length; i++) {
+        var link = links[i];
+        if (viewName === 'project' &&
+            link.getAttribute('data-project-id') === String(currentProjectId || '')) {
+          link.setAttribute('aria-current', 'page');
+        } else {
+          link.removeAttribute('aria-current');
+        }
+      }
+    }
+  }
+
+  function sidebarWorkerItemHtml(w) {
+    var status = String(w.status || '');
+    return '<li><a href="#/">' + escapeHtml(w.name) +
+      ' <span class="status status-' + escapeHtml(status) + '">' + escapeHtml(status) + '</span>' +
+      ' <span class="muted">slots total ' + escapeHtml(String(w.slotsTotal)) +
+      ', busy ' + escapeHtml(String(w.slotsBusy)) +
+      ', available ' + escapeHtml(String(w.slotsAvailable)) + '</span></a></li>';
+  }
+
+  function renderSidebar(projects, workers, viewName, currentProjectId) {
+    if (sidebarProjectList) {
+      var projectRows = Array.isArray(projects) ? projects : [];
+      sidebarProjectList.innerHTML = projectRows.length
+        ? projectRows.map(function (p) {
+          var current = viewName === 'project' &&
+            String(p.id) === String(currentProjectId || '');
+          return '<li><a data-project-id="' + escapeHtml(p.id) +
+            '" href="#/projects/' + encodeURIComponent(p.id) + '"' +
+            (current ? ' aria-current="page"' : '') + '>' +
+            escapeHtml(p.name) + '</a></li>';
+        }).join('')
+        : '<li><span class="muted">No projects</span></li>';
+    }
+    if (sidebarWorkerList) {
+      var workerRows = Array.isArray(workers) ? workers : [];
+      sidebarWorkerList.innerHTML = workerRows.length
+        ? workerRows.map(sidebarWorkerItemHtml).join('')
+        : '<li><span class="muted">No workers</span></li>';
+    }
+    setShell(viewName, currentProjectId);
+  }
+
+  function refreshSidebar(viewName, currentProjectId) {
+    if (!sidebarProjectList && !sidebarWorkerList) return Promise.resolve(null);
+    return Promise.all([
+      api('GET', '/api/v1/projects'),
+      api('GET', '/api/v1/workers')
+    ]).then(function (results) {
+      if (viewName === 'dashboard' && viewState.name !== 'dashboard') return null;
+      if (viewName === 'project' && viewState.name !== 'project') return null;
+      if (viewName === 'run' && viewState.name !== 'run') return null;
+      var projects = results[0].status === 200 && Array.isArray(results[0].body)
+        ? results[0].body : [];
+      var workers = results[1].status === 200 && Array.isArray(results[1].body)
+        ? results[1].body : [];
+      renderSidebar(projects, workers, viewName, currentProjectId);
+      return null;
+    }).catch(function () { return null; });
   }
 
   function escapeHtml(value) {
@@ -142,6 +237,7 @@
     closeWs();
     clearTimers();
     viewState.name = 'login';
+    setShell('login');
     app.innerHTML =
       '<h1>Sign in</h1>' +
       '<form id="login-form"><label>Maintainer password ' +
@@ -180,7 +276,9 @@
         ' <button type="button" data-action="deny" data-worker-id="' +
         escapeHtml(w.id) + '">Deny</button>';
     }
-    return '<li>' + escapeHtml(w.name) +
+    return '<li class="worker-row">' + escapeHtml(w.name) +
+      ' <span class="status status-' + escapeHtml(String(w.status || '')) + '">' +
+      escapeHtml(String(w.status || '')) + '</span>' +
       ' <span class="muted">slots total ' + escapeHtml(String(w.slotsTotal)) +
       ', busy ' + escapeHtml(String(w.slotsBusy)) +
       ', available ' + escapeHtml(String(w.slotsAvailable)) + '</span>' +
@@ -191,6 +289,7 @@
     closeWs();
     clearTimers();
     viewState.name = 'dashboard';
+    setShell('dashboard');
     app.innerHTML = '<h1>Dashboard</h1><p class="muted">Loading…</p>';
     Promise.all([
       api('GET', '/api/v1/projects'),
@@ -213,6 +312,7 @@
       var dispatches = dispatchesRes.body || [];
       var online = onlineCount(workers);
       var queued = dispatches.filter(function (d) { return d.status === 'queued'; }).length;
+      renderSidebar(projects, workers, 'dashboard', null);
       var html = '<h1>Dashboard</h1>';
       html += '<section class="card"><h2>Workers online: ' + online +
         ' <span class="muted">(' + workers.length + ' total)</span></h2>' +
@@ -230,8 +330,14 @@
         '<p id="project-error" class="error" role="alert"></p>' +
         '<ul id="project-list" class="list">' +
         projects.map(function (p) {
-          return '<li><a href="#/projects/' + encodeURIComponent(p.id) + '">' +
-            escapeHtml(p.name) + '</a></li>';
+          return '<li class="project-row"><a href="#/projects/' + encodeURIComponent(p.id) + '">' +
+            escapeHtml(p.name) + '</a>' +
+            (p.repoUrl
+              ? ' <span class="mono muted repo-url">' + escapeHtml(p.repoUrl) + '</span>'
+              : '') +
+            (p.branch
+              ? ' <span class="muted branch">' + escapeHtml(p.branch) + '</span>'
+              : '') + '</li>';
         }).join('') + '</ul></section>';
       html += '<section class="card"><h2>Recent runs</h2>';
       if (!runs.length) {
@@ -253,6 +359,7 @@
           if (viewState.name !== 'dashboard') return;
           if (result.status === 200 && Array.isArray(result.body)) {
             workerList.innerHTML = result.body.map(workerItemHtml).join('');
+            renderSidebar(projects, result.body, 'dashboard', null);
           } else if (onRefreshFailed) {
             onRefreshFailed(result);
           }
@@ -351,11 +458,28 @@
           if (result.status === 201 && result.body) {
             // AC2: show the new project without a reload.
             var li = document.createElement('li');
+            li.className = 'project-row';
             var link = document.createElement('a');
             link.href = '#/projects/' + encodeURIComponent(result.body.id);
             link.textContent = result.body.name;
             li.appendChild(link);
+            if (result.body.repoUrl) {
+              var repoSpan = document.createElement('span');
+              repoSpan.className = 'mono muted repo-url';
+              repoSpan.textContent = result.body.repoUrl;
+              li.appendChild(document.createTextNode(' '));
+              li.appendChild(repoSpan);
+            }
+            if (result.body.branch) {
+              var branchSpan = document.createElement('span');
+              branchSpan.className = 'muted branch';
+              branchSpan.textContent = result.body.branch;
+              li.appendChild(document.createTextNode(' '));
+              li.appendChild(branchSpan);
+            }
             list.appendChild(li);
+            projects.push(result.body);
+            renderSidebar(projects, workers, 'dashboard', null);
             input.value = '';
             repoInput.value = '';
             branchInput.value = '';
@@ -429,13 +553,15 @@
     closeWs();
     clearTimers();
     viewState.name = 'project';
+    setShell('project', projectId);
     app.innerHTML = '<p class="muted">Loading…</p>';
     Promise.all([
       api('GET', '/api/v1/projects/' + encodeURIComponent(projectId)),
       api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/tasks'),
       api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/assignments'),
       api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/workspace'),
-      api('GET', '/api/v1/workers')
+      api('GET', '/api/v1/workers'),
+      api('GET', '/api/v1/projects')
     ]).then(function (results) {
       if (viewState.name !== 'project') return;
       var projectRes = results[0];
@@ -453,9 +579,12 @@
       var assignments = results[2].status === 200 && Array.isArray(results[2].body)
         ? results[2].body : [];
       var workspace = results[3].status === 200 ? results[3].body : null;
-      var approvedWorkers = results[4].status === 200 && Array.isArray(results[4].body)
-        ? results[4].body.filter(function (w) { return w.status === 'approved'; })
-        : [];
+      var allWorkers = results[4].status === 200 && Array.isArray(results[4].body)
+        ? results[4].body : [];
+      var approvedWorkers = allWorkers.filter(function (w) { return w.status === 'approved'; });
+      var sidebarProjects = results[5] && results[5].status === 200 && Array.isArray(results[5].body)
+        ? results[5].body : [];
+      renderSidebar(sidebarProjects, allWorkers, 'project', projectId);
       var html = '<p><a href="#/">← Dashboard</a></p><h1>' + escapeHtml(project.name) + '</h1>' +
         '<p class="muted">Repository: ' + escapeHtml(project.repoUrl || '—') +
         ' · Branch: ' + escapeHtml(project.branch || '—') + '</p>';
@@ -847,6 +976,8 @@
     closeWs();
     clearTimers();
     viewState = { name: 'run', runId: null, dispatchId: dispatchId, status: 'loading', dispatchStatus: 'loading', runStatus: '' };
+    setShell('run');
+    refreshSidebar('run', null);
     app.innerHTML = '<p class="muted">Loading run…</p>';
     api('GET', '/api/v1/dispatches/' + encodeURIComponent(dispatchId)).then(function (result) {
       if (viewState.name !== 'run' || viewState.dispatchId !== dispatchId) return;
