@@ -9,6 +9,8 @@ export interface WorkerConfig {
   pollIntervalMs: number;
   heartbeatIntervalMs: number;
   capabilities: string[];
+  /** True when WORKER_CAPABILITIES was unset/blank: probe adapters at startup. */
+  capabilitiesAuto: boolean;
   workerKey: string | null;
   /** Manually configured concurrent-job capacity (WORKER_SLOTS, default 2). */
   slotsTotal: number;
@@ -30,13 +32,12 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
 
 function parseCapabilities(raw: string | undefined): string[] {
   if (!raw || !raw.trim()) {
-    return ['opencode'];
+    return [];
   }
-  const list = raw
+  return raw
     .split(',')
     .map((entry) => entry.trim())
     .filter(Boolean);
-  return list.length > 0 ? list : ['opencode'];
 }
 
 /**
@@ -67,6 +68,7 @@ export function resolveWorkerConfig(
       DEFAULT_HEARTBEAT_INTERVAL_MS,
     ),
     capabilities: parseCapabilities(env.WORKER_CAPABILITIES),
+    capabilitiesAuto: !env.WORKER_CAPABILITIES || !env.WORKER_CAPABILITIES.trim(),
     workerKey: (env.WORKER_KEY ?? '').trim() || null,
     slotsTotal: parsePositiveInt(env.WORKER_SLOTS, 2),
   };

@@ -172,6 +172,21 @@
 
   /* ---------- dashboard (AC1, AC2) ---------- */
 
+  function workerItemHtml(w) {
+    var actions = '';
+    if (w.status === 'pending') {
+      actions = ' <button type="button" data-action="approve" data-worker-id="' +
+        escapeHtml(w.id) + '">Approve</button>' +
+        ' <button type="button" data-action="deny" data-worker-id="' +
+        escapeHtml(w.id) + '">Deny</button>';
+    }
+    return '<li>' + escapeHtml(w.name) +
+      ' <span class="muted">slots total ' + escapeHtml(String(w.slotsTotal)) +
+      ', busy ' + escapeHtml(String(w.slotsBusy)) +
+      ', available ' + escapeHtml(String(w.slotsAvailable)) + '</span>' +
+      actions + '</li>';
+  }
+
   function renderDashboard() {
     closeWs();
     clearTimers();
@@ -202,16 +217,16 @@
       html += '<section class="card"><h2>Workers online: ' + online +
         ' <span class="muted">(' + workers.length + ' total)</span></h2>' +
         '<p id="queued-count">Queued dispatches: ' + queued + '</p>' +
+        '<p id="worker-action-error" class="error" role="alert"></p>' +
         '<ul id="worker-list" class="list">' +
-        workers.map(function (w) {
-          return '<li>' + escapeHtml(w.name) +
-            ' <span class="muted">slots total ' + escapeHtml(String(w.slotsTotal)) +
-            ', busy ' + escapeHtml(String(w.slotsBusy)) +
-            ', available ' + escapeHtml(String(w.slotsAvailable)) + '</span></li>';
-        }).join('') + '</ul></section>';
+        workers.map(workerItemHtml).join('') + '</ul></section>';
       html += '<section class="card"><h2>Projects</h2>' +
         '<form id="project-form" class="row"><input id="project-name" type="text" ' +
-        'placeholder="New project name" required /> <button type="submit">Create</button></form>' +
+        'placeholder="New project name" required /> ' +
+        '<input id="project-repo-url" type="text" placeholder="Repository URL" required /> ' +
+        '<input id="project-branch" type="text" ' +
+        'placeholder="Branch (defaults to repo default branch)" /> ' +
+        '<button type="submit">Create</button></form>' +
         '<p id="project-error" class="error" role="alert"></p>' +
         '<ul id="project-list" class="list">' +
         projects.map(function (p) {
@@ -232,12 +247,72 @@
       html += '</section>';
       app.innerHTML = html;
       var list = document.getElementById('project-list');
+      var workerList = document.getElementById('worker-list');
+      function refreshWorkerList() {
+        return api('GET', '/api/v1/workers').then(function (result) {
+          if (viewState.name !== 'dashboard') return;
+          if (result.status === 200 && Array.isArray(result.body)) {
+            workerList.innerHTML = result.body.map(workerItemHtml).join('');
+          }
+        });
+      }
+      workerList.addEventListener('click', function (event) {
+        var button = event.target.closest('button[data-action]');
+        if (!button) return;
+        var workerId = button.getAttribute('data-worker-id');
+        var action = button.getAttribute('data-action');
+        var errorEl = document.getElementById('worker-action-error');
+        if (action === 'approve') {
+          api('POST', '/api/v1/workers/' + encodeURIComponent(workerId) + '/approve', {})
+            .then(function (result) {
+              if (viewState.name !== 'dashboard') return;
+              if (result.status === 200 && result.body && result.body.key) {
+                var existing = document.getElementById('issued-worker-key');
+                if (existing) existing.remove();
+                var workerName = (result.body.worker && result.body.worker.name) || workerId;
+                var panel = document.createElement('div');
+                panel.id = 'issued-worker-key';
+                panel.className = 'card';
+                panel.innerHTML =
+                  '<h3>Worker key for ' + escapeHtml(workerName) + '</h3>' +
+                  '<p>Copy this key now — it will not be shown again.</p>' +
+                  '<p><code>' + escapeHtml(result.body.key) + '</code></p>' +
+                  '<p>Store it as <code>WORKER_KEY</code> in the worker env file ' +
+                  '(<code>systemd/worker.env</code>) and restart the worker service.</p>';
+                workerList.parentNode.insertBefore(panel, workerList.nextSibling);
+                if (errorEl) errorEl.textContent = '';
+              } else if (errorEl) {
+                errorEl.textContent =
+                  (result.body && result.body.message) || 'Approve failed.';
+              }
+              return refreshWorkerList();
+            });
+        } else if (action === 'deny') {
+          api('POST', '/api/v1/workers/' + encodeURIComponent(workerId) + '/deny', {})
+            .then(function (result) {
+              if (viewState.name !== 'dashboard') return;
+              if (result.status !== 200 && errorEl) {
+                errorEl.textContent =
+                  (result.body && result.body.message) || 'Deny failed.';
+              } else if (errorEl) {
+                errorEl.textContent = '';
+              }
+              return refreshWorkerList();
+            });
+        }
+      });
       document.getElementById('project-form').addEventListener('submit', function (event) {
         event.preventDefault();
         var input = document.getElementById('project-name');
+        var repoInput = document.getElementById('project-repo-url');
+        var branchInput = document.getElementById('project-branch');
         var name = input.value.trim();
+        var repoUrl = repoInput.value.trim();
+        var branch = branchInput.value.trim();
         if (!name) return;
-        api('POST', '/api/v1/projects', { name: name }).then(function (result) {
+        api('POST', '/api/v1/projects', {
+          name: name, repoUrl: repoUrl, branch: branch || undefined
+        }).then(function (result) {
           if (result.status === 201 && result.body) {
             // AC2: show the new project without a reload.
             var li = document.createElement('li');
@@ -247,6 +322,8 @@
             li.appendChild(link);
             list.appendChild(li);
             input.value = '';
+            repoInput.value = '';
+            branchInput.value = '';
             document.getElementById('project-error').textContent = '';
           } else {
             document.getElementById('project-error').textContent =
@@ -281,6 +358,38 @@
       renderMarkdown(task.specMarkdown) + '</div></div></div>';
   }
 
+  function shortSha(sha) {
+    return sha ? escapeHtml(String(sha).slice(0, 7)) : '—';
+  }
+
+  function assignmentItemHtml(a) {
+    return '<li><strong>' + escapeHtml(a.workerName || a.workerId || '') + '</strong> ' +
+      '<span class="muted">' + escapeHtml(a.status || '') + '</span> ' +
+      '<span class="muted">worker ' + escapeHtml(a.workerStatus || '—') + '</span> ' +
+      '<span class="muted">head ' + shortSha(a.headSha) + '</span>' +
+      (a.error
+        ? ' <span class="error">' + escapeHtml(a.error) + '</span>'
+        : '') + '</li>';
+  }
+
+  function assignmentsListHtml(list) {
+    var rows = Array.isArray(list) ? list : [];
+    if (!rows.length) return '<li class="muted">No assignments yet.</li>';
+    return rows.map(assignmentItemHtml).join('');
+  }
+
+  function workspaceHtml(ws) {
+    if (!ws) return '<p class="muted">No tracking workspace yet.</p>';
+    var html = '<p>Status: <strong>' + escapeHtml(ws.status || 'absent') + '</strong></p>' +
+      '<p>Head: ' + shortSha(ws.headSha) + '</p>' +
+      '<p>Branch: ' + escapeHtml(ws.branch || '—') + '</p>' +
+      '<p>Delivery branch: ' + escapeHtml(ws.deliveryBranch || '—') + '</p>';
+    if (ws.error) {
+      html += '<p class="error">' + escapeHtml(ws.error) + '</p>';
+    }
+    return html;
+  }
+
   function renderProject(projectId) {
     closeWs();
     clearTimers();
@@ -288,7 +397,10 @@
     app.innerHTML = '<p class="muted">Loading…</p>';
     Promise.all([
       api('GET', '/api/v1/projects/' + encodeURIComponent(projectId)),
-      api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/tasks')
+      api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/tasks'),
+      api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/assignments'),
+      api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/workspace'),
+      api('GET', '/api/v1/workers')
     ]).then(function (results) {
       if (viewState.name !== 'project') return;
       var projectRes = results[0];
@@ -303,7 +415,34 @@
       }
       var project = projectRes.body;
       var tasks = tasksRes.body || [];
-      var html = '<p><a href="#/">← Dashboard</a></p><h1>' + escapeHtml(project.name) + '</h1>';
+      var assignments = results[2].status === 200 && Array.isArray(results[2].body)
+        ? results[2].body : [];
+      var workspace = results[3].status === 200 ? results[3].body : null;
+      var approvedWorkers = results[4].status === 200 && Array.isArray(results[4].body)
+        ? results[4].body.filter(function (w) { return w.status === 'approved'; })
+        : [];
+      var html = '<p><a href="#/">← Dashboard</a></p><h1>' + escapeHtml(project.name) + '</h1>' +
+        '<p class="muted">Repository: ' + escapeHtml(project.repoUrl || '—') +
+        ' · Branch: ' + escapeHtml(project.branch || '—') + '</p>';
+      html += '<section class="card"><h2>Prepare</h2>';
+      if (approvedWorkers.length) {
+        html += '<label>Worker <select id="prepare-worker">' +
+          approvedWorkers.map(function (w) {
+            return '<option value="' + escapeHtml(w.id) + '">' +
+              escapeHtml(w.name) + '</option>';
+          }).join('') + '</select></label> ' +
+          '<button id="prepare-project" type="button">Prepare</button>';
+      } else {
+        html += '<p class="muted">No approved workers available.</p>';
+      }
+      html += '<p id="prepare-error" class="error" role="alert"></p></section>';
+      html += '<section class="card"><h2>Assignments</h2>' +
+        '<ul id="project-assignments" class="list">' +
+        assignmentsListHtml(assignments) + '</ul></section>';
+      html += '<section class="card"><h2>Tracking workspace</h2>' +
+        '<div id="project-workspace">' + workspaceHtml(workspace) + '</div>' +
+        '<p><button id="pull-workspace" type="button">Pull tracking</button></p>' +
+        '<p id="workspace-error" class="error" role="alert"></p></section>';
       html += '<section class="card"><h2>New task</h2>' +
         '<form id="task-form"><label>Title <input id="task-title" type="text" required /></label>' +
         '<label>Spec markdown <textarea id="task-spec"></textarea></label>' +
@@ -313,6 +452,69 @@
       html += '<section class="card"><h2>Backlog</h2><ul id="task-list" class="list">' +
         tasks.map(taskItemHtml).join('') + '</ul></section>';
       app.innerHTML = html;
+
+      function refreshAssignments() {
+        return api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/assignments')
+          .then(function (result) {
+            if (viewState.name !== 'project') return;
+            var el = document.getElementById('project-assignments');
+            if (el && result.status === 200) {
+              el.innerHTML = assignmentsListHtml(result.body);
+            }
+          });
+      }
+
+      function refreshWorkspace() {
+        return api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/workspace')
+          .then(function (result) {
+            if (viewState.name !== 'project') return;
+            var el = document.getElementById('project-workspace');
+            if (el && result.status === 200) {
+              el.innerHTML = workspaceHtml(result.body);
+            }
+          });
+      }
+
+      var prepareBtn = document.getElementById('prepare-project');
+      if (prepareBtn) {
+        prepareBtn.addEventListener('click', function () {
+          var select = document.getElementById('prepare-worker');
+          var workerId = select ? select.value : '';
+          if (!workerId) return;
+          var prepareError = document.getElementById('prepare-error');
+          api('POST', '/api/v1/projects/' + encodeURIComponent(projectId) + '/prepare', {
+            workerId: workerId
+          }).then(function (result) {
+            if (viewState.name !== 'project') return;
+            if (result.status === 200) {
+              if (prepareError) prepareError.textContent = '';
+              return Promise.all([refreshAssignments(), refreshWorkspace()]);
+            }
+            if (prepareError) {
+              prepareError.textContent =
+                (result.body && result.body.message) || 'Prepare failed.';
+            }
+            return null;
+          });
+        });
+      }
+
+      var pullBtn = document.getElementById('pull-workspace');
+      if (pullBtn) {
+        pullBtn.addEventListener('click', function () {
+          var workspaceError = document.getElementById('workspace-error');
+          api('POST', '/api/v1/projects/' + encodeURIComponent(projectId) + '/workspace/pull', {})
+            .then(function (result) {
+              if (viewState.name !== 'project') return null;
+              if (workspaceError) {
+                workspaceError.textContent = result.status === 200
+                  ? ''
+                  : ((result.body && result.body.message) || 'Pull tracking failed.');
+              }
+              return refreshWorkspace();
+            });
+        });
+      }
 
       var specInput = document.getElementById('task-spec');
       var preview = document.getElementById('task-preview');

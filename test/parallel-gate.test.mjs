@@ -192,6 +192,7 @@ function makeConfig(harness, { dataDir, key = null, name = 'gate-worker', slots 
     ORCHESTRATOR_URL: harness.base,
     WORKER_NAME: name,
     WORKER_DATA_DIR: dataDir,
+    WORKER_CAPABILITIES: 'opencode',
     WORKER_SLOTS: slots,
     ...(key ? { WORKER_KEY: key } : {}),
   });
@@ -421,6 +422,7 @@ test('00004-AC7 role orchestrator plus role worker completes subscribe/approve/p
       ORCHESTRATOR_URL: base,
       WORKER_NAME: 'install-worker',
       WORKER_DATA_DIR: dataDir,
+      WORKER_CAPABILITIES: 'opencode',
       WORKER_SLOTS: '2',
       WORKER_KEY: key,
     });

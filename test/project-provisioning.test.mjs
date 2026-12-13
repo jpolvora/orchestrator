@@ -190,6 +190,7 @@ function makeConfig(harness, { dataDir, key, name = 'provision-worker', slotsTot
     ORCHESTRATOR_URL: harness.base,
     WORKER_NAME: name,
     WORKER_DATA_DIR: dataDir,
+    WORKER_CAPABILITIES: 'opencode',
     WORKER_KEY: key,
   });
   return {

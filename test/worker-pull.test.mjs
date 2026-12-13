@@ -193,6 +193,7 @@ function makeConfig(harness, { dataDir, key = null, name = 'test-worker', poll =
     ORCHESTRATOR_URL: harness.base,
     WORKER_NAME: name,
     WORKER_DATA_DIR: dataDir,
+    WORKER_CAPABILITIES: 'opencode',
     ...(key ? { WORKER_KEY: key } : {}),
   });
   return { ...base, pollIntervalMs: poll, heartbeatIntervalMs: heartbeat };
