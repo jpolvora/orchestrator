@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Worker monitoring</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" aria-label="Sidebar">
+      <div class="brand"><a href="#/">Worker monitoring</a></div>
+      <nav class="sidebar-nav" aria-label="Primary">
+        <a id="nav-overview" class="nav-link" href="#/" aria-current="page">Overview</a>
+        <a id="nav-jobs" class="nav-link" href="#/jobs">Jobs</a>
+        <a id="nav-history" class="nav-link" href="#/history">History</a>
+        <a id="nav-schedules" class="nav-link" href="#/schedules">Schedules</a>
+        <a id="nav-config" class="nav-link" href="#/config">Config</a>
+      </nav>
+      <div class="sidebar-footer">
+        <div id="conn-indicator" class="ws-indicator">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="conn-indicator-text">Connecting</span>
+        </div>
+      </div>
+    </aside>
+    <main id="app" class="content" aria-live="polite">
+      <h1>Worker monitoring</h1>
+      <p class="muted">Loading…</p>
+    </main>
+  </div>
+  <script src="/app.js" defer></script>
+</body>
+</html>
