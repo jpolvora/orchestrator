@@ -196,6 +196,10 @@ export class WorkerDaemon {
       }
     }
     await this.ensureIdentity();
+    // Re-advertise current capabilities/slots after a persisted-identity
+    // restart (detection above ran before ensureIdentity, so the config is
+    // current); syncSlots no-ops without an effective key.
+    await this.syncSlots();
     this.connectWs();
     logEvent('info', 'worker_loop_started', {
       workerName: this.config.workerName,
@@ -612,30 +616,32 @@ export class WorkerDaemon {
     const baseUrl = this.config.orchestratorUrl;
     const key = this.effectiveKey();
     const heartbeatTimer = setInterval(() => {
-      void this.client.postHeartbeat(baseUrl, key, this.slotStatus()).then(
-        () => {
-          entry.heartbeatFailures = 0;
-          this.refreshGlobalHeartbeatFailures();
-        },
-        (error: unknown) => {
-          entry.heartbeatFailures += 1;
-          this.refreshGlobalHeartbeatFailures();
-          logEvent('warn', 'heartbeat_failed', {
-            dispatchId: dispatch.id,
-            runId: run.id,
-            consecutiveFailures: entry.heartbeatFailures,
-            message: messageOf(error),
-          });
-          if (entry.heartbeatFailures >= HEARTBEAT_KILL_THRESHOLD) {
-            killedByHeartbeat = true;
-            logEvent('error', 'heartbeat_kill_switch', {
+      void this.client
+        .postHeartbeat(baseUrl, key, this.slotStatus(), this.config.capabilities)
+        .then(
+          () => {
+            entry.heartbeatFailures = 0;
+            this.refreshGlobalHeartbeatFailures();
+          },
+          (error: unknown) => {
+            entry.heartbeatFailures += 1;
+            this.refreshGlobalHeartbeatFailures();
+            logEvent('warn', 'heartbeat_failed', {
               dispatchId: dispatch.id,
               runId: run.id,
+              consecutiveFailures: entry.heartbeatFailures,
+              message: messageOf(error),
             });
-            controller.abort();
-          }
-        },
-      );
+            if (entry.heartbeatFailures >= HEARTBEAT_KILL_THRESHOLD) {
+              killedByHeartbeat = true;
+              logEvent('error', 'heartbeat_kill_switch', {
+                dispatchId: dispatch.id,
+                runId: run.id,
+              });
+              controller.abort();
+            }
+          },
+        );
     }, this.config.heartbeatIntervalMs);
     let logChain: Promise<void> = Promise.resolve();
     const onChunk = (chunk: string): void => {
@@ -845,6 +851,7 @@ export class WorkerDaemon {
         this.config.orchestratorUrl,
         this.effectiveKey(),
         this.slotStatus(),
+        this.config.capabilities,
       );
     } catch (error) {
       logEvent('warn', 'slots_sync_failed', {

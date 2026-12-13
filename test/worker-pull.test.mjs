@@ -632,3 +632,94 @@ test('no detected adapters: subscribes empty and never polls/claims queued work 
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('persisted identity re-advertises detected capabilities on first heartbeat (CR-002)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-cap-restart-'));
+  let daemon;
+  try {
+    writeFileSync(
+      join(dataDir, 'identity.json'),
+      JSON.stringify({ workerId: 'w-persisted', workerKey: 'persisted-key', name: 'persisted-worker' }),
+    );
+    const calls = {
+      workerId: 'w-persisted',
+      subscribeCaps: null,
+      poll: 0,
+      claim: 0,
+      queued: false,
+      heartbeats: [],
+    };
+    const base = resolveWorkerConfig({
+      ORCHESTRATOR_URL: 'http://127.0.0.1:1',
+      WORKER_NAME: 'persisted-worker',
+      WORKER_DATA_DIR: dataDir,
+    });
+    assert.equal(base.capabilitiesAuto, true);
+    const client = {
+      ...makeFakeClient(calls),
+      async postHeartbeat(_baseUrl, _key, slots, capabilities) {
+        calls.heartbeats.push({
+          slots,
+          capabilities: capabilities ? [...capabilities] : capabilities,
+        });
+      },
+    };
+    daemon = new WorkerDaemon({
+      config: { ...base, pollIntervalMs: 50, heartbeatIntervalMs: 200 },
+      client,
+      capabilityProbe: async (agentType) => agentType === 'agy',
+    });
+    await daemon.start();
+    await waitFor(() => (calls.heartbeats.length > 0 ? calls.heartbeats : null));
+    // Detection ran before ensureIdentity, so the first heartbeat after a
+    // persisted-identity restart already carries the freshly detected set,
+    // and no fresh subscribe happened.
+    assert.equal(calls.subscribeCaps, null);
+    assert.deepEqual(calls.heartbeats[0].capabilities, ['agy']);
+    assert.equal(calls.heartbeats[0].slots.total, base.slotsTotal);
+  } finally {
+    if (daemon) await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('real heartbeat client advertises capabilities and never sends an empty array (CR-002)', async () => {
+  const harness = await startHarness({ auth: true });
+  try {
+    const session = await loginSession(harness);
+    const { worker, key } = await setupApprovedWorker(harness, session, 'heartbeat-caps');
+    const workerCaps = async () => {
+      const response = await api(harness.base, 'GET', '/api/v1/workers', undefined, {
+        cookie: session.cookie,
+      });
+      assert.equal(response.status, 200);
+      return response.body.find((entry) => entry.id === worker.id)?.capabilities;
+    };
+    assert.deepEqual(await workerCaps(), ['opencode']);
+
+    await realWorkerClient.postHeartbeat(harness.base, key, undefined, ['agy', 'cursor']);
+    assert.deepEqual(await workerCaps(), ['agy', 'cursor']);
+
+    // Empty/omitted capabilities must be omitted from the payload (the
+    // server rejects []) and leave the stored advertisement unchanged.
+    await realWorkerClient.postHeartbeat(
+      harness.base,
+      key,
+      { total: 2, busy: 0, available: 2 },
+      [],
+    );
+    await realWorkerClient.postHeartbeat(harness.base, key, undefined, undefined);
+    assert.deepEqual(await workerCaps(), ['agy', 'cursor']);
+
+    // Slots and capabilities travel together.
+    await realWorkerClient.postHeartbeat(
+      harness.base,
+      key,
+      { total: 3, busy: 1, available: 2 },
+      ['opencode'],
+    );
+    assert.deepEqual(await workerCaps(), ['opencode']);
+  } finally {
+    await harness.stop();
+  }
+});

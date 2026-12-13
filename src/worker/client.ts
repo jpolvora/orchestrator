@@ -146,6 +146,7 @@ export interface WorkerClient {
     baseUrl: string,
     key: string | null,
     slots?: SlotReport,
+    capabilities?: string[],
   ): Promise<void>;
   postRunLog(
     baseUrl: string,
@@ -229,13 +230,18 @@ export const realWorkerClient: WorkerClient = {
     return body as ClaimedJob;
   },
 
-  async postHeartbeat(baseUrl, key, slots) {
+  async postHeartbeat(baseUrl, key, slots, capabilities) {
     const { status, body } = await request(
       baseUrl,
       key,
       'POST',
       '/api/v1/workers/heartbeat',
-      slots ? { slots } : {},
+      slots || capabilities
+        ? {
+            ...(slots ? { slots } : {}),
+            ...(capabilities?.length ? { capabilities } : {}),
+          }
+        : {},
     );
     throwIfError(status, body, 'worker heartbeat');
   },

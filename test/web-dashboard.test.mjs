@@ -497,6 +497,22 @@ test('dashboard pairing, project form and prepare/workspace panels (AC1-AC3)', a
     assert.match(appJs, /\/prepare/);
     assert.match(appJs, /\/workspace\/pull/);
 
+    // CR-003: project view auto-refreshes assignments + workspace every 5s.
+    assert.match(
+      appJs,
+      /timers\.push\(setInterval\(function \(\) \{[\s\S]*?viewState\.name === 'project'[\s\S]*?refreshAssignments\(\)[\s\S]*?refreshWorkspace\(\)[\s\S]*?\}, 5000\)\)/,
+    );
+
+    // CR-004: approve/deny disable both buttons for the worker while the
+    // POST is in flight, and a failed request surfaces an error + re-enables.
+    assert.match(appJs, /candidate\.getAttribute\('data-worker-id'\) === workerId/);
+    assert.match(appJs, /candidate\.disabled = disabled/);
+    assert.match(appJs, /setActionButtonsDisabled\(true\)/);
+    assert.match(appJs, /setActionButtonsDisabled\(false\)/);
+    assert.match(appJs, /\.catch\(function \(\) \{/);
+    assert.ok((appJs.match(/Approve failed\./g) || []).length >= 2);
+    assert.ok((appJs.match(/Deny failed\./g) || []).length >= 2);
+
     // API flow behind the panels: approve returns the key once, deny flips
     // status, and a project created with repoUrl/branch round-trips both.
     const sub = await api(harness.base, 'POST', '/api/v1/workers/subscribe', {

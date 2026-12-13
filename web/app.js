@@ -262,7 +262,19 @@
         var workerId = button.getAttribute('data-worker-id');
         var action = button.getAttribute('data-action');
         var errorEl = document.getElementById('worker-action-error');
+        var actionButtons = [];
+        workerList.querySelectorAll('button[data-action]').forEach(function (candidate) {
+          if (candidate.getAttribute('data-worker-id') === workerId) {
+            actionButtons.push(candidate);
+          }
+        });
+        function setActionButtonsDisabled(disabled) {
+          actionButtons.forEach(function (candidate) {
+            candidate.disabled = disabled;
+          });
+        }
         if (action === 'approve') {
+          setActionButtonsDisabled(true);
           api('POST', '/api/v1/workers/' + encodeURIComponent(workerId) + '/approve', {})
             .then(function (result) {
               if (viewState.name !== 'dashboard') return;
@@ -286,8 +298,13 @@
                   (result.body && result.body.message) || 'Approve failed.';
               }
               return refreshWorkerList();
+            })
+            .catch(function () {
+              if (errorEl) errorEl.textContent = 'Approve failed.';
+              setActionButtonsDisabled(false);
             });
         } else if (action === 'deny') {
+          setActionButtonsDisabled(true);
           api('POST', '/api/v1/workers/' + encodeURIComponent(workerId) + '/deny', {})
             .then(function (result) {
               if (viewState.name !== 'dashboard') return;
@@ -298,6 +315,10 @@
                 errorEl.textContent = '';
               }
               return refreshWorkerList();
+            })
+            .catch(function () {
+              if (errorEl) errorEl.textContent = 'Deny failed.';
+              setActionButtonsDisabled(false);
             });
         }
       });
@@ -474,6 +495,13 @@
             }
           });
       }
+
+      timers.push(setInterval(function () {
+        if (viewState.name === 'project') {
+          refreshAssignments().catch(function () {});
+          refreshWorkspace().catch(function () {});
+        }
+      }, 5000));
 
       var prepareBtn = document.getElementById('prepare-project');
       if (prepareBtn) {

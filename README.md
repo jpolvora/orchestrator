@@ -133,6 +133,7 @@ sudo chmod 600 /etc/orchestrator/*.env
 
 # 3. Units: orchestrator.service on the orchestrator host,
 #    orchestrator-worker.service on the worker host (both on a combined host)
+sudo cp systemd/orchestrator.service systemd/orchestrator-worker.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now orchestrator.service          # orchestrator host
 sudo systemctl enable --now orchestrator-worker.service   # worker host / combined host
