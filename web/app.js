@@ -495,16 +495,81 @@
 
   /* ---------- project detail (AC3, AC4) ---------- */
 
-  function taskItemHtml(task) {
-    return '<li data-task-id="' + escapeHtml(task.id) + '">' +
-      '<div class="row"><strong>' + escapeHtml(task.title) + '</strong> ' +
-      '<span class="muted">' + escapeHtml(task.status) + '</span> ' +
+  var BOARD_STATUSES = ['backlog', 'dispatched', 'running', 'done', 'failed', 'cancelled'];
+  var BOARD_LABELS = {
+    backlog: 'Backlog', dispatched: 'Dispatched', running: 'Running',
+    done: 'Done', failed: 'Failed', cancelled: 'Cancelled'
+  };
+
+  function boardStatusFor(task) {
+    var status = task && task.status ? String(task.status) : 'backlog';
+    return BOARD_STATUSES.indexOf(status) >= 0 ? status : 'backlog';
+  }
+
+  function specExcerpt(task) {
+    var text = String((task && task.specMarkdown) || '').replace(/\s+/g, ' ').trim();
+    if (text.length > 160) text = text.slice(0, 157).trimEnd() + '...';
+    return text;
+  }
+
+  function taskItemHtml(task, latestDispatchId) {
+    var status = boardStatusFor(task);
+    var runLink = latestDispatchId
+      ? ' <a class="task-run-link run-link" href="#/runs/' +
+        encodeURIComponent(latestDispatchId) + '">View run</a>'
+      : '';
+    return '<li data-task-id="' + escapeHtml(task.id) + '" class="task-card">' +
+      '<div class="row"><strong class="task-title">' + escapeHtml(task.title) + '</strong> ' +
+      '<span class="status status-' + status + '">' + status + '</span></div>' +
+      '<p class="task-excerpt muted">' + escapeHtml(specExcerpt(task) || 'No spec excerpt.') + '</p>' +
+      '<div class="row task-actions">' +
       '<button data-action="edit">Edit</button> ' +
       '<button data-action="dispatch">Dispatch</button> ' +
-      '<button data-action="delete">Delete</button></div>' +
+      '<button data-action="delete">Delete</button>' + runLink + '</div>' +
       '<div class="task-form"></div>' +
-      '<div class="preview">' + renderMarkdown(task.specMarkdown) + '</div>' +
       '<p class="error task-error" role="alert"></p></li>';
+  }
+
+  function boardHtml(tasks, latestDispatchByTask) {
+    var byStatus = {};
+    BOARD_STATUSES.forEach(function (status) { byStatus[status] = []; });
+    (tasks || []).forEach(function (task) {
+      byStatus[boardStatusFor(task)].push(task);
+    });
+    return '<div id="task-board" class="board">' + BOARD_STATUSES.map(function (status) {
+      var columnTasks = byStatus[status];
+      var label = BOARD_LABELS[status];
+      return '<section class="board-column" data-status="' + status + '">' +
+        '<h3 class="board-column-header">' +
+        '<span class="board-column-label status status-' + status + '">' + label + '</span> ' +
+        '<span class="column-count">' + columnTasks.length + '</span></h3>' +
+        '<ul class="task-list" data-status="' + status + '">' +
+        columnTasks.map(function (task) {
+          return taskItemHtml(task, latestDispatchByTask[task.id]);
+        }).join('') + '</ul>' +
+        (columnTasks.length
+          ? ''
+          : '<p class="muted board-empty">No ' + label.toLowerCase() + ' tasks yet.</p>') +
+        '</section>';
+    }).join('') + '</div>';
+  }
+
+  function refreshBoardColumn(column) {
+    if (!column) return;
+    var count = column.querySelectorAll('li[data-task-id]').length;
+    var countEl = column.querySelector('.column-count');
+    if (countEl) countEl.textContent = String(count);
+    var status = column.getAttribute('data-status') || 'backlog';
+    var label = BOARD_LABELS[status] || status;
+    var empty = column.querySelector('.board-empty');
+    if (count === 0 && !empty) {
+      empty = document.createElement('p');
+      empty.className = 'muted board-empty';
+      empty.textContent = 'No ' + label.toLowerCase() + ' tasks yet.';
+      column.appendChild(empty);
+    } else if (count > 0 && empty) {
+      empty.remove();
+    }
   }
 
   function editFormHtml(task) {
@@ -561,7 +626,8 @@
       api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/assignments'),
       api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/workspace'),
       api('GET', '/api/v1/workers'),
-      api('GET', '/api/v1/projects')
+      api('GET', '/api/v1/projects'),
+      api('GET', '/api/v1/dispatches')
     ]).then(function (results) {
       if (viewState.name !== 'project') return;
       var projectRes = results[0];
@@ -585,9 +651,34 @@
       var sidebarProjects = results[5] && results[5].status === 200 && Array.isArray(results[5].body)
         ? results[5].body : [];
       renderSidebar(sidebarProjects, allWorkers, 'project', projectId);
+      var latestDispatchRecordByTask = {};
+      var allDispatches = results[6] && results[6].status === 200 && Array.isArray(results[6].body)
+        ? results[6].body : [];
+      allDispatches.forEach(function (d) {
+        if (!d || !d.taskId || !d.id) return;
+        var current = latestDispatchRecordByTask[d.taskId];
+        if (!current || String(d.createdAt || '') >= String(current.createdAt || '')) {
+          latestDispatchRecordByTask[d.taskId] = d;
+        }
+      });
+      var latestDispatchByTask = {};
+      Object.keys(latestDispatchRecordByTask).forEach(function (taskId) {
+        latestDispatchByTask[taskId] = latestDispatchRecordByTask[taskId].id;
+      });
       var html = '<p><a href="#/">← Dashboard</a></p><h1>' + escapeHtml(project.name) + '</h1>' +
         '<p class="muted">Repository: ' + escapeHtml(project.repoUrl || '—') +
         ' · Branch: ' + escapeHtml(project.branch || '—') + '</p>';
+      html += '<div class="project-layout"><div class="project-main">';
+      html += '<p class="board-toolbar"><button id="new-task-toggle" type="button" ' +
+        'aria-expanded="false" aria-controls="new-task-panel">New task</button></p>';
+      html += '<section class="card new-task-panel hidden" id="new-task-panel" aria-label="New task">' +
+        '<form id="task-form"><label>Title <input id="task-title" type="text" required /></label>' +
+        '<label>Spec markdown <textarea id="task-spec"></textarea></label>' +
+        '<div class="preview" id="task-preview"></div>' +
+        '<p><button type="submit">Create task</button></p></form>' +
+        '<p id="task-error" class="error" role="alert"></p></section>';
+      html += '<section aria-label="Task board">' + boardHtml(tasks, latestDispatchByTask) + '</section>';
+      html += '</div><aside class="project-rail" aria-label="Project setup">';
       html += '<section class="card"><h2>Prepare</h2>';
       if (approvedWorkers.length) {
         html += '<label>Worker <select id="prepare-worker">' +
@@ -607,14 +698,7 @@
         '<div id="project-workspace">' + workspaceHtml(workspace) + '</div>' +
         '<p><button id="pull-workspace" type="button">Pull tracking</button></p>' +
         '<p id="workspace-error" class="error" role="alert"></p></section>';
-      html += '<section class="card"><h2>New task</h2>' +
-        '<form id="task-form"><label>Title <input id="task-title" type="text" required /></label>' +
-        '<label>Spec markdown <textarea id="task-spec"></textarea></label>' +
-        '<div class="preview" id="task-preview"></div>' +
-        '<p><button type="submit">Create task</button></p></form>' +
-        '<p id="task-error" class="error" role="alert"></p></section>';
-      html += '<section class="card"><h2>Backlog</h2><ul id="task-list" class="list">' +
-        tasks.map(taskItemHtml).join('') + '</ul></section>';
+      html += '</aside></div>';
       app.innerHTML = html;
 
       function refreshAssignments() {
@@ -687,6 +771,18 @@
         });
       }
 
+      var newTaskToggle = document.getElementById('new-task-toggle');
+      var newTaskPanel = document.getElementById('new-task-panel');
+      function setNewTaskOpen(open) {
+        if (newTaskPanel) newTaskPanel.classList.toggle('hidden', !open);
+        if (newTaskToggle) newTaskToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+      }
+      if (newTaskToggle) {
+        newTaskToggle.addEventListener('click', function () {
+          setNewTaskOpen(newTaskPanel.classList.contains('hidden'));
+        });
+      }
+
       var specInput = document.getElementById('task-spec');
       var preview = document.getElementById('task-preview');
       preview.innerHTML = renderMarkdown('');
@@ -704,12 +800,17 @@
           if (result.status === 201 && result.body) {
             var li = document.createElement('li');
             li.setAttribute('data-task-id', result.body.id);
+            li.className = 'task-card';
             li.innerHTML = taskItemHtml(result.body).replace(/^<li[^>]*>|<\/li>$/g, '');
-            document.getElementById('task-list').appendChild(li);
+            var backlogList = document.querySelector(
+              '.board-column[data-status="backlog"] .task-list');
+            if (backlogList) backlogList.appendChild(li);
+            refreshBoardColumn(li.closest('.board-column'));
             document.getElementById('task-title').value = '';
             specInput.value = '';
             preview.innerHTML = renderMarkdown('');
             document.getElementById('task-error').textContent = '';
+            setNewTaskOpen(false);
           } else {
             document.getElementById('task-error').textContent =
               (result.body && result.body.message) || 'Could not create task.';
@@ -717,7 +818,7 @@
         });
       });
 
-      document.getElementById('task-list').addEventListener('click', function (event) {
+      document.getElementById('task-board').addEventListener('click', function (event) {
         var button = event.target.closest('button[data-action]');
         if (!button) return;
         var li = event.target.closest('li[data-task-id]');
@@ -729,7 +830,9 @@
           if (!window.confirm('Delete this task?')) return;
           api('DELETE', '/api/v1/tasks/' + encodeURIComponent(taskId)).then(function (result) {
             if (result.status === 200) {
+              var column = li.closest('.board-column');
               li.remove();
+              refreshBoardColumn(column);
             } else {
               errorEl.textContent = (result.body && result.body.message) || 'Delete failed.';
             }
@@ -763,7 +866,8 @@
             title: title, specMarkdown: specMarkdown
           }).then(function (result) {
             if (result.status === 200 && result.body) {
-              li.innerHTML = taskItemHtml(result.body).replace(/^<li[^>]*>|<\/li>$/g, '');
+              li.innerHTML = taskItemHtml(result.body, latestDispatchByTask[taskId])
+                .replace(/^<li[^>]*>|<\/li>$/g, '');
             } else {
               errorEl.textContent = (result.body && result.body.message) || 'Save failed.';
             }
@@ -997,7 +1101,8 @@
         '<p><a href="#/">← Dashboard</a> <a href="#/projects/' +
         encodeURIComponent(task.projectId || '') + '">← Project</a></p>' +
         '<h1>Run</h1>' +
-        '<section class="card"><div class="row"><span>Dispatch: <code>' +
+        '<div class="run-view">' +
+        '<section class="card run-section"><div class="row"><span>Dispatch: <code>' +
         escapeHtml(dispatch.id) + '</code></span>' +
         '<span>Task: <strong>' + escapeHtml(task.title || dispatch.taskId) + '</strong></span>' +
         '<span>Status: <strong id="run-status">' + escapeHtml(dispatch.status) +
@@ -1006,10 +1111,11 @@
         '<button id="retry-run" type="button" style="display:none">Retry</button></div>' +
         '<p class="error" id="run-action-error" role="alert"></p>' +
         '<p class="muted" id="run-latency">live · waiting for first event</p></section>' +
-        '<section class="card"><h2>Evidence</h2>' +
+        '<section class="card run-section"><h2>Evidence</h2>' +
         '<div id="run-evidence"><p class="muted">Waiting for the run to finish…</p></div></section>' +
-        '<section class="card"><h2>Log tail</h2>' +
-        '<div class="log-tail" id="log-tail" data-placeholder="1">Waiting for the worker to claim this dispatch…</div></section>';
+        '<section class="card run-section"><h2>Log tail</h2>' +
+        '<div class="log-tail" id="log-tail" data-placeholder="1">Waiting for the worker to claim this dispatch…</div></section>' +
+        '</div>';
       updateRunActions();
       document.getElementById('cancel-run').addEventListener('click', function () {
         var errorEl = document.getElementById('run-action-error');

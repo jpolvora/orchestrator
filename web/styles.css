@@ -196,10 +196,33 @@ form label { display: block; margin: var(--space-2) 0; }
 .log-tail { background: var(--color-surface-muted); color: var(--color-text); border: 1px solid var(--color-border); padding: var(--space-3); border-radius: var(--radius-sm); white-space: pre-wrap; word-break: break-word; max-height: 60vh; overflow-y: auto; font-family: var(--font-mono); font-size: var(--font-size-sm); }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); }
 
+/* Project layout: task board beside a secondary rail on wide viewports. */
+.project-layout { display: flex; gap: var(--space-4); align-items: flex-start; }
+.project-main { flex: 1; min-width: 0; }
+.project-rail { flex: 0 0 300px; width: 300px; min-width: 0; }
+.board-toolbar { margin: var(--space-3) 0; }
+
+.board { display: flex; gap: var(--space-3); overflow-x: auto; padding-bottom: var(--space-2); align-items: flex-start; }
+.board-column { flex: 0 0 180px; width: 180px; min-width: 0; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-surface-muted); padding: var(--space-3); }
+.board-column-header { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-2); margin: 0 0 var(--space-2); }
+.column-count { color: var(--color-muted); font-size: var(--font-size-sm); font-weight: 600; }
+.board-empty { margin: var(--space-2) 0 0; }
+.board .task-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.task-card { border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: var(--color-surface); padding: var(--space-2) var(--space-3); overflow-wrap: anywhere; }
+.task-excerpt { margin: var(--space-1) 0 var(--space-2); overflow-wrap: anywhere; }
+.task-run-link { font-weight: 600; }
+
+/* Run view inside the same shell and tokens. */
+.run-view { display: flex; flex-direction: column; gap: var(--space-3); }
+.run-view .card { margin: 0; }
+
 @media (max-width: 900px) {
   .shell { flex-direction: column; }
   .sidebar { width: auto; flex: none; height: auto; position: static; border-right: 0; border-bottom: 1px solid var(--color-border); }
   .sidebar-footer { margin-top: var(--space-3); }
   .content { padding: var(--space-3) var(--space-4); }
   .grid2 { grid-template-columns: 1fr; }
+  .project-layout { flex-direction: column; }
+  .project-main { width: 100%; }
+  .project-rail { width: 100%; flex: none; }
 }
