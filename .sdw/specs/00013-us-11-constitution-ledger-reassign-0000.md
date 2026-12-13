@@ -7,7 +7,7 @@ sourceIssue: 11
 sourceRepo: jpolvora/orchestrator
 sourceUrl: https://github.com/jpolvora/orchestrator/issues/11
 type: task
-status: ready-to-implement
+status: implemented
 specDate: 2026-12-13
 ---
 # Specification — Constitution ledger: reassign 00007/00008 areas and refresh synthesized prose
