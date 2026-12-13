@@ -4,7 +4,7 @@ slug: 00011-worker-monitoring-ui-v0-0-1-the-worker-r
 title: "Worker monitoring UI v0.0.1: local read-only dashboard on a configurable port"
 source: local
 type: feature
-status: awaiting-approval
+status: ready-to-implement
 specDate: 2026-12-13
 ---
 # Specification — Worker Monitoring UI: Local Read-Only Dashboard on a Configurable Port
