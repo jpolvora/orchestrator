@@ -36,5 +36,13 @@ export async function startWorker(): Promise<void> {
   ui = await startWorkerUiFromConfig(config, {
     getSnapshot: () => daemon.status(),
     journal,
+    // Live effective config for the Config view (AC12): the spread reads
+    // the daemon-resolved capabilities, and workerKeySet reflects the
+    // identity-file/env key actually in effect; the UI server whitelists
+    // and redacts this before serving, so secrets never reach the wire.
+    getConfig: () => ({
+      ...config,
+      workerKeySet: daemon.hasEffectiveWorkerKey(),
+    }),
   });
 }

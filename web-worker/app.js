@@ -178,10 +178,28 @@
     app.innerHTML = '<h1>Jobs</h1>' + cards;
   }
 
-  function renderPlaceholder(heading, text) {
+  function renderConfig(config) {
+    var capabilities = Array.isArray(config.capabilities) && config.capabilities.length
+      ? escapeHtml(config.capabilities.join(', '))
+      : '<span class="muted">None detected</span>';
+    var workerKey = config.workerKeySet || config.workerKey === 'masked'
+      ? 'Masked (set)'
+      : 'Unset';
     app.innerHTML =
-      '<h1>' + escapeHtml(heading) + '</h1>' +
-      '<div class="card"><p class="muted">' + escapeHtml(text) + '</p></div>';
+      '<h1>Config</h1>' +
+      '<div class="card">' +
+      field('Orchestrator URL', '<span class="mono">' + textOrDash(config.orchestratorUrl) + '</span>') +
+      field('Data dir', '<span class="mono">' + textOrDash(config.dataDir) + '</span>') +
+      field('Poll interval', escapeHtml(formatDuration(config.pollIntervalMs)) +
+        ' <span class="muted">(' + escapeHtml(String(config.pollIntervalMs ?? '—')) + ' ms)</span>') +
+      field('Heartbeat interval', escapeHtml(formatDuration(config.heartbeatIntervalMs)) +
+        ' <span class="muted">(' + escapeHtml(String(config.heartbeatIntervalMs ?? '—')) + ' ms)</span>') +
+      field('Slots total', escapeHtml(String(config.slotsTotal ?? '—'))) +
+      field('Capabilities', capabilities) +
+      field('UI host', '<span class="mono">' + textOrDash(config.uiHost) + '</span>') +
+      field('UI port', escapeHtml(String(config.uiPort ?? '—'))) +
+      field('Worker key', escapeHtml(workerKey)) +
+      '</div>';
   }
 
   function normalizeRecords(body) {
@@ -397,7 +415,13 @@
       renderSchedules(schedulesSnapshot, recentRecords);
       return;
     }
-    renderPlaceholder('Config', 'No configuration to show yet.');
+    if (route === 'config') {
+      var configBody = await loadJson('/api/config');
+      if (configBody === null || currentRoute() !== 'config') return;
+      renderConfig(configBody);
+      return;
+    }
+    renderMessage('Not found.');
   }
 
   window.addEventListener('hashchange', function () {

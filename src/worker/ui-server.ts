@@ -19,6 +19,117 @@ export type WorkerUiLog = (
   fields?: Record<string, unknown>,
 ) => void;
 
+/** Structural slice of WorkerConfig the redacted config endpoint needs. */
+export interface WorkerUiConfigLike {
+  orchestratorUrl?: unknown;
+  dataDir?: unknown;
+  pollIntervalMs?: unknown;
+  heartbeatIntervalMs?: unknown;
+  slotsTotal?: unknown;
+  slots?: unknown;
+  capabilities?: unknown;
+  uiHost?: unknown;
+  uiPort?: unknown;
+  workerKey?: unknown;
+  workerKeySet?: unknown;
+  [key: string]: unknown;
+}
+
+/** Whitelisted effective config served by GET /api/config (00011 AC12). */
+export interface WorkerUiRedactedConfig {
+  orchestratorUrl: string | null;
+  dataDir: string | null;
+  pollIntervalMs: number | null;
+  heartbeatIntervalMs: number | null;
+  slotsTotal: number | null;
+  capabilities: string[];
+  uiHost: string;
+  uiPort: number;
+  workerKey: 'masked' | 'unset';
+  workerKeySet: boolean;
+}
+
+function configString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
+function configNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value.trim());
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function configKeySet(source: Record<string, unknown>): boolean {
+  if (typeof source['workerKeySet'] === 'boolean') {
+    return source['workerKeySet'] as boolean;
+  }
+  for (const field of ['workerKey', 'WORKER_KEY']) {
+    const value = source[field];
+    if (typeof value === 'string' && value.trim()) {
+      if (value.trim() === 'unset') {
+        return false;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Build the redacted effective config from a WorkerConfig, a getConfig
+ * result, or a daemon snapshot. Only whitelisted fields are copied, so the
+ * worker key is reported masked/unset and the UI token is never included
+ * (00011 AC12). Never throws.
+ */
+export function redactedWorkerConfig(
+  source: unknown,
+  fallback: { host: string; port: number },
+): WorkerUiRedactedConfig {
+  const obj: Record<string, unknown> =
+    typeof source === 'object' && source !== null
+      ? (source as Record<string, unknown>)
+      : {};
+  const rawCapabilities =
+    obj['capabilities'] !== undefined ? obj['capabilities'] : obj['WORKER_CAPABILITIES'];
+  const capabilities = Array.isArray(rawCapabilities)
+    ? rawCapabilities.filter((entry): entry is string => typeof entry === 'string')
+    : typeof rawCapabilities === 'string'
+      ? rawCapabilities.split(',').map((entry) => entry.trim()).filter(Boolean)
+      : [];
+  const slots =
+    obj['slots'] !== null && typeof obj['slots'] === 'object'
+      ? (obj['slots'] as Record<string, unknown>)['total']
+      : obj['slots'];
+  const workerKeySet = configKeySet(obj);
+  return {
+    orchestratorUrl:
+      configString(obj['orchestratorUrl']) ?? configString(obj['ORCHESTRATOR_URL']),
+    dataDir: configString(obj['dataDir']) ?? configString(obj['WORKER_DATA_DIR']),
+    pollIntervalMs:
+      configNumber(obj['pollIntervalMs']) ?? configNumber(obj['WORKER_POLL_INTERVAL_MS']),
+    heartbeatIntervalMs:
+      configNumber(obj['heartbeatIntervalMs']) ??
+      configNumber(obj['WORKER_HEARTBEAT_INTERVAL_MS']),
+    slotsTotal: configNumber(obj['slotsTotal']) ?? configNumber(slots),
+    capabilities,
+    uiHost:
+      configString(obj['uiHost']) ??
+      configString(obj['WORKER_UI_HOST']) ??
+      fallback.host,
+    uiPort:
+      configNumber(obj['uiPort']) ??
+      configNumber(obj['WORKER_UI_PORT']) ??
+      fallback.port,
+    workerKey: workerKeySet ? 'masked' : 'unset',
+    workerKeySet,
+  };
+}
+
 export interface WorkerUiServerOptions {
   host: string;
   port: number;
@@ -29,6 +140,10 @@ export interface WorkerUiServerOptions {
   getSnapshot?: () => unknown;
   /** Local job journal for /api/history (00011 AC9–AC11); absent = empty. */
   journal?: WorkerUiJournalLike | JobJournal | JobJournalRecord[] | null;
+  /** Effective worker config for /api/config (AC12); redacted before serving. */
+  config?: WorkerConfig | WorkerUiConfigLike | null;
+  /** Live config provider for /api/config; wins over `config` when set. */
+  getConfig?: () => unknown;
   log?: WorkerUiLog;
 }
 
@@ -154,6 +269,38 @@ export function createWorkerUiServer(options: WorkerUiServerOptions): Server {
     }
   };
 
+  // Redacted effective config (AC12/AC13): provider failures fall back to
+  // the injected config/snapshot and finally to host/port defaults, so a
+  // broken provider can never crash the UI or stall the daemon loop.
+  const readConfig = (): WorkerUiRedactedConfig => {
+    let source: unknown = null;
+    try {
+      if (typeof options.getConfig === 'function') {
+        source = options.getConfig();
+      }
+    } catch {
+      source = null;
+    }
+    if (source === null || source === undefined) {
+      try {
+        source = options.config ?? null;
+      } catch {
+        source = null;
+      }
+    }
+    if (source === null || source === undefined) {
+      try {
+        source = options.getSnapshot?.() ?? null;
+      } catch {
+        source = null;
+      }
+    }
+    return redactedWorkerConfig(source, {
+      host: options.host,
+      port: options.port,
+    });
+  };
+
   return createServer((req, res) => {
     let pathname: string;
     let parsedUrl: URL;
@@ -227,6 +374,10 @@ export function createWorkerUiServer(options: WorkerUiServerOptions): Server {
           return;
         }
         sendJson(res, 200, record);
+        return;
+      }
+      if (pathname === '/api/config') {
+        sendJson(res, 200, readConfig());
         return;
       }
       sendJson(res, 404, { error: 'not_found', message: 'Route not found' });
@@ -351,6 +502,7 @@ export async function startWorkerUiFromConfig(
     host: deps.host ?? config.uiHost,
     port: deps.port ?? config.uiPort,
     token: deps.token !== undefined ? deps.token : config.uiToken,
+    config: deps.config !== undefined ? deps.config : config,
     portInvalid: config.uiPortInvalid,
   });
 }

@@ -86,6 +86,7 @@ sudo systemctl restart orchestrator.service orchestrator-worker.service   # env 
 journalctl -u orchestrator.service -n 50 --no-pager       # expect {"event":"listening",...}
 journalctl -u orchestrator-worker.service -n 50 --no-pager # expect worker_subscribed → worker_awaiting_approval (first run); after approval+key: worker_loop_started, no awaiting log
 curl http://$ORCH_HOST:$ORCH_PORT/api/v1/health           # {"status":"ok","authEnabled":…,"wsEventCounts":…}
+curl http://127.0.0.1:3100/health                         # worker host, when UI enabled (default): {"status":"ok","ui":"worker"}
 ```
 
 Startup hard-fails (`process.exit(1)`, JSON `config_invalid` on stderr) when
@@ -188,6 +189,32 @@ starts. See §6.7.
   `test/web-dashboard-redesign.test.mjs` (shell/active state/board/tokens/
   anti-slop/responsive/a11y + approve-once, dispatch, prepare, pull tracking,
   run cancel/log flows) alongside `test/web-dashboard.test.mjs`.
+- Worker monitoring UI (00011): the worker process itself serves a strictly
+  read-only UI (`web-worker/index.html` + `web-worker/app.js`, shared
+  `web/styles.css` tokens, sidebar shell; hash routes `#/` overview,
+  `#/jobs`, `#/history`, `#/history/:runId`, `#/schedules`, `#/config`) from
+  `src/worker/ui-server.ts` on loopback by default (`WORKER_UI_HOST=127.0.0.1`,
+  `WORKER_UI_PORT=3100`, `0` disables; §6.3). Local API (stdlib `node:http`,
+  GET-only): `/api/status` (daemon snapshot), `/api/jobs`, `/api/history`
+  (newest-first, default limit 50, max 200), `/api/history/:runId` (404
+  unknown), `/api/config` (redacted effective config: orchestrator URL, data
+  dir, intervals, slots, capabilities, UI host/port; worker key only
+  masked/unset, UI token never included), `/health` (no auth, liveness only).
+  Optional `WORKER_UI_TOKEN` Bearer gates every `/api/*` (401 otherwise; the
+  SPA prompts once and keeps it in `sessionStorage`); a non-loopback bind
+  without a token refuses to listen. History comes from the best-effort local
+  journal `{WORKER_DATA_DIR}/job-history.jsonl` (mode `0600`, retention
+  newest 200, prompt ≤256k chars, log tail ≤4000 chars, corrupt lines skipped
+  on read), appended once per terminal outcome (succeeded/failed/cancelled,
+  incl. git-preparation/delivery failures, runner errors, heartbeat kill)
+  through a single guarded helper: journal and UI failures are logged and
+  swallowed and never fail, delay, or alter a job (AC13). No dispatch,
+  cancel, approve, restart, or config-write endpoint or control exists in
+  any view. Regression coverage: `test/worker-ui.test.mjs` (enable/disable,
+  invalid config, bind-failure resilience, non-loopback refusal, token
+  gating, journal append/cap/corrupt-line tolerance, history/detail APIs,
+  secret redaction) with injected snapshot/journal/static-dir options and a
+  stub daemon.
 - Surgical diffs, portable relative paths, no secrets/DBs in repo, tokens per §6.
 - **No backward/legacy compatibility:** this is a new project with no released
   consumers to protect. Specs and implementations must always choose the best
@@ -239,6 +266,9 @@ the same `dist/index.js`.
 | `WORKER_POLL_INTERVAL_MS` | no | `5000` | `parsePositiveInt` fallback as above. Advanced/test tuning only. |
 | `WORKER_HEARTBEAT_INTERVAL_MS` | no | `15000` | Same parsing; heartbeat carries capabilities + slots. |
 | `SDW_SKILLS_DIR` | no | candidates: `$SDW_SKILLS_DIR`, `{cwd}/.agents/skills`, `{cwd}/skills` | `verifySdwSkillsPresent` requires `sdw-rules`+`sdw-router`+`sdw-spec` (`SKILL.md` each) in *some* candidate root; throws before claim when missing. |
+| `WORKER_UI_HOST` | no | `127.0.0.1` | Worker monitoring UI bind host (§5). Blank → loopback default. Loopback = `127.0.0.1`, `::1`, `localhost` (case-insensitive); non-loopback without a token refuses to listen (below). |
+| `WORKER_UI_PORT` | no | `3100`; `0` disables the UI | Port must be an integer `0`–`65535`; non-integer/out-of-range sets `uiPortInvalid` → `worker_ui_config_invalid` logged, no UI, daemon continues (§6.7). |
+| `WORKER_UI_TOKEN` | no (required for non-loopback) | unset (`null`) | Bearer token gate for every UI `/api/*` request (401 otherwise; `/health` + static shell stay open so the SPA can prompt). Blank = unset. Non-loopback `WORKER_UI_HOST` without it refuses to listen. Never displayed by `GET /api/config`; never commit/log. |
 
 Worker identity persistence (`src/worker/identity.ts`): `{WORKER_DATA_DIR}/identity.json`,
 mode `0600`, holds `{workerId, workerKey, name}` — survives restarts; corrupt/
@@ -307,11 +337,16 @@ orchestrator host**. Failure never blocks worker finish/follow-up creation.
 | `worker_no_adapters_detected` | no CLI passed `--version` probe | Install/auth as service user, fix `*_BIN`, restart |
 | `agent_unavailable_before_claim` (warn) | dispatch `agentType` runner missing at claim (incl. `custom` w/o `CUSTOM_AGENT_BIN`) | Same as above; dispatch stays queued |
 | `Required SDW skills missing: …` | §6.3 candidate roots lack a `SKILL.md` | Fix checkout `WorkingDirectory` or set `SDW_SKILLS_DIR`; restart |
+| `worker_ui_config_invalid` / `worker_ui_listen_failed` (error; no UI, daemon continues) | Invalid `WORKER_UI_PORT`, non-loopback `WORKER_UI_HOST` without `WORKER_UI_TOKEN`, or port already bound | Fix port/host, set a token for non-loopback binds (or stay loopback), free the port; restart. Use `WORKER_UI_PORT=0` to disable deliberately (`worker_ui_disabled`) |
+| `journal_append_failed` (warn; job outcome unaffected) | Local journal write failed (data dir unwritable/full) | Fix `WORKER_DATA_DIR` writability/capacity; restart. The finished job still reports upstream normally — history for that run is simply missing locally |
 
 Probes: orchestrator `GET /api/v1/health` → `{status:"ok",authEnabled,wsEventCounts}`;
 startup JSON `listening` (bound port + `dbPath`); worker `worker_loop_started`,
 `worker_subscribed`, `worker_ws_connected`. Approval state is authoritative in
-the dashboard/`workers.status`, not in env.
+the dashboard/`workers.status`, not in env. Worker UI (when enabled):
+`worker_ui_listening {host, port}` at startup and `GET /health` on the UI
+port → `{status:"ok",ui:"worker"}` (no auth, no data); `worker_ui_disabled`
+when `WORKER_UI_PORT=0`.
 
 ### 6.8 Deployment topology & placeholder tokens
 
@@ -327,6 +362,7 @@ Docs and specs never hardcode LAN addresses, ports, URLs, or credentials:
 | `$ORCH_ADMIN_PASSWORD` | Maintainer admin password for orchestrator mode (via `ORCHESTRATOR_ADMIN_PASSWORD`, never committed) |
 | `$ORCH_WORKSPACE_DIR` | Orchestrator tracking-workspace root (via `ORCH_WORKSPACE_DIR`; default beside the SQLite DB) |
 | `$WORKER_DATA_DIR` | Worker data root (via `WORKER_DATA_DIR`; holds `projects/{projectId}/clone` + per-run worktrees) |
+| `$WORKER_UI_TOKEN` | Optional Bearer token for the worker monitoring UI API (via `WORKER_UI_TOKEN`; worker-side only, never committed, never shown by the UI) |
 
 Real values live in `/etc/orchestrator/*.env` (systemd) or the shell env
 (foreground) only. Full env tables: §6.2–§6.5 above; human walkthrough:

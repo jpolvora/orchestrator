@@ -245,6 +245,11 @@ export class WorkerDaemon {
     };
   }
 
+  /** Whether an approved worker key is in effect, without exposing it (AC12). */
+  hasEffectiveWorkerKey(): boolean {
+    return Boolean(this.effectiveKey());
+  }
+
   async start(): Promise<void> {
     if (this.running) {
       return;

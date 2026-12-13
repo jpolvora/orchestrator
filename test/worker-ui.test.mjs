@@ -838,7 +838,7 @@ test('history API is newest-first with limit; detail 404s unknown runs (AC10)', 
   }
 });
 
-function journalDaemonScenario(dataDir, { runner, projectOver = {} }) {
+function journalDaemonScenario(dataDir, { runner, projectOver = {}, journal = null }) {
   const task = {
     id: 'task-1',
     projectId: 'proj-1',
@@ -894,6 +894,7 @@ function journalDaemonScenario(dataDir, { runner, projectOver = {} }) {
     runnerFactory: () => runner,
     capabilityProbe: async () => true,
     projectManager: projects,
+    ...(journal ? { journal } : {}),
   });
   return { daemon, finishes };
 }
@@ -1072,5 +1073,248 @@ test('worker UI history, job detail and schedules views use journal and snapshot
     'Recent job durations',
   ]) {
     assert.ok(appJs.includes(key), `schedules rendering must use ${key}`);
+  }
+});
+
+// ---- 00011 task-4: config view (AC12), resilience (AC13), secret redaction (AC14) ----
+
+test('GET /api/config shows effective config and never leaks secrets (AC12/AC14)', async () => {
+  const port = await freePort();
+  const config = resolveWorkerConfig({
+    ORCHESTRATOR_URL: 'http://orch.example:3000/',
+    WORKER_NAME: 'config-worker',
+    WORKER_DATA_DIR: '/tmp/worker-config-test-data',
+    WORKER_KEY: 'worker-secret-key-123',
+    WORKER_UI_HOST: '127.0.0.1',
+    WORKER_UI_PORT: String(port),
+    WORKER_UI_TOKEN: 'ui-secret-token-456',
+    WORKER_SLOTS: '3',
+    WORKER_CAPABILITIES: 'opencode,agy',
+    WORKER_POLL_INTERVAL_MS: '1234',
+    WORKER_HEARTBEAT_INTERVAL_MS: '5678',
+  });
+  const { log } = logCapture();
+  const handle = await startWorkerUiFromConfig(config, {
+    log,
+    getSnapshot: () => ({ workerName: 'config-worker' }),
+  });
+  try {
+    assert.ok(handle, 'expected the UI server to listen');
+    const noAuth = await fetch(`http://127.0.0.1:${port}/api/config`);
+    assert.equal(noAuth.status, 401, 'config endpoint is token-gated like every API');
+    const wrong = await fetch(`http://127.0.0.1:${port}/api/config`, {
+      headers: { authorization: 'Bearer nope' },
+    });
+    assert.equal(wrong.status, 401);
+
+    const res = await fetch(`http://127.0.0.1:${port}/api/config`, {
+      headers: { authorization: 'Bearer ui-secret-token-456' },
+    });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.ok(!text.includes('worker-secret-key-123'), 'config must not contain WORKER_KEY');
+    assert.ok(!text.includes('ui-secret-token-456'), 'config must not contain WORKER_UI_TOKEN');
+    const body = JSON.parse(text);
+    assert.equal(body.orchestratorUrl, 'http://orch.example:3000');
+    assert.equal(body.dataDir, '/tmp/worker-config-test-data');
+    assert.equal(body.pollIntervalMs, 1234);
+    assert.equal(body.heartbeatIntervalMs, 5678);
+    assert.equal(body.slotsTotal, 3);
+    assert.deepEqual(body.capabilities, ['opencode', 'agy']);
+    assert.equal(body.uiHost, '127.0.0.1');
+    assert.equal(body.uiPort, port);
+    assert.equal(body.workerKey, 'masked');
+    assert.equal(body.workerKeySet, true);
+    assert.equal(body.uiToken, undefined);
+
+    const post = await fetch(`http://127.0.0.1:${port}/api/config`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ui-secret-token-456' },
+    });
+    assert.equal(post.status, 404, 'config stays read-only');
+  } finally {
+    await handle?.close();
+  }
+});
+
+test('GET /api/config shows the worker key as unset when none is configured (AC12)', async () => {
+  const config = resolveWorkerConfig({
+    ORCHESTRATOR_URL: 'http://127.0.0.1:9',
+    WORKER_UI_PORT: '3100',
+  });
+  const server = createWorkerUiServer({
+    host: '127.0.0.1',
+    port: 0,
+    token: null,
+    config,
+    getSnapshot: () => ({}),
+  });
+  const port = await listenEphemeral(server);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/config`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.workerKey, 'unset');
+    assert.equal(body.workerKeySet, false);
+    assert.equal(body.orchestratorUrl, 'http://127.0.0.1:9');
+    assert.equal(body.uiHost, '127.0.0.1');
+    assert.equal(body.uiPort, 3100);
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('worker UI config view renders the redacted config fields (AC12)', () => {
+  const appJs = readFileSync(join(repoRoot, 'web-worker', 'app.js'), 'utf8');
+  for (const key of [
+    '/api/config',
+    'renderConfig',
+    'orchestratorUrl',
+    'dataDir',
+    'pollIntervalMs',
+    'heartbeatIntervalMs',
+    'slotsTotal',
+    'capabilities',
+    'uiHost',
+    'uiPort',
+    'workerKeySet',
+  ]) {
+    assert.ok(appJs.includes(key), `config rendering must use ${key}`);
+  }
+  assert.match(appJs, /Masked/);
+  assert.match(appJs, /Unset/);
+  assert.doesNotMatch(appJs, /config\.uiToken/);
+  assert.doesNotMatch(appJs, /No configuration to show yet/);
+});
+
+test('journal write failure is logged and swallowed; the job still finishes (AC13)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-journal-fail-'));
+  const runner = {
+    agentType: 'opencode',
+    async checkAvailable() {},
+    async run() {
+      return { exitCode: 0, summary: 'did the thing despite journal', filesChanged: [] };
+    },
+  };
+  const throwingJournal = {
+    append() {
+      throw new Error('disk full');
+    },
+    list() {
+      return [];
+    },
+    get() {
+      return null;
+    },
+    getByRunId() {
+      return null;
+    },
+  };
+  const { daemon, finishes } = journalDaemonScenario(dataDir, {
+    runner,
+    journal: throwingJournal,
+  });
+  const captured = [];
+  const originalError = console.error;
+  console.error = (...args) => {
+    captured.push(args.join(' '));
+  };
+  try {
+    await daemon.start();
+    const finished = await waitUntil(async () => finishes.length === 1);
+    assert.ok(finished, 'expected the job to finish despite the journal failure');
+    assert.equal(finishes[0].exitCode, 0);
+    assert.equal(finishes[0].summary, 'did the thing despite journal');
+    const logged = await waitUntil(async () =>
+      captured.some((line) => line.includes('journal_append_failed')),
+    );
+    assert.ok(logged, `expected journal_append_failed to be logged; captured: ${captured.join('\n')}`);
+    const idle = await waitUntil(async () => daemon.status().activeJobs.length === 0);
+    assert.ok(idle, 'expected the slot to be freed after the journal failure');
+  } finally {
+    console.error = originalError;
+    await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('UI read failures never block the daemon poll loop (AC13)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orchestrator-ui-readfail-'));
+  let polls = 0;
+  const daemon = new WorkerDaemon({
+    config: statusDaemonConfig(dataDir),
+    client: fakeDaemonClient({
+      async pollNext() {
+        polls += 1;
+        return null;
+      },
+    }),
+    capabilityProbe: async () => true,
+  });
+  const { log } = logCapture();
+  let ui = null;
+  try {
+    await daemon.start();
+    ui = await startWorkerUiServer({
+      host: '127.0.0.1',
+      port: await freePort(),
+      token: null,
+      log,
+      getSnapshot: () => {
+        throw new Error('snapshot exploded');
+      },
+      getConfig: () => {
+        throw new Error('config exploded');
+      },
+      journal: {
+        list() {
+          throw new Error('journal exploded');
+        },
+        get() {
+          throw new Error('journal exploded');
+        },
+        getByRunId() {
+          throw new Error('journal exploded');
+        },
+      },
+    });
+    assert.ok(ui, 'expected the UI server to listen despite throwing providers');
+
+    const status = await fetch(`http://127.0.0.1:${ui.port}/api/status`);
+    assert.equal(status.status, 200);
+    assert.deepEqual(await status.json(), { status: 'ok' });
+
+    const jobs = await fetch(`http://127.0.0.1:${ui.port}/api/jobs`);
+    assert.equal(jobs.status, 200);
+    assert.deepEqual(await jobs.json(), []);
+
+    const history = await fetch(`http://127.0.0.1:${ui.port}/api/history`);
+    assert.equal(history.status, 200);
+    assert.deepEqual(await history.json(), []);
+
+    const detail = await fetch(`http://127.0.0.1:${ui.port}/api/history/run-1`);
+    assert.equal(detail.status, 404);
+
+    const configRes = await fetch(`http://127.0.0.1:${ui.port}/api/config`);
+    assert.equal(configRes.status, 200);
+    const configBody = await configRes.json();
+    assert.equal(configBody.workerKey, 'unset');
+    assert.equal(configBody.workerKeySet, false);
+    assert.equal(configBody.uiHost, '127.0.0.1');
+    assert.equal(configBody.uiPort, ui.port);
+
+    const pollsAtReads = polls;
+    await sleep(160);
+    assert.ok(
+      polls > pollsAtReads,
+      `expected polling to continue after UI read failures (was ${pollsAtReads}, now ${polls})`,
+    );
+
+    const health = await fetch(`http://127.0.0.1:${ui.port}/health`);
+    assert.equal(health.status, 200, 'UI server stays responsive after provider failures');
+  } finally {
+    await ui?.close();
+    await daemon.stop();
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });

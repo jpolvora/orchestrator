@@ -40,9 +40,9 @@ worker poll (5s) ──► claim ──► clone/worktree ──► agent CLI ru
 
 | | Orchestrator | Worker |
 |---|---|---|
-| Runs | REST + WS, dashboard, SQLite | poll/claim/run loop only |
+| Runs | REST + WS, dashboard, SQLite | poll/claim/run loop, local read-only monitoring UI + job journal |
 | Needs | admin password, DB path | orchestrator URL, agent CLI, git push key |
-| Stores | DB file, tracking clones (`$ORCH_WORKSPACE_DIR`) | identity + clones + worktrees (`$WORKER_DATA_DIR`) |
+| Stores | DB file, tracking clones (`$ORCH_WORKSPACE_DIR`) | identity + clones + worktrees + job history (`$WORKER_DATA_DIR`) |
 | Ever dials out to… | project git origins (fetch) | orchestrator (`$ORCH_URL`) + project origins (push) |
 
 One host can run **both** roles (two systemd units, or two terminals). Multiple
@@ -209,7 +209,11 @@ then loops: poll (5s) → claim → run agent CLI in a per-run worktree →
 heartbeat (15s) → finish with evidence. On success a dirty worktree is
 committed to `orchestrator/{dispatchId}` and pushed to the project origin;
 failed/cancelled runs never commit or push. Git credentials live only on the
-worker host — the orchestrator never sees them.
+worker host — the orchestrator never sees them. The worker also serves a
+local **read-only monitoring UI** on its own host (see
+[Local monitoring UI](#local-monitoring-ui-read-only)) and keeps a capped
+local job journal, so prompts/results/timings are browsable where they ran;
+UI or journal trouble never changes a job's outcome.
 
 ### Worker configuration
 
@@ -223,6 +227,9 @@ worker host — the orchestrator never sees them.
 | `WORKER_SLOTS` | no | `2` | Concurrent jobs on this host; size it to CPU/RAM (`$WORKER_SLOTS`) |
 | `WORKER_CAPABILITIES` | no | auto-detect (see below) | Comma list, e.g. `opencode,agy`; set only to override detection |
 | `SDW_SKILLS_DIR` | no | `./.agents/skills`, then `./skills` (from `WorkingDirectory`) | Where required SDW skills are verified before a run |
+| `WORKER_UI_HOST` | no | `127.0.0.1` | Monitoring UI bind host; loopback (`127.0.0.1`/`::1`/`localhost`) by default — non-loopback requires a token (below) |
+| `WORKER_UI_PORT` | no | `3100`; `0` disables the UI | Monitoring UI port; invalid values log `worker_ui_config_invalid` and serve no UI (daemon unaffected) |
+| `WORKER_UI_TOKEN` | no (required for non-loopback) | unset | Bearer token the UI API requires (`401` otherwise); the page prompts once per browser session. Never shown by the UI (`$WORKER_UI_TOKEN`) |
 
 Timing knobs (rarely needed): `WORKER_POLL_INTERVAL_MS` (default `5000`),
 `WORKER_HEARTBEAT_INTERVAL_MS` (default `15000`); invalid values fall back
@@ -238,7 +245,39 @@ WORKER_KEY=                                   # ← fill in AFTER dashboard appr
 WORKER_DATA_DIR=/var/lib/orchestrator-worker  # must match the unit's StateDirectory
 WORKER_SLOTS=2
 # WORKER_CAPABILITIES=                         # leave unset to auto-detect installed CLIs
+# WORKER_UI_HOST=127.0.0.1                     # monitoring UI (default loopback; 0.0.0.0 needs a token)
+# WORKER_UI_PORT=3100                          # 0 disables the UI entirely
+# WORKER_UI_TOKEN=                             # set to gate the UI API; required for non-loopback binds
 ```
+
+### Local monitoring UI (read-only)
+
+Unless disabled, the worker serves a read-only monitoring page from its own
+host at `http://$WORKER_UI_HOST:$WORKER_UI_PORT` (defaults
+`http://127.0.0.1:3100` — open it **on the worker host**, e.g. over your usual
+host-access path). Views: **Overview** (identity, orchestrator URL,
+connection/approval, capabilities, slots, uptime, last poll/heartbeat),
+**Jobs** (running jobs + elapsed), **History** + **Job detail** (finished
+jobs from the local journal: prompt as sent, result summary, exit code,
+`filesChanged`, delivery branch/pushed, log tail, timings), **Schedules**
+(poll/heartbeat cadence, slot capacity, recent job durations), and **Config**
+(effective config with the worker key masked/unset and the UI token never
+shown). It has **no controls** — dispatch/cancel/approval/config changes stay
+on the orchestrator dashboard.
+
+- **Disable:** set `WORKER_UI_PORT=0` and restart (`worker_ui_disabled`).
+- **Wider than loopback:** set `WORKER_UI_HOST` plus `WORKER_UI_TOKEN`; every
+  API request then needs that Bearer token (the page prompts once and keeps
+  it for the browser session). A non-loopback host **without** a token
+  refuses to listen. An invalid port or a bind conflict logs
+  `worker_ui_config_invalid` / `worker_ui_listen_failed` and serves no UI —
+  the poll/claim/run loop keeps working either way.
+- **History source:** `{WORKER_DATA_DIR}/job-history.jsonl` (mode `0600`),
+  appended on every finished job, keeping only the newest 200 records
+  (prompt ≤256k chars, log tail ≤4000 chars). A journal write failure logs
+  `journal_append_failed` and never changes the job's outcome.
+- **Check:** `curl http://127.0.0.1:3100/health` on the worker host →
+  `{"status":"ok","ui":"worker"}` (liveness only, no data, no auth).
 
 ### Agent CLIs (adapters)
 
@@ -334,6 +373,9 @@ worker daemon + git against a temporary origin with a stub adapter by default;
 | Dispatch stays queued, assignment not `ready` | Assignments status (`pending`/`preparing`/`failed`); worker online?; all slots busy? | Wait for `ready` / a free slot, or fix the prepare failure above |
 | Tracking workspace `failed` / Pull tracking errors | Tracking panel error; orchestrator journal; as the `orchestrator` user: fetch from origin; `ORCH_WORKSPACE_DIR` writable | Fix orchestrator fetch key / `known_hosts`, then **Pull tracking** again |
 | Worker cannot reach orchestrator | From worker host: `curl $ORCH_URL/api/v1/health`; firewall between hosts | Allow the worker host → `$ORCH_HOST:$ORCH_PORT` (REST+WS); check `ORCHESTRATOR_URL` |
+| Monitoring UI missing / `worker_ui_config_invalid` / `worker_ui_listen_failed` | Worker journal; `WORKER_UI_HOST`/`WORKER_UI_PORT`/`WORKER_UI_TOKEN` in `worker.env`; is `3100` already in use on this host? | Fix the port (integer `0`–`65535`; `0` disables), use a free port, and set `WORKER_UI_TOKEN` for non-loopback binds; restart. The worker loop runs regardless — only the UI is absent |
+| Monitoring UI asks for a token / `401` | `WORKER_UI_TOKEN` set in `worker.env` | Enter the configured token when prompted (kept for the browser session); `/health` needs no token |
+| History missing a finished job / `journal_append_failed` | `$WORKER_DATA_DIR/job-history.jsonl` writability; worker journal | Fix data-dir permissions/capacity and restart; the job itself still finished/reported normally — only its local history record is missing |
 
 ## Architecture & layout
 
@@ -345,8 +387,9 @@ orchestrator/
 │   ├── config.json           # SDW workspace config (scmProvider: github, role-aware)
 │   └── specs/                # PRD slices: core API, worker/agent, web UI, deploy, …
 ├── src/                      # orchestrator core (server, db, auth, events, config, role entrypoint)
-│   └── worker/               # worker daemon (loop, client, project delivery, agent runners)
+│   └── worker/               # worker daemon (loop, client, project delivery, agent runners, job journal + monitoring UI server)
 ├── web/                      # dependency-free dashboard SPA (served by the orchestrator)
+├── web-worker/               # dependency-free read-only monitoring SPA (served by each worker on its own port)
 ├── systemd/                  # orchestrator.service + orchestrator-worker.service + *.env.example
 ├── scripts/                  # smoke-first-task.mjs (packaged first-task flow)
 ├── test/                     # integration suites (core API + workflows)
@@ -382,7 +425,15 @@ orchestrator/
   outcome), streams `run:log`, heartbeats with `slotsTotal/slotsBusy/
   slotsAvailable`, posts finish evidence `{summary, filesChanged, exitCode,
   delivery?}`. `filesChanged` comes from `git status --porcelain -z` (runner
-  self-report is ignored); a clean tree reports `pushed: false`.
+  self-report is ignored); a clean tree reports `pushed: false`. Each worker
+  also appends every terminal outcome to its local journal
+  (`$WORKER_DATA_DIR/job-history.jsonl`, newest 200 kept) and serves the
+  read-only monitoring UI (`web-worker/`, loopback `127.0.0.1:3100` by
+  default, `WORKER_UI_PORT=0` disables, optional `WORKER_UI_TOKEN` Bearer
+  gate, non-loopback without a token refuses to listen): Overview, Jobs,
+  History/Job detail, Schedules, and a redacted Config view via GET-only
+  `/api/status|jobs|history|history/:runId|config` + `/health`. UI/journal
+  failures degrade to "no UI / no local record" — never a failed or delayed job.
 - Handoffs & adapters: finish carries a structured handoff; non-success
   creates a linked follow-up Task (`originHandoffId`) carrying prior handoff +
   evidence. Optional coordinator (see above) uses the same adapter registry.
@@ -425,7 +476,8 @@ Placeholder names used in docs/examples — real values live only in
 | `$WORKER_SLOTS` | Worker concurrent-job slots (default 2, operator-tuned) |
 | `$ORCH_ADMIN_PASSWORD` | Maintainer admin password (via `ORCHESTRATOR_ADMIN_PASSWORD`, never committed) |
 | `$ORCH_WORKSPACE_DIR` | Orchestrator tracking-workspace root (via `ORCH_WORKSPACE_DIR`; default beside the SQLite DB) |
-| `$WORKER_DATA_DIR` | Worker data root (via `WORKER_DATA_DIR`; holds `projects/{projectId}/clone` + per-run worktrees) |
+| `$WORKER_DATA_DIR` | Worker data root (via `WORKER_DATA_DIR`; holds `projects/{projectId}/clone` + per-run worktrees + `job-history.jsonl`) |
+| `$WORKER_UI_TOKEN` | Optional Bearer token for the worker monitoring UI API (via `WORKER_UI_TOKEN`, worker-side only; never committed, never shown by the UI) |
 
 ## Branching model (gitflow) & CI/CD
 
