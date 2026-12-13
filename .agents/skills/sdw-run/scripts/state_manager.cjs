@@ -180,7 +180,7 @@ function getResumptionStep(state) {
 function recordError(targetRoot, runId, stepNum, errorMessage) {
   const state = loadRunState(targetRoot, runId);
   const now = new Date().toISOString();
-  state.errors.push({ step: stepNum, timestamp: now, error: String(errorMessage) });
+  state.errors.push({ step: stepNum, timestamp: now, error: String(errorMessage), stepFailure: true });
   state.status = 'failed';
   if (state.steps[stepNum]) {
     state.steps[stepNum].status = 'failed';
@@ -203,6 +203,58 @@ function recordStepArtifact(targetRoot, runId, stepNum, artifactRelPath) {
     state.steps[stepNum].artifact = normalizePath(artifactRelPath);
   }
   return saveRunState(targetRoot, state);
+}
+
+// Spec 00101 (issue #131): when every step is completed/skipped, the run is
+// delivered regardless of an earlier recorded error for a step that was later
+// redelivered. Reconcile the terminal status to 'completed' and clear the
+// superseded errors (and stale step errors) for completed/skipped steps.
+// Warning entries are history and are preserved. Returns true when the
+// state is terminal-completed (whether or not anything changed).
+function reconcileCompletedState(state) {
+  if (!state || !state.steps) return false;
+  const totalSteps = state.totalSteps || 8;
+  for (let s = 1; s <= totalSteps; s++) {
+    const stepObj = state.steps[s];
+    if (!stepObj || (stepObj.status !== 'completed' && stepObj.status !== 'skipped')) {
+      return false;
+    }
+  }
+  state.status = 'completed';
+  if (state.blockedGate !== undefined) delete state.blockedGate;
+  const superseded = new Set();
+  for (let s = 1; s <= totalSteps; s++) {
+    if (state.steps[s].error) {
+      superseded.add(String(state.steps[s].error));
+      delete state.steps[s].error;
+    }
+  }
+  // CR-001 (round 4): sdw-ship-pr overwrites steps[8] with a fresh object on
+  // success, so a pre-tag ship failure entry is untagged and unpinned. When
+  // Step 8 records merge.ok, such entries are superseded by the successful
+  // ship. The untagged 'git push failed:' advisory appended by sdw-run after
+  // delivery (sdw_run.cjs) is not a step failure and stays visible.
+  const step8 = state.steps[8];
+  const step8MergeOk = Boolean(step8 && step8.output && step8.output.merge && step8.output.merge.ok === true);
+  if (Array.isArray(state.errors)) {
+    state.errors = state.errors.filter((entry) => {
+      if (!entry || entry.warning) return true;
+      const stepObj = state.steps[entry.step];
+      if (!stepObj || (stepObj.status !== 'completed' && stepObj.status !== 'skipped')) return true;
+      if (entry.stepFailure) {
+        const completedAt = stepObj.completedAt || stepObj.timestamp;
+        return !(entry.timestamp && completedAt
+          && String(entry.timestamp) <= String(completedAt));
+      }
+      if (superseded.has(String(entry.error))) return false;
+      if (step8MergeOk && Number(entry.step) === 8
+        && !(typeof entry.error === 'string' && entry.error.startsWith('git push failed:'))) {
+        return false;
+      }
+      return true;
+    });
+  }
+  return true;
 }
 
 function updateStepState(targetRoot, runId, stepNum, status, outputData, error, options) {
@@ -246,8 +298,28 @@ function updateStepState(targetRoot, runId, stepNum, status, outputData, error, 
 
   if (error) {
     stepObj.error = error;
-    state.errors.push({ step: stepNum, timestamp: now, error: String(error) });
+    state.errors.push({ step: stepNum, timestamp: now, error: String(error), stepFailure: true });
     state.status = 'failed';
+  } else {
+    // A step that now completes supersedes only the error pinned on it
+    // (stepObj.error); other non-warning errors recorded for the step
+    // (e.g. a failed git push after Step 8) are not superseded and stay.
+    if ((status === 'completed' || status === 'skipped') && Array.isArray(state.errors)) {
+      const supersededError = stepObj.error ? String(stepObj.error) : null;
+      state.errors = state.errors.filter((entry) => {
+        if (!entry || entry.warning || entry.step !== stepNum) return true;
+        if (entry.stepFailure) {
+          const completedAt = stepObj.completedAt || stepObj.timestamp;
+          return !(entry.timestamp && completedAt
+            && String(entry.timestamp) <= String(completedAt));
+        }
+        return supersededError === null || String(entry.error) !== supersededError;
+      });
+    }
+    if ((status === 'completed' || status === 'skipped') && stepObj.error) {
+      delete stepObj.error;
+    }
+    reconcileCompletedState(state);
   }
 
   state.currentStep = stepNum;
@@ -289,6 +361,7 @@ module.exports = {
   recordError,
   recordWarning,
   recordStepArtifact,
+  reconcileCompletedState,
   updateStepState,
   updateTaskState,
   updateGateState

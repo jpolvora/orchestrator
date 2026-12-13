@@ -28,7 +28,7 @@ every improvement judgment to an explicit operator decision.
 - The report carries the `leftover_run`, `repeated_run_invocation`, and `transcript_unreadable` signals.
 - The run writes `<runId>.retro.md` and `<runId>.retro.json` inside the run artifact directory.
 - A report with signals and no candidates is valid for a smooth delivery.
-- `scripts/validate_candidates.cjs` accepts only complete candidates ordered `critical` -> `low`; rejections carry a stable reason code.
+- `scripts/validate_candidates.cjs` accepts only complete candidates ordered `critical` -> `low`; rejections carry a stable reason code. Candidates may carry optional `invariantsTouched` and `knownConsumers` hints (arrays of non-empty strings; malformed hints are rejected) that `sdw-spec import` lifts into the `## Invariants & Edge Cases` section.
 - Memory candidates emit an `sdw-memory` record draft; a retro never records it and never edits `skills/` directly.
 
 ## Signals

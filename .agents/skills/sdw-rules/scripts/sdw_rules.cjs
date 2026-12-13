@@ -234,6 +234,42 @@ function cmdAuditSpec(specPath, options) {
     }
   }
 
+  // Check 4 (CR-003): mirror the validate_spec invariants gate applicability
+  // signal so audit-spec flags applicable imported specs (persisted state,
+  // shared files, or cross-skill contracts) that lack the section. Local and
+  // already-approved/implemented specs stay outside, as in validate_spec.cjs.
+  const fmMatch = content.match(/^---\s*\n([\s\S]*?)\n---\s*\n?/);
+  const fmValue = (key) => {
+    if (!fmMatch) return null;
+    const m = fmMatch[1].match(new RegExp(`^${key}:\\s*(.*)$`, 'm'));
+    return m ? m[1].trim().replace(/^['"]|['"]$/g, '') : null;
+  };
+  const descriptionMatch = content.match(/## Description\s*\n([\s\S]*?)(?=\n## |$)/);
+  const acText = [...content.matchAll(/^- AC\d+:.*$/gm)].map((row) => row[0]).join('\n');
+  const invariantsApplicable = ['github', 'azure-devops'].includes(fmValue('source'))
+    && ['draft', 'awaiting-approval'].includes(fmValue('status'))
+    && /(?:persist|state|shared|contract|cross-skill|on-disk|database|multi-step|lifecycle)/i.test(`${descriptionMatch ? descriptionMatch[1] : ''}\n${acText}`);
+  if (invariantsApplicable) {
+    const heading = '## Invariants & Edge Cases';
+    if (!new RegExp(`^${heading.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'm').test(content)) {
+      findings.push({
+        severity: 'warning',
+        rule: 'missing_invariants_section',
+        message: 'Specification touches persisted state, shared files, or cross-skill contracts but is missing the "## Invariants & Edge Cases" section (or explicit n/a because <reason>).'
+      });
+    } else {
+      const bodyMatch = content.match(/## Invariants & Edge Cases\s*\n([\s\S]*?)(?=\n## |$)/);
+      const body = bodyMatch ? bodyMatch[1].trim() : '';
+      if (!body || /^n\/?a$/i.test(body) || /^(?:tbd|todo|placeholder)$/i.test(body)) {
+        findings.push({
+          severity: 'warning',
+          rule: 'invariants_section_empty',
+          message: '"## Invariants & Edge Cases" must be non-empty or state n/a because <reason> for specs touching persisted state, shared files, or cross-skill contracts.'
+        });
+      }
+    }
+  }
+
   const hasErrors = findings.some(f => f.severity === 'error');
   const passed = !hasErrors;
 

@@ -44,7 +44,7 @@
       "description": "Minimum conformance score (0-10) required before creating delivery commits.",
       "minimum": 0,
       "maximum": 10,
-      "default": 8
+      "default": 9
     },
     "scoring": {
       "type": "object",
@@ -192,6 +192,11 @@
     "pushDelivery": {
       "type": "boolean",
       "description": "Automatically push the delivery commit and branch to remote origin upon workflow completion.",
+      "default": false
+    },
+    "autoCleanUpFeatureBranchesAfterMergedPR": {
+      "type": "boolean",
+      "description": "When true, delete the PR head feature branch (remote and local) after the PR is observed MERGED and the post-merge branch sync succeeded. Protected branches are never deleted.",
       "default": false
     },
     "changelogEnabled": {
@@ -522,7 +527,10 @@
               "enum": [
                 "low",
                 "medium",
-                "high"
+                "high",
+                "xhigh",
+                "max",
+                "default"
               ],
               "default": "low",
               "description": "Default reasoning effort for subagent dispatch."
@@ -569,7 +577,10 @@
                   "enum": [
                     "low",
                     "medium",
-                    "high"
+                    "high",
+                    "xhigh",
+                    "max",
+                    "default"
                   ]
                 }
               },
@@ -603,7 +614,10 @@
                   "enum": [
                     "low",
                     "medium",
-                    "high"
+                    "high",
+                    "xhigh",
+                    "max",
+                    "default"
                   ]
                 }
               },
@@ -637,7 +651,10 @@
                   "enum": [
                     "low",
                     "medium",
-                    "high"
+                    "high",
+                    "xhigh",
+                    "max",
+                    "default"
                   ]
                 }
               },
@@ -671,7 +688,10 @@
                   "enum": [
                     "low",
                     "medium",
-                    "high"
+                    "high",
+                    "xhigh",
+                    "max",
+                    "default"
                   ]
                 }
               },
@@ -705,7 +725,10 @@
                   "enum": [
                     "low",
                     "medium",
-                    "high"
+                    "high",
+                    "xhigh",
+                    "max",
+                    "default"
                   ]
                 }
               },
@@ -739,7 +762,10 @@
                   "enum": [
                     "low",
                     "medium",
-                    "high"
+                    "high",
+                    "xhigh",
+                    "max",
+                    "default"
                   ]
                 }
               },
@@ -773,7 +799,10 @@
                   "enum": [
                     "low",
                     "medium",
-                    "high"
+                    "high",
+                    "xhigh",
+                    "max",
+                    "default"
                   ]
                 }
               },
@@ -807,7 +836,10 @@
                   "enum": [
                     "low",
                     "medium",
-                    "high"
+                    "high",
+                    "xhigh",
+                    "max",
+                    "default"
                   ]
                 }
               },
@@ -841,7 +873,10 @@
                   "enum": [
                     "low",
                     "medium",
-                    "high"
+                    "high",
+                    "xhigh",
+                    "max",
+                    "default"
                   ]
                 }
               },

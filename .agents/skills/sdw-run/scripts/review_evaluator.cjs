@@ -4,6 +4,25 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { followUpRootFlag } = require('./harness_adapters.cjs');
+const { DEFAULT_TEST_PATTERNS, isTestFile } = require('./evidence_validator.cjs');
+const { WORKER_ENVIRONMENT_BLOCK } = require('./worker_environment.cjs');
+
+// Spec 00102 (#132): regression test files added by the fixer for a finding
+// fix are omitted from the fixer envelope targetFiles (derived from finding
+// locations only), so the review fix scope fence must permit test files
+// matching the configured test patterns, plus test/** additions, while
+// still rejecting non-test files outside the envelope.
+function resolveFixerTestPatterns(input) {
+  let patterns = null;
+  if (Array.isArray(input)) {
+    patterns = input;
+  } else if (input && typeof input === 'object' && Array.isArray(input.testPatterns)) {
+    patterns = input.testPatterns;
+  }
+  const effective = [...((patterns && patterns.length > 0) ? patterns : DEFAULT_TEST_PATTERNS)];
+  if (!effective.includes('test/**')) effective.push('test/**');
+  return effective;
+}
 
 const DEFAULT_MODE = 'subagent';
 const DEFAULT_MAX_ITERATIONS = 5;
@@ -230,6 +249,8 @@ function buildReviewerPrompt(options = {}) {
   if (fenceOpts) {
     lines.push(fenceOpts.fenceText);
   }
+  lines.push(WORKER_ENVIRONMENT_BLOCK);
+  lines.push('');
   lines.push('## Fenced Context & Security Guardrails');
   lines.push('You are an impartial, fresh-context code reviewer. You have no prior conversation turns or implementation transcript.');
   lines.push('- **PROHIBITION:** You are strictly forbidden from modifying, creating, or deleting files in the workspace.');
@@ -280,6 +301,7 @@ function buildReviewerPrompt(options = {}) {
   lines.push('## Defect Aggregation & Reporting Policy');
   lines.push('Align with `.github/agentic-code-reviewers-prompt.md`:');
   lines.push('- Aggregate all occurrences of the same underlying defect class into a single finding thread (do not duplicate issues across files).');
+  lines.push('- For each finding, name its defect class and the sibling shapes you probed in the same area, so the fixer sweep starts from your map instead of rediscovering it.');
   lines.push('- Maximum 6 findings per review round.');
   lines.push('- Each finding must provide: primary file:line coordinate, concrete evidence, minimal suggested fix diff, severity, and otherLocations list.');
   lines.push('- Allowed severities: critical, warning, info ("nitpick" is accepted and normalized to info).');
@@ -510,12 +532,16 @@ function buildFixerPrompt(options = {}) {
   if (fixerFenceOpts) {
     lines.push(fixerFenceOpts.fenceText);
   }
+  lines.push(WORKER_ENVIRONMENT_BLOCK);
+  lines.push('');
   lines.push('## Scope Fence & Target Files');
   lines.push('Your modifications are strictly enclosed by the scope fence below:');
   lines.push('- **Permitted target files:**');
   targetFiles.forEach(f => lines.push(`  - \`${f}\``));
   lines.push('');
-  lines.push('- **FORBIDDEN:** Modifying any files outside the target files list is strictly prohibited.');
+  const fixerTestPatterns = resolveFixerTestPatterns(options);
+  lines.push(`- **Permitted regression test files:** Adding regression tests for a finding fix is permitted even when omitted from the target files list, for files matching ${fixerTestPatterns.map(p => `\`${p}\``).join(', ')}.`);
+  lines.push('- **FORBIDDEN:** Modifying any files outside the target files list (other than permitted regression test files above) is strictly prohibited.');
   lines.push('- **FORBIDDEN:** Do not run `git commit`, `git push`, or direct version control mutations.');
   lines.push('');
 
@@ -554,23 +580,55 @@ function buildFixerPrompt(options = {}) {
     lines.push('');
   });
 
+  lines.push('## Post-Fix Re-Audit & Regression Tests');
+  lines.push('- After applying the fix, perform a post-fix re-audit: re-check the producers and consumers of every changed field/behavior, scoped to the fix delta (not the whole repository).');
+  lines.push('- Add regression tests per finding: at least one regression test per finding, covering the fixed behavior.');
+  lines.push('- The evidence `summary` must state which neighboring writers/consumers were re-checked (the sibling writers and producers/consumers re-audited for the fix delta).');
+  lines.push('- After fixing the reported finding, sweep the same function/area for other shapes of the same defect class: enumerate the variants you considered, fix any in-fence gap with a regression test, and list shapes-considered in the evidence summary. Out-of-fence suspicions are noted in the summary only, not fixed.');
+  lines.push('');
+
   lines.push('## Instructions');
   lines.push('1. Surgically edit only the permitted target files to resolve the reported findings.');
   lines.push('2. Run verification checks to confirm fixes are correct and no regressions exist.');
-  lines.push('3. Write the evidence JSON with changed files, verification results, and remediation summary.');
+  lines.push('3. Write the evidence JSON in the exact schema below. `review fix-finish` refuses evidence unless "verification": { "passed": true, "commands": [...] } is present; also record modifiedFiles and findingsFixed so the remediation is auditable.');
+  lines.push('');
+  lines.push('## Evidence Schema (required by review fix-finish)');
+  lines.push('Write the evidence JSON with this exact shape (replace the example values; keep the field names and types):');
+  lines.push('```json');
+  const exampleFindingIds = findings.map(f => f.id).filter(Boolean);
+  const evidenceExample = {
+    modifiedFiles: ['path/to/modified-file.js'],
+    findingsFixed: exampleFindingIds.length > 0 ? exampleFindingIds : ['CR-001'],
+    verification: {
+      passed: true,
+      commands: ['<exact verification command you ran>']
+    },
+    summary: '<one-sentence remediation summary>'
+  };
+  lines.push(JSON.stringify(evidenceExample, null, 2));
+  lines.push('```');
+  lines.push('- "modifiedFiles": list every file you modified (must stay inside the scope fence above).');
+  lines.push('- "findingsFixed": list the finding ids you fixed.');
+  lines.push('- "verification": { "passed": true, "commands": [...] } where passed must be exactly true and commands lists each verification command you ran; fix-finish refuses to commit otherwise (evidence.verification.passed must be true).');
+  lines.push('- "summary": state which neighboring writers/consumers were re-checked in the post-fix re-audit (sibling writers/producers re-audited for the fix delta); also list shapes-considered from the same-class sweep in the evidence summary.');
 
   return lines.join('\n');
 }
 
 /**
  * Validates that all modified files stay within the target finding scope fence (Spec 00076 AC11, AC12).
+ * Regression test files omitted from the fixer envelope are permitted
+ * (Spec 00102 AC1): files matching the configured test patterns (or
+ * test/**) do not count as violations; non-test files outside the
+ * envelope remain violations.
  */
-function validateFixScope(modifiedFiles = [], targetFiles = []) {
+function validateFixScope(modifiedFiles = [], targetFiles = [], testPatternsOrOptions) {
   const allowedSet = new Set(targetFiles.map(normalizePath));
+  const testPatterns = resolveFixerTestPatterns(testPatternsOrOptions);
   const violations = [];
   modifiedFiles.forEach(file => {
     const normalized = normalizePath(file);
-    if (!allowedSet.has(normalized)) {
+    if (!allowedSet.has(normalized) && !isTestFile(normalized, testPatterns)) {
       violations.push(normalized);
     }
   });

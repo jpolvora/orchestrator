@@ -56,7 +56,7 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
       "description": "Minimum conformance score (0-10) required before creating delivery commits.",
       "minimum": 0,
       "maximum": 10,
-      "default": 8
+      "default": 9
     },
     "retro": {
       "type": "object",
@@ -289,7 +289,7 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
 |:---|:---|:---|:---|
 | `$schema` | `string` | `"./config.schema.json"` | Schema definition reference for editor autocomplete and validation |
 | `specsDir` | `string` | `"{projectRoot}/.sdw/specs"` | Path to specifications directory (supports `{projectRoot}` and `{skillsRoot}`) |
-| `scoreMin` | `integer` | `8` | Minimum acceptable conformance score (range: 0–10) |
+| `scoreMin` | `integer` | `9` | Minimum acceptable conformance score (range: 0–10) |
 | `scoring.judgeCommand` | `string \| null` | `null` | Optional judge command that writes the Step 5 verdict JSON. Supports `{promptFile}`, `{verdictFile}`, `{diffFile}`, `{criteriaFile}`, `{slug}`, `{targetRoot}`. When unset, the current agent model instance judges via `score submit`. Env fallback: `SDW_JUDGE_COMMAND` |
 | `scoring.judgeModel` | `string \| null` | `null` | Judge model identifier passed to the judge command or host agent |
 | `scoring.judgeProvider` | `string \| null` | `null` | Judge provider identifier passed to the judge command or host agent |
@@ -304,6 +304,7 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
 | `implementation.timeoutMs` | `integer` | `1800000` | Per-task execution timeout for `command` mode |
 | `scmCodeReviewEnabled` | `boolean` | `false` | Whether remote PR comment polling and automated fix resolution loop is active |
 | `pushDelivery` | `boolean` | `false` | Whether to automatically push delivery commits to remote origin |
+| `autoCleanUpFeatureBranchesAfterMergedPR` | `boolean` | `false` | When `true`, delete the PR head feature branch (remote and local) after the PR is observed `MERGED` and the post-merge branch sync succeeded. Protected branches (`develop`, `main`, `master`, `staging`, configured work/integration branches, `release/*`, `hotfix/*`) are never deleted |
 | `changelogEnabled` | `boolean` | `true` | Enable appending delivery records to the project changelog; `false` skips the append with exit `0` and writes nothing |
 | `changelogFile` | `string` | `"{projectRoot}/CHANGELOG.md"` | Changelog path; supports `{projectRoot}` and must resolve inside the project root |
 | `constitution.enabled` | `boolean` | `false` | Master toggle for the optional Product Constitution (`sdw-project`). When `false` or absent, `sdw-project update`/`bootstrap`/`check` and the delivery hook exit `0` writing nothing |
@@ -314,6 +315,7 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
 | `sandboxDir` | `string` | `"{projectRoot}/.sdw/sandbox"` | Root directory for `sdw-run --sandbox` clones; each run creates `{sandboxDir}/{runId}/repo`. Supports `{projectRoot}`, `{skillsRoot}`, and `{temp}` (OS temp directory). A custom value must resolve **outside** the project root; only the default may live inside it |
 | `skillsRoot` | `string` | — | Path to the active skills directory (supports `{projectRoot}` and `{skillsRoot}`) |
 | `availableModels` | `string[]` | `[]` | Canonical model IDs used as the catalog for `sdw-config check` when `--models` is absent. Entries match `llmConfig` roles and the ID-valued legacy keys exactly; `harness.subagent.defaultModel` stays a shape-only tier alias |
+| `llmConfig.<role>.effort` | `string` | — | Per-role reasoning effort for every `llmConfig` role (`orch`, `implement`, `test`, `judge`, `reviewer`, `fixer`, `ship`, `retro`, `refine`): `low`, `medium`, `high`, `xhigh`, `max`, or `default`; carried verbatim into dispatch envelopes. `harness.subagent.defaultEffort` accepts the same effort set |
 | `autoResolveGaps` | `boolean` | `true` | Whether to auto-apply recommended grilling defaults when non-interactive |
 | `securityChecksEnabled` | `boolean` | `false` | Enable pre-commit secrets and credentials leak scanning |
 | `useWorktrees` | `boolean` | `false` | Enable per-task isolated git worktrees for dispatched subagents under `.sdw/worktrees/{runId}/` |
@@ -352,9 +354,10 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
 {
   "$schema": "./config.schema.json",
   "specsDir": "{projectRoot}/.sdw/specs",
-  "scoreMin": 8,
+  "scoreMin": 9,
   "scmCodeReviewEnabled": false,
   "pushDelivery": false,
+  "autoCleanUpFeatureBranchesAfterMergedPR": false,
   "changelogEnabled": true,
   "changelogFile": "{projectRoot}/CHANGELOG.md",
   "constitution": {

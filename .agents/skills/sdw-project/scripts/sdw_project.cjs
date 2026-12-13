@@ -226,15 +226,31 @@ const TOKEN_RESOLUTIONS = [
   ['sdw-spec', 'sdw-spec']
 ].sort((a, b) => b[0].length - a[0].length);
 
+// Spec 00104: keyword families match exact tokenized domain words in the
+// leading slug/title phrase only. A family word seen only as letters inside
+// a larger token (secretary is not secret) or only in a trailing clause
+// after with/for/and/while/via/using/when does not assign its area.
 const KEYWORD_AREAS = [
-  [/retro/, 'sdw-retro'],
-  [/batch/, 'sdw-batch'],
-  [/changelog/, 'sdw-changelog'],
-  [/security|secret|credential/, 'sdw-security-checks'],
-  [/packag|install|hybrid/, 'packaging'],
-  [/scm|github|azure|tracker/, 'scm'],
-  [/memory|memo|vault/, 'sdw-memory']
+  [['retro', 'retrospective', 'retrospectives'], 'sdw-retro'],
+  [['batch', 'batches'], 'sdw-batch'],
+  [['changelog', 'changelogs'], 'sdw-changelog'],
+  [['security', 'secret', 'secrets', 'credential', 'credentials'], 'sdw-security-checks'],
+  [['package', 'packages', 'packaging', 'packaged', 'install', 'installs', 'installed', 'installing', 'installer', 'installers', 'installation', 'installations', 'hybrid', 'hybrids'], 'packaging'],
+  [['scm', 'github', 'azure', 'tracker', 'trackers'], 'scm'],
+  [['memory', 'memo', 'memos', 'vault', 'vaults'], 'sdw-memory']
 ];
+
+const INCIDENTAL_CLAUSE_STARTERS = new Set(['with', 'for', 'and', 'while', 'via', 'using', 'when']);
+
+function leadingDomainTokens(text, dropNumericPrefix) {
+  const tokens = String(text || '').toLowerCase().match(/[a-z0-9]+/g) || [];
+  if (dropNumericPrefix) {
+    while (tokens.length && (/^\d+$/.test(tokens[0]) || tokens[0] === 'us')) tokens.shift();
+  }
+  const starterIndex = tokens.findIndex((token, index) => index > 0 && INCIDENTAL_CLAUSE_STARTERS.has(token));
+  const leading = starterIndex === -1 ? tokens : tokens.slice(0, starterIndex);
+  return leading;
+}
 
 function tokenArea(text) {
   const candidates = String(text || '').toLowerCase().match(/sdw-[a-z0-9]+(?:-[a-z0-9]+)*/g) || [];
@@ -257,9 +273,12 @@ function specArea(content, slug, title) {
   if (subsystemMatch) return slugify(subsystemMatch[1]);
   const token = tokenArea(slug) || tokenArea(title);
   if (token) return token;
-  const haystack = `${slug} ${title || ''}`.toLowerCase();
-  for (const [pattern, area] of KEYWORD_AREAS) {
-    if (pattern.test(haystack)) return area;
+  const domainTokens = new Set([
+    ...leadingDomainTokens(slug, true),
+    ...leadingDomainTokens(title || '', false)
+  ]);
+  for (const [tokens, area] of KEYWORD_AREAS) {
+    if (tokens.some((token) => domainTokens.has(token))) return area;
   }
   return 'general';
 }

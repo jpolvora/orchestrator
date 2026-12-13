@@ -729,6 +729,7 @@ function evaluatePromotedResult(ctx) {
   const verdictFileAbs = path.join(evalDir, 'promote-judge.verdict.json');
   const verdictTipFileAbs = path.join(evalDir, 'promote-judge.verdict-tip.txt');
   const diffFileAbs = path.join(evalDir, 'promote-judge.diff.txt');
+  const uncappedDiffFileAbs = path.join(evalDir, 'promote-judge-uncapped.diff.txt');
   const criteriaFileAbs = path.join(evalDir, 'promote-judge.criteria.txt');
   let verdictBoundTip = null;
   const readVerdictBoundTip = () => {
@@ -756,11 +757,29 @@ function evaluatePromotedResult(ctx) {
       acs,
       diff: judgeDiff,
       criticity: judgeConfig.criticity,
-      judge: judgeConfig
+      judge: judgeConfig,
+      diffFileName: 'promote-judge.diff.txt',
+      uncappedDiffFileName: 'promote-judge-uncapped.diff.txt',
+      uncappedDiffBaseLabel: 'prePromoteTip',
+      uncappedDiffEmission: 'in the promote-eval directory'
     });
     fs.writeFileSync(promptFileAbs, judgeBundle.prompt, 'utf8');
     fs.writeFileSync(diffFileAbs, judgeDiff.text || '', 'utf8');
     fs.writeFileSync(criteriaFileAbs, judgeBundle.criteriaText, 'utf8');
+    // Spec 00119: the truncated prompt promises split-judge completion from
+    // an uncapped diff beside the capped one. Emit that artifact from
+    // prePromoteTip (the same base collectDiff used) so the host can carve
+    // subsets and mechanically merge a verdict instead of failing every
+    // tail criterion on invisibility; a non-truncated iteration deletes
+    // any stale artifact and advertises none (Step 5 parity).
+    let uncappedDiffPath = null;
+    if (judgeBundle.diffTruncated && typeof scoreEvaluator.collectUncappedDiff === 'function') {
+      const uncappedDiff = scoreEvaluator.collectUncappedDiff(sourceRoot, ctx.prePromoteTip);
+      fs.writeFileSync(uncappedDiffFileAbs, uncappedDiff.text || '', 'utf8');
+      uncappedDiffPath = normalizePath(uncappedDiffFileAbs);
+    } else {
+      try { fs.rmSync(uncappedDiffFileAbs, { force: true }); } catch (e) {}
+    }
 
     let verdict = null;
     if (judgeConfig.judgeMode === 'command') {
@@ -823,6 +842,7 @@ function evaluatePromotedResult(ctx) {
           ...judgeEnvelope,
           promptFile: normalizePath(promptFileAbs),
           verdictFile: normalizePath(verdictFileAbs),
+          ...(uncappedDiffPath ? { judgeUncappedDiffPath: uncappedDiffPath } : {}),
           submitCommand: `node skills/sdw-run/scripts/sdw_run.cjs sandbox promote --run-id ${runId}`
         };
         fs.writeFileSync(path.join(evalDir, 'promote-judge.envelope.json'), JSON.stringify(promoteJudgeEnvelope, null, 2) + '\n', 'utf8');
@@ -830,7 +850,7 @@ function evaluatePromotedResult(ctx) {
       // Bind the pending evaluation to the tip it was dispatched for: a tip
       // move before the verdict lands makes that verdict stale on resume.
       bindVerdictTip(tipBeforeJudge);
-      facts.judge = { status: 'awaiting_judgment', verdictFile: normalizePath(verdictFileAbs), envelope: 'promote-judge.envelope.json' };
+      facts.judge = { status: 'awaiting_judgment', verdictFile: normalizePath(verdictFileAbs), envelope: 'promote-judge.envelope.json', ...(uncappedDiffPath ? { judgeUncappedDiffPath: uncappedDiffPath } : {}) };
       throw promoteEvalError(`promotion paused pending a ${judgeConfig.judgeMode || 'subagent'} judge verdict for the merged feature-branch result; write the verdict JSON to ${normalizePath(verdictFileAbs)} and re-run sandbox promote --run-id ${runId}`, facts, 5);
     }
 
@@ -842,8 +862,9 @@ function evaluatePromotedResult(ctx) {
       acs,
       minScore: threshold,
       touchedFiles: judgeDiff.files,
-      judge: { ...judgeConfig, mode: judgeConfig.judgeMode || judgeConfig.mode }
+      judge: { ...judgeConfig, mode: judgeConfig.judgeMode || judgeConfig.mode, diffBytes: judgeBundle.diffBytes, diffTruncated: judgeBundle.diffTruncated }
     });
+    if (uncappedDiffPath) scoreReport.judgeUncappedDiffPath = uncappedDiffPath;
     facts.score = scoreReport.score;
     facts.judge = scoreReport;
     if (!scoreReport.passed) {
@@ -958,11 +979,40 @@ function promoteSandbox(sourceRootInput, runIdInput, sandboxDir, options = {}) {
   if (!metadata) throw new Error(`Unknown sandbox run id "${runId}".`);
 
   const cloneRoot = clonePathFromMetadata(sourceRoot, metadata);
-  if (metadata.status === 'cleaned' || !fs.existsSync(cloneRoot) || !fs.existsSync(path.join(cloneRoot, '.git'))) {
-    throw new Error(`Unknown sandbox run id "${runId}": sandbox clone is missing or cleaned (not found at ${normalizePath(cloneRoot)}).`);
-  }
   if (metadata.sourceRoot && normalizePath(path.resolve(metadata.sourceRoot)) !== normalizePath(sourceRoot)) {
     refuse(`sandbox metadata source root "${normalizePath(metadata.sourceRoot)}" does not match the real workspace "${normalizePath(sourceRoot)}".`);
+  }
+
+  // A ship-ready run stays already promoted even after its clone was cleaned
+  // (confirmed removal in the same multi-promote, or a later repeat
+  // invocation): the promotion is recorded in metadata, so a duplicate
+  // reports it and the sequence continues instead of hitting the
+  // cleaned/missing-clone refusal below. Cleaned runs that never reached
+  // ship-ready still refuse there.
+  if (metadata.promoteStatus === 'ship-ready') {
+    const existingBranch = metadata.promotedFeatureBranch || (metadata.promotion && metadata.promotion.featureBranch) || '-';
+    const existingTip = metadata.promotedCommit || metadata.postMergeTip || metadata.promoteCommit || (metadata.promotion && (metadata.promotion.postMergeTip || metadata.promotion.promotedCommit)) || '-';
+    const clonePresent = metadata.status !== 'cleaned' && fs.existsSync(cloneRoot);
+    const message = clonePresent
+      ? `[sandbox] Promotion already ship-ready for run "${runId}" on feature branch "${existingBranch}" (promoted commit ${existingTip}). No second merge was performed. Clone kept at ${normalizePath(cloneRoot)}. Proposed cleanup: node skills/sdw-run/scripts/sdw_run.cjs sandbox clean --run-id ${runId}`
+      : `[sandbox] Promotion already ship-ready for run "${runId}" on feature branch "${existingBranch}" (promoted commit ${existingTip}). No second merge was performed. Clone not present at ${normalizePath(cloneRoot)}.`;
+    return {
+      alreadyPromoted: true,
+      status: 'ship-ready',
+      promoteStatus: 'ship-ready',
+      runId,
+      featureBranch: existingBranch,
+      promotedFeatureBranch: existingBranch,
+      promotedCommit: existingTip,
+      prePromoteTip: metadata.prePromoteTip || (metadata.promotion && metadata.promotion.prePromoteTip) || null,
+      message,
+      plan: message,
+      cloneRoot: normalizePath(cloneRoot),
+      fenceRoot: normalizePath(cloneRoot)
+    };
+  }
+  if (metadata.status === 'cleaned' || !fs.existsSync(cloneRoot) || !fs.existsSync(path.join(cloneRoot, '.git'))) {
+    throw new Error(`Unknown sandbox run id "${runId}": sandbox clone is missing or cleaned (not found at ${normalizePath(cloneRoot)}).`);
   }
 
   const sandboxRunDir = path.dirname(cloneRoot);
@@ -982,26 +1032,6 @@ function promoteSandbox(sourceRootInput, runIdInput, sandboxDir, options = {}) {
       fs.writeFileSync(path.join(sandboxRunDir, 'report.md'), report, 'utf8');
     } catch (e) {}
   };
-
-  if (metadata.status === 'promoted' && metadata.promoteStatus === 'ship-ready') {
-    const existingBranch = metadata.promotedFeatureBranch || '-';
-    const existingTip = metadata.promotedCommit || metadata.postMergeTip || metadata.promoteCommit || '-';
-    const message = `[sandbox] Promotion already ship-ready for run "${runId}" on feature branch "${existingBranch}" (promoted commit ${existingTip}). No second merge was performed. Clone kept at ${normalizePath(cloneRoot)}. Proposed cleanup: node skills/sdw-run/scripts/sdw_run.cjs sandbox clean --run-id ${runId}`;
-    return {
-      alreadyPromoted: true,
-      status: 'ship-ready',
-      promoteStatus: 'ship-ready',
-      runId,
-      featureBranch: existingBranch,
-      promotedFeatureBranch: existingBranch,
-      promotedCommit: existingTip,
-      prePromoteTip: metadata.prePromoteTip || null,
-      message,
-      plan: message,
-      cloneRoot: normalizePath(cloneRoot),
-      fenceRoot: normalizePath(cloneRoot)
-    };
-  }
 
   const state = readRunState(cloneRoot, runId);
   if (!state) refuse('sandbox run state is missing in the clone (Step 4 incomplete, no run state found).');
@@ -1033,7 +1063,7 @@ function promoteSandbox(sourceRootInput, runIdInput, sandboxDir, options = {}) {
   }
 
   const config = loadPromoteConfig(sourceRoot, options);
-  const threshold = firstFiniteNumber(state.scoreThreshold, config.scoreMin, 8);
+  const threshold = firstFiniteNumber(state.scoreThreshold, config.scoreMin, 9);
   const score = firstFiniteNumber(
     state.score,
     state.steps && state.steps[5] && state.steps[5].score,

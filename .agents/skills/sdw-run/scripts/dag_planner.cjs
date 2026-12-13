@@ -84,6 +84,89 @@ function readDeclaredNewFiles(opts, specContent) {
   return specGrilling.extractDeclaredNewFiles(specContent);
 }
 
+/**
+ * Files an acceptance criterion names outright: slash paths named inside a
+ * criterion, plus root-level documentation files named by one. Slash paths
+ * elsewhere in the specification (Evidence, examples, fenced blocks) never
+ * seed this union. Root docs such as `AGENTS.md` carry no directory prefix,
+ * so the path extractor misses them; a doc file is planned only when a
+ * criterion names it, never invented. A candidate whose governing clause
+ * prohibits the edit ("shall not modify `src/legacy.js`", "shall not
+ * duplicate it in `AGENTS.md`") names the file to leave alone.
+ */
+function extractSpecNamedTargetFiles(specContent, targetRoot) {
+  const text = String(specContent || '');
+  const files = new Set();
+  for (const ac of parseAcceptanceCriteria(text)) {
+    for (const match of ac.text.matchAll(/`([^`\n]+)`/g)) {
+      if (isProhibitedByClause(ac.text, match.index, match.index + match[0].length)) continue;
+      for (const candidate of specGrilling.extractTargetFiles(match[0])) files.add(candidate);
+      for (const token of match[1].trim().split(/\s+/)) {
+        const candidate = token.replace(/^[("'`\[]+/, '').replace(/[)"'`\],.;:]+$/, '');
+        // A bare `.md` name is ambiguous: it names a root doc only when that doc
+        // exists and the clause mandates updating it.
+        if (/^[A-Za-z0-9][A-Za-z0-9._-]*\.md$/i.test(candidate)
+          && fs.existsSync(path.join(targetRoot, candidate))) files.add(candidate);
+      }
+    }
+  }
+  return [...files];
+}
+
+/**
+ * True when the clause governing the token negates the edit, before or after it.
+ * Commas do not open a clause, so a negated list ("shall not update `AGENTS.md`,
+ * `README.md`") governs every item; semicolons, sentence periods, and coordinating
+ * modal clauses ("and shall update ...", also ", and shall ...") reset it. A
+ * comma or fronted file ("and `README.md` shall ...") opens a new clause only
+ * when the clause so far already carries a modal, otherwise it continues the
+ * current one (a fronted list's shared predicate, "`README.md`, shall not ..."
+ * after a fronted subject).
+ */
+function isProhibitedByClause(text, tokenIndex, tokenEnd) {
+  const modal = /\b(?:shall|must|will|should)\b/i;
+  const boundaries = [0];
+  for (const match of text.matchAll(/;/g)) boundaries.push(match.index + 1);
+  // Requiring trailing whitespace keeps the dot in a `README.md` token from
+  // opening a clause.
+  for (const match of text.matchAll(/\.\s+/g)) boundaries.push(match.index + match[0].length);
+  for (const match of text.matchAll(/\b(?:and|but)\s*,?\s+(?:the\s+system\s+)?(?:shall|must|will|should)\b/gi)) {
+    boundaries.push(match.index);
+  }
+  const priorModal = (index) => {
+    const prior = Math.max(...boundaries.filter((boundary) => boundary <= index));
+    return modal.test(text.slice(prior, index));
+  };
+  for (const match of text.matchAll(/,\s+(?:the\s+system\s+)?(?:shall|must|will|should)\b/gi)) {
+    if (priorModal(match.index)) boundaries.push(match.index);
+  }
+  for (const match of text.matchAll(/\b(?:and|but)\s*,?\s+`[^`\n]+`\s+(?:the\s+system\s+)?(?:shall|must|will|should)\b/gi)) {
+    if (priorModal(match.index)) boundaries.push(match.index);
+  }
+  boundaries.sort((a, b) => a - b);
+  let start = 0;
+  let end = text.length;
+  for (const boundary of boundaries) {
+    if (boundary <= tokenIndex) start = boundary;
+    else { end = boundary; break; }
+  }
+
+  const before = text.slice(start, tokenIndex);
+  // Only a directly negated modal prohibits the token. A bare negation
+  // negating another phrase ("shall, without exposing secrets, update
+  // `README.md`") leaves the token's own edit mandated.
+  if (/\b(?:shall|must|will|should)\s+(?:not|never)\b/i.test(before)) return true;
+  if (tokenEnd === undefined) return false;
+
+  // A fronted subject ("`README.md` shall not be updated") carries its negation
+  // after the token, so inspect the rest of its clause.
+  const after = text.slice(tokenEnd, end);
+  if (/^\s*,?\s*(?:the\s+system\s+)?(?:shall|must|will|should)\s+(?:not|never)\b/i.test(after)) return true;
+  // Without a modal before the token it is a fronted subject, so a later
+  // "not be" negates it; an object token is already governed by its own modal.
+  return !modal.test(before) && /\b(?:not|never)\s+be\b/i.test(after);
+}
+
 function parseAcceptanceCriteria(specContent) {
   const matches = [...specContent.matchAll(/^- (AC\d+):\s*(.+)$/gm)];
   return matches.map(m => ({
@@ -102,11 +185,15 @@ function analyzeComplexity(specContent) {
   if (/pr|pull request|comments/i.test(specContent)) touchpoints.push('pr');
   if (/ui|view|frontend|component/i.test(specContent)) touchpoints.push('ui');
 
-  const isComplex = acs.length > 5 || touchpoints.length >= 3;
+  // Three-tier classifier (spec 00097 AC1-AC6): four or fewer criteria are
+  // low, five to ten are standard, and more than ten are complex. The
+  // touchpoint escalation needs seven or more criteria at three or more
+  // touchpoints, so a six-criterion multi-touchpoint spec stays standard.
+  const isComplex = acs.length > 10 || (acs.length >= 7 && touchpoints.length >= 3);
   return {
     acCount: acs.length,
     touchpoints,
-    level: isComplex ? 'complex' : 'simple',
+    level: isComplex ? 'complex' : (acs.length >= 5 ? 'standard' : 'low'),
     isComplex
   };
 }
@@ -164,6 +251,14 @@ function generateDagPlan(specContent, options) {
     }
   }
 
+  // Heuristic, blueprint, and fallback-bucket targets union with the files
+  // the specification itself names, so an explicitly named production file or
+  // a documentation file a doc AC requires is never omitted from the fence.
+  const specNamedFiles = extractSpecNamedTargetFiles(specContent || '', targetRoot);
+  if (specNamedFiles.length > 0) {
+    defaultTargetFiles = [...new Set([...defaultTargetFiles, ...specNamedFiles])];
+  }
+
   // A specification that names no path and declares no new file plans no file
   // fence: the warning is recorded and the slice stays runnable, but no path is
   // ever synthesized from the slug.
@@ -181,7 +276,9 @@ function generateDagPlan(specContent, options) {
     : true;
 
   if (!enableTestingFeatures) {
-    console.log('[Step 3: DAG Generation] Testing features disabled (enableTestingFeatures: false); skipping test task generation.');
+    if (!opts.quiet) {
+      console.log('[Step 3: DAG Generation] Testing features disabled (enableTestingFeatures: false); skipping test task generation.');
+    }
   }
 
   const rawSegregate = opts.segregateTests !== undefined
@@ -205,192 +302,195 @@ function generateDagPlan(specContent, options) {
   const testTargetFiles = defaultTargetFiles.filter(f => isTestFile(f, testPatterns));
   const prodTargetFiles = defaultTargetFiles.filter(f => !isTestFile(f, testPatterns));
 
-  if (!complexity.isComplex || acs.length <= 3) {
-    if (segregateTests) {
-      let testPrompt = `You are authoring tests for the feature "${slug}". Write failing tests strictly asserting assigned acceptance criteria without modifying production code:\n` +
-        acs.map(a => `- ${a.id}: ${a.text}`).join('\n');
-      if (architecturalApproach) testPrompt += `\n\nArchitectural Approach:\n${architecturalApproach}`;
-      if (testPlan) testPrompt += `\n\nTest Plan:\n${testPlan}`;
-
-      tasks.push({
-        id: 'task-1-test',
-        role: 'test_author',
-        title: `Author Tests for ${slug}`,
-        description: 'Write failing tests strictly asserting assigned acceptance criteria without modifying production code.',
-        coveredAcs: acs.map(a => a.id),
-        dependencies: [],
-        status: 'pending',
-        targetFiles: testTargetFiles,
-        testPatterns,
-        architecturalApproach: architecturalApproach || undefined,
-        testPlan: testPlan || undefined,
-        contextPrompt: testPrompt
-      });
-
-      let implPrompt = `You are implementing the feature "${slug}". Satisfy the existing test suite for the following acceptance criteria without modifying test files:\n` +
-        acs.map(a => `- ${a.id}: ${a.text}`).join('\n');
-      if (architecturalApproach) implPrompt += `\n\nArchitectural Approach:\n${architecturalApproach}`;
-      if (testPlan) implPrompt += `\n\nTest Plan:\n${testPlan}`;
-
-      tasks.push({
-        id: 'task-1-impl',
-        role: 'implementation',
-        title: `Implement ${slug}`,
-        description: 'Execute implementation to satisfy the test suite for all specified acceptance criteria without modifying test files.',
-        coveredAcs: acs.map(a => a.id),
-        dependencies: ['task-1-test'],
-        status: 'pending',
-        targetFiles: prodTargetFiles,
-        testPatterns,
-        architecturalApproach: architecturalApproach || undefined,
-        testPlan: testPlan || undefined,
-        contextPrompt: implPrompt
-      });
-    } else {
-      // Single execution unit
-      let prompt = `You are implementing the feature "${slug}". Focus strictly on the following acceptance criteria:\n` +
-        acs.map(a => `- ${a.id}: ${a.text}`).join('\n');
-      if (architecturalApproach) prompt += `\n\nArchitectural Approach:\n${architecturalApproach}`;
-      if (testPlan) prompt += `\n\nTest Plan:\n${testPlan}`;
-
-      tasks.push({
-        id: 'task-1',
-        title: `Implement ${slug}`,
-        description: 'Execute implementation for all specified acceptance criteria in an isolated unit.',
-        coveredAcs: acs.map(a => a.id),
-        dependencies: [],
-        status: 'pending',
-        targetFiles: defaultTargetFiles,
-        architecturalApproach: architecturalApproach || undefined,
-        testPlan: testPlan || undefined,
-        contextPrompt: prompt
-      });
+  // Complexity-gated decomposition (spec 00097 AC7-AC13): low emits one
+  // execution unit, standard two foundation-plus-integration units, and
+  // complex between three and five units chunked by at most five criteria
+  // and three production files. A decomposition needing more than five
+  // units is refused instead of merging criteria into coarse tasks.
+  const units = [];
+  if (complexity.level === 'complex') {
+    const acUnitCount = Math.ceil(acs.length / 5);
+    const fileUnitCount = Math.ceil(prodTargetFiles.length / 3);
+    const unitCount = Math.max(3, acUnitCount, fileUnitCount);
+    if (unitCount > 5) {
+      const partitionFiles = prodTargetFiles.length > 0 ? prodTargetFiles : defaultTargetFiles;
+      const acSplit = Math.ceil(acs.length / 2);
+      const fileSplit = Math.ceil(partitionFiles.length / 2);
+      const splitProposal = [
+        { slug: `${slug}-a`, acIds: acs.slice(0, acSplit).map(a => a.id), targetFiles: partitionFiles.slice(0, fileSplit) },
+        { slug: `${slug}-b`, acIds: acs.slice(acSplit).map(a => a.id), targetFiles: partitionFiles.slice(fileSplit) }
+      ];
+      return {
+        refused: true,
+        reason: 'cap-exceeded',
+        error: `split-required tasks-needed=${unitCount} cap=5: decomposition exceeds the cap of five execution units; split the specification`,
+        declaration: 'split the specification into focused specifications within the five-unit cap',
+        specSlug: slug,
+        complexity,
+        tasksNeeded: unitCount,
+        cap: 5,
+        splitProposal,
+        totalTasks: 0,
+        tasks: []
+      };
     }
+    const acChunks = [];
+    if (unitCount === acUnitCount) {
+      for (let i = 0; i < acs.length; i += 5) acChunks.push(acs.slice(i, i + 5));
+    } else {
+      let offset = 0;
+      for (let u = 0; u < unitCount; u += 1) {
+        const take = Math.ceil((acs.length - offset) / (unitCount - u));
+        acChunks.push(acs.slice(offset, offset + take));
+        offset += take;
+      }
+    }
+    let fileOffset = 0;
+    for (let u = 0; u < unitCount; u += 1) {
+      const remaining = prodTargetFiles.slice(fileOffset);
+      const take = remaining.length === 0 ? 0 : Math.min(3, Math.max(1, remaining.length - (unitCount - u - 1)));
+      units.push({ acs: acChunks[u] || [], prodFiles: remaining.slice(0, take) });
+      fileOffset += take;
+    }
+  } else if (complexity.level === 'standard') {
+    const split = Math.ceil(acs.length / 2);
+    units.push({ acs: acs.slice(0, split), prodFiles: prodTargetFiles });
+    units.push({ acs: acs.slice(split), prodFiles: prodTargetFiles });
   } else {
-    // Multi-task DAG decomposition. Both execution units may touch any file the
-    // specification names: the AC split, not an arbitrary file slice, defines
-    // ownership, and a later task often needs to extend a file the first created.
-    // Task 1: Core foundation / state / data models
-    const t1Acs = acs.slice(0, Math.ceil(acs.length / 2));
-    const t2Acs = acs.slice(Math.ceil(acs.length / 2));
-
-    if (segregateTests) {
-      let tp1 = `You are authoring tests for Task 1 (Core Logic) of "${slug}". Write failing tests strictly asserting assigned acceptance criteria without modifying production code:\n` +
-        t1Acs.map(a => `- ${a.id}: ${a.text}`).join('\n');
-      if (architecturalApproach) tp1 += `\n\nArchitectural Approach:\n${architecturalApproach}`;
-      if (testPlan) tp1 += `\n\nTest Plan:\n${testPlan}`;
-
-      tasks.push({
-        id: 'task-1-test',
-        role: 'test_author',
-        title: `${slug} — Test Authoring (Core Logic & Foundation)`,
-        description: 'Author failing tests strictly asserting core logic acceptance criteria without modifying production code.',
-        coveredAcs: t1Acs.map(a => a.id),
-        dependencies: [],
-        status: 'pending',
-        targetFiles: testTargetFiles,
-        testPatterns,
-        architecturalApproach: architecturalApproach || undefined,
-        testPlan: testPlan || undefined,
-        contextPrompt: tp1
-      });
-
-      let ip1 = `You are implementing Task 1 (Core Logic) for "${slug}". Satisfy the existing test suite without modifying test files. Focus strictly on:\n` +
-        t1Acs.map(a => `- ${a.id}: ${a.text}`).join('\n');
-      if (architecturalApproach) ip1 += `\n\nArchitectural Approach:\n${architecturalApproach}`;
-
-      tasks.push({
-        id: 'task-1-impl',
-        role: 'implementation',
-        title: `${slug} — Core Logic & Foundation`,
-        description: 'Implement core modules, state management, and baseline logic to satisfy test suite without modifying test files.',
-        coveredAcs: t1Acs.map(a => a.id),
-        dependencies: ['task-1-test'],
-        status: 'pending',
-        targetFiles: prodTargetFiles,
-        testPatterns,
-        architecturalApproach: architecturalApproach || undefined,
-        testPlan: testPlan || undefined,
-        contextPrompt: ip1
-      });
-
-      let tp2 = `You are authoring tests for Task 2 (Workflows & Integration) of "${slug}". Write failing tests strictly asserting assigned acceptance criteria without modifying production code:\n` +
-        t2Acs.map(a => `- ${a.id}: ${a.text}`).join('\n');
-      if (testPlan) tp2 += `\n\nTest Plan:\n${testPlan}`;
-
-      tasks.push({
-        id: 'task-2-test',
-        role: 'test_author',
-        title: `${slug} — Test Authoring (Workflows & Integration)`,
-        description: 'Author failing tests strictly asserting downstream workflow and integration criteria without modifying production code.',
-        coveredAcs: t2Acs.map(a => a.id),
-        dependencies: ['task-1-impl'],
-        status: 'pending',
-        targetFiles: testTargetFiles,
-        testPatterns,
-        architecturalApproach: architecturalApproach || undefined,
-        testPlan: testPlan || undefined,
-        contextPrompt: tp2
-      });
-
-      let ip2 = `You are implementing Task 2 (Workflows & Integration) for "${slug}". Satisfy the existing test suite without modifying test files. Focus strictly on:\n` +
-        t2Acs.map(a => `- ${a.id}: ${a.text}`).join('\n');
-      if (testPlan) ip2 += `\n\nTest Plan:\n${testPlan}`;
-
-      tasks.push({
-        id: 'task-2-impl',
-        role: 'implementation',
-        title: `${slug} — Workflows, Verification & PR Integration`,
-        description: 'Implement downstream workflow loops, reviews, and integrations to satisfy test suite without modifying test files.',
-        coveredAcs: t2Acs.map(a => a.id),
-        dependencies: ['task-2-test'],
-        status: 'pending',
-        targetFiles: prodTargetFiles,
-        testPatterns,
-        architecturalApproach: architecturalApproach || undefined,
-        testPlan: testPlan || undefined,
-        contextPrompt: ip2
-      });
-    } else {
-      let p1 = `You are implementing Task 1 (Core Logic) for "${slug}". Focus strictly on:\n` +
-        t1Acs.map(a => `- ${a.id}: ${a.text}`).join('\n');
-      if (architecturalApproach) p1 += `\n\nArchitectural Approach:\n${architecturalApproach}`;
-
-      tasks.push({
-        id: 'task-1',
-        title: `${slug} — Core Logic & Foundation`,
-        description: 'Implement core modules, state management, and baseline logic.',
-        coveredAcs: t1Acs.map(a => a.id),
-        dependencies: [],
-        status: 'pending',
-        targetFiles: defaultTargetFiles,
-        architecturalApproach: architecturalApproach || undefined,
-        testPlan: testPlan || undefined,
-        contextPrompt: p1
-      });
-
-      let p2 = `You are implementing Task 2 (Workflows & Integration) for "${slug}". Focus strictly on:\n` +
-        t2Acs.map(a => `- ${a.id}: ${a.text}`).join('\n');
-      if (testPlan) p2 += `\n\nTest Plan:\n${testPlan}`;
-
-      tasks.push({
-        id: 'task-2',
-        title: `${slug} — Workflows, Verification & PR Integration`,
-        description: 'Implement downstream workflow loops, reviews, and integrations.',
-        coveredAcs: t2Acs.map(a => a.id),
-        dependencies: ['task-1'],
-        status: 'pending',
-        targetFiles: defaultTargetFiles,
-        architecturalApproach: architecturalApproach || undefined,
-        testPlan: testPlan || undefined,
-        contextPrompt: p2
-      });
-    }
+    units.push({ acs, prodFiles: prodTargetFiles });
   }
+
+  const acLines = (list) => list.map(a => `- ${a.id}: ${a.text}`).join('\n');
+  const withBlueprint = (prompt) => {
+    if (architecturalApproach) prompt += `\n\nArchitectural Approach:\n${architecturalApproach}`;
+    if (testPlan) prompt += `\n\nTest Plan:\n${testPlan}`;
+    return prompt;
+  };
+  const unitLabel = (index) => {
+    if (index === 0) return 'Core Logic & Foundation';
+    if (index === 1) return 'Workflows & Integration';
+    return `Task ${index + 1}`;
+  };
+
+  let previousTaskId = null;
+  units.forEach((unit, index) => {
+    const n = index + 1;
+    const unitAcIds = unit.acs.map(a => a.id);
+    if (segregateTests) {
+      const testId = `task-${n}-test`;
+      const implId = `task-${n}-impl`;
+      const testPrompt = units.length === 1
+        ? `You are authoring tests for the feature "${slug}". Write failing tests strictly asserting assigned acceptance criteria without modifying production code:\n${acLines(unit.acs)}`
+        : `You are authoring tests for Task ${n} of "${slug}". Write failing tests strictly asserting assigned acceptance criteria without modifying production code:\n${acLines(unit.acs)}`;
+      tasks.push({
+        id: testId,
+        role: 'test_author',
+        title: units.length === 1 ? `Author Tests for ${slug}` : `${slug} — Test Authoring (${unitLabel(index)})`,
+        description: 'Write failing tests strictly asserting assigned acceptance criteria without modifying production code.',
+        coveredAcs: unitAcIds,
+        level: index,
+        parallelizable: false,
+        dependencies: previousTaskId ? [previousTaskId] : [],
+        status: 'pending',
+        targetFiles: testTargetFiles,
+        testPatterns,
+        architecturalApproach: architecturalApproach || undefined,
+        testPlan: testPlan || undefined,
+        contextPrompt: withBlueprint(testPrompt)
+      });
+
+      const implPrompt = units.length === 1
+        ? `You are implementing the feature "${slug}". Satisfy the existing test suite for the following acceptance criteria without modifying test files:\n${acLines(unit.acs)}`
+        : `You are implementing Task ${n} for "${slug}". Satisfy the existing test suite without modifying test files. Focus strictly on:\n${acLines(unit.acs)}`;
+      tasks.push({
+        id: implId,
+        role: 'implementation',
+        title: units.length === 1 ? `Implement ${slug}` : `${slug} — ${unitLabel(index)}`,
+        description: 'Execute implementation to satisfy the test suite for assigned acceptance criteria without modifying test files.',
+        coveredAcs: unitAcIds,
+        level: index,
+        parallelizable: false,
+        dependencies: [testId],
+        status: 'pending',
+        targetFiles: unit.prodFiles,
+        testPatterns,
+        architecturalApproach: architecturalApproach || undefined,
+        testPlan: testPlan || undefined,
+        contextPrompt: withBlueprint(implPrompt)
+      });
+      previousTaskId = implId;
+    } else {
+      const id = `task-${n}`;
+      const prompt = units.length === 1
+        ? `You are implementing the feature "${slug}". Focus strictly on the following acceptance criteria:\n${acLines(unit.acs)}`
+        : `You are implementing Task ${n} for "${slug}". Focus strictly on:\n${acLines(unit.acs)}`;
+      tasks.push({
+        id,
+        title: units.length === 1 ? `Implement ${slug}` : `${slug} — ${unitLabel(index)}`,
+        description: 'Execute implementation for assigned acceptance criteria in an isolated unit.',
+        coveredAcs: unitAcIds,
+        level: index,
+        parallelizable: false,
+        dependencies: previousTaskId ? [previousTaskId] : [],
+        status: 'pending',
+        targetFiles: complexity.level === 'complex' ? unit.prodFiles : defaultTargetFiles,
+        architecturalApproach: architecturalApproach || undefined,
+        testPlan: testPlan || undefined,
+        contextPrompt: withBlueprint(prompt)
+      });
+      previousTaskId = id;
+    }
+  });
+
+  // File disjointness across unit pairs (spec 00097 AC15): standard units
+  // share the production files, complex units slice them disjointly.
+  // Execution stays sequential (AC16/AC17): parallelizable is recorded as
+  // false for every chained unit, never used to admit concurrent dispatch.
+  const disjointPairs = [];
+  const overlappingPairs = [];
+  // Pair entries name real task ids (the unit's implementation task), never
+  // synthesized unit ids that segregated plans do not carry as tasks.
+  const unitRepresentativeIds = units.map((_, index) => {
+    const impl = tasks.find((t) => t.level === index && t.role !== 'test_author');
+    const anyTask = impl || tasks.find((t) => t.level === index);
+    return anyTask ? anyTask.id : `task-${index + 1}`;
+  });
+  units.forEach((unit, i) => {
+    units.slice(i + 1).forEach((other, offset) => {
+      const pair = [unitRepresentativeIds[i], unitRepresentativeIds[i + 1 + offset]];
+      const shared = unit.prodFiles.filter((file) => other.prodFiles.includes(file));
+      (shared.length > 0 ? overlappingPairs : disjointPairs).push(pair);
+    });
+  });
+  const fileDisjointness = {
+    disjoint: overlappingPairs.length === 0,
+    disjointPairs,
+    overlappingPairs
+  };
+  // Task-level record (CR-005): segregated test-author tasks share the
+  // test files, so the unit production record above does not cover them.
+  const taskDisjointPairs = [];
+  const taskOverlappingPairs = [];
+  tasks.forEach((task, i) => {
+    tasks.slice(i + 1).forEach((other) => {
+      const shared = (task.targetFiles || []).filter((file) => (other.targetFiles || []).includes(file));
+      (shared.length > 0 ? taskOverlappingPairs : taskDisjointPairs).push([task.id, other.id]);
+    });
+  });
+  const taskFileDisjointness = {
+    disjoint: taskOverlappingPairs.length === 0,
+    disjointPairs: taskDisjointPairs,
+    overlappingPairs: taskOverlappingPairs
+  };
 
   return {
     complexity,
+    execMode: 'sequential',
+    taskCount: units.length,
     totalTasks: tasks.length,
+    levels: units.map((_, index) => tasks.filter((task) => task.level === index).map((task) => task.id)),
+    fileDisjointness,
+    taskFileDisjointness,
     tasks
   };
 }
