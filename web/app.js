@@ -241,7 +241,7 @@
     app.innerHTML =
       '<h1>Sign in</h1>' +
       '<form id="login-form"><label>Maintainer password ' +
-      '<input id="login-password" type="password" autocomplete="current-password" /></label> ' +
+      '<input id="login-password" type="password" autocomplete="current-password" aria-label="Maintainer password" /></label> ' +
       '<button type="submit">Sign in</button></form>' +
       '<p id="login-error" class="error" role="alert"></p>';
     document.getElementById('login-form').addEventListener('submit', function (event) {
@@ -272,9 +272,9 @@
     var actions = '';
     if (w.status === 'pending') {
       actions = ' <button type="button" data-action="approve" data-worker-id="' +
-        escapeHtml(w.id) + '">Approve</button>' +
+        escapeHtml(w.id) + '" aria-label="Approve worker ' + escapeHtml(w.name) + '">Approve</button>' +
         ' <button type="button" data-action="deny" data-worker-id="' +
-        escapeHtml(w.id) + '">Deny</button>';
+        escapeHtml(w.id) + '" aria-label="Deny worker ' + escapeHtml(w.name) + '">Deny</button>';
     }
     return '<li class="worker-row">' + escapeHtml(w.name) +
       ' <span class="status status-' + escapeHtml(String(w.status || '')) + '">' +
@@ -322,9 +322,9 @@
         workers.map(workerItemHtml).join('') + '</ul></section>';
       html += '<section class="card"><h2>Projects</h2>' +
         '<form id="project-form" class="row"><input id="project-name" type="text" ' +
-        'placeholder="New project name" required /> ' +
-        '<input id="project-repo-url" type="text" placeholder="Repository URL" required /> ' +
-        '<input id="project-branch" type="text" ' +
+        'aria-label="New project name" placeholder="New project name" required /> ' +
+        '<input id="project-repo-url" type="text" aria-label="Repository URL" placeholder="Repository URL" required /> ' +
+        '<input id="project-branch" type="text" aria-label="Branch (defaults to repo default branch)" ' +
         'placeholder="Branch (defaults to repo default branch)" /> ' +
         '<button type="submit">Create</button></form>' +
         '<p id="project-error" class="error" role="alert"></p>' +
@@ -516,16 +516,17 @@
     var status = boardStatusFor(task);
     var runLink = latestDispatchId
       ? ' <a class="task-run-link run-link" href="#/runs/' +
-        encodeURIComponent(latestDispatchId) + '">View run</a>'
+        encodeURIComponent(latestDispatchId) + '" aria-label="View run for task ' +
+        escapeHtml(task.title) + '">View run</a>'
       : '';
     return '<li data-task-id="' + escapeHtml(task.id) + '" class="task-card">' +
       '<div class="row"><strong class="task-title">' + escapeHtml(task.title) + '</strong> ' +
       '<span class="status status-' + status + '">' + status + '</span></div>' +
       '<p class="task-excerpt muted">' + escapeHtml(specExcerpt(task) || 'No spec excerpt.') + '</p>' +
       '<div class="row task-actions">' +
-      '<button data-action="edit">Edit</button> ' +
-      '<button data-action="dispatch">Dispatch</button> ' +
-      '<button data-action="delete">Delete</button>' + runLink + '</div>' +
+      '<button data-action="edit" aria-label="Edit task ' + escapeHtml(task.title) + '">Edit</button> ' +
+      '<button data-action="dispatch" aria-label="Dispatch task ' + escapeHtml(task.title) + '">Dispatch</button> ' +
+      '<button data-action="delete" aria-label="Delete task ' + escapeHtml(task.title) + '">Delete</button>' + runLink + '</div>' +
       '<div class="task-form"></div>' +
       '<p class="error task-error" role="alert"></p></li>';
   }
@@ -574,10 +575,10 @@
 
   function editFormHtml(task) {
     return '<div class="grid2"><div><label>Title ' +
-      '<input class="edit-title" type="text" value="' + escapeHtml(task.title) + '" /></label>' +
-      '<label>Spec markdown <textarea class="edit-spec">' + escapeHtml(task.specMarkdown) +
-      '</textarea></label><div class="row"><button data-action="save">Save</button> ' +
-      '<button data-action="cancel-edit">Cancel</button></div></div>' +
+      '<input class="edit-title" type="text" aria-label="Title" value="' + escapeHtml(task.title) + '" /></label>' +
+      '<label>Spec markdown <textarea class="edit-spec" aria-label="Spec markdown">' + escapeHtml(task.specMarkdown) +
+      '</textarea></label><div class="row"><button data-action="save" aria-label="Save task ' + escapeHtml(task.title) + '">Save</button> ' +
+      '<button data-action="cancel-edit" aria-label="Cancel editing task ' + escapeHtml(task.title) + '">Cancel</button></div></div>' +
       '<div><span class="muted">Preview</span><div class="preview edit-preview">' +
       renderMarkdown(task.specMarkdown) + '</div></div></div>';
   }
@@ -672,8 +673,8 @@
       html += '<p class="board-toolbar"><button id="new-task-toggle" type="button" ' +
         'aria-expanded="false" aria-controls="new-task-panel">New task</button></p>';
       html += '<section class="card new-task-panel hidden" id="new-task-panel" aria-label="New task">' +
-        '<form id="task-form"><label>Title <input id="task-title" type="text" required /></label>' +
-        '<label>Spec markdown <textarea id="task-spec"></textarea></label>' +
+        '<form id="task-form"><label>Title <input id="task-title" type="text" aria-label="Title" required /></label>' +
+        '<label>Spec markdown <textarea id="task-spec" aria-label="Spec markdown"></textarea></label>' +
         '<div class="preview" id="task-preview"></div>' +
         '<p><button type="submit">Create task</button></p></form>' +
         '<p id="task-error" class="error" role="alert"></p></section>';
@@ -681,7 +682,7 @@
       html += '</div><aside class="project-rail" aria-label="Project setup">';
       html += '<section class="card"><h2>Prepare</h2>';
       if (approvedWorkers.length) {
-        html += '<label>Worker <select id="prepare-worker">' +
+        html += '<label>Worker <select id="prepare-worker" aria-label="Worker">' +
           approvedWorkers.map(function (w) {
             return '<option value="' + escapeHtml(w.id) + '">' +
               escapeHtml(w.name) + '</option>';
@@ -1107,8 +1108,8 @@
         '<span>Task: <strong>' + escapeHtml(task.title || dispatch.taskId) + '</strong></span>' +
         '<span>Status: <strong id="run-status">' + escapeHtml(dispatch.status) +
         '</strong></span></div>' +
-        '<div class="row" id="run-actions"><button id="cancel-run" type="button">Cancel</button> ' +
-        '<button id="retry-run" type="button" style="display:none">Retry</button></div>' +
+        '<div class="row" id="run-actions"><button id="cancel-run" type="button" aria-label="Cancel run">Cancel</button> ' +
+        '<button id="retry-run" type="button" aria-label="Retry run" style="display:none">Retry</button></div>' +
         '<p class="error" id="run-action-error" role="alert"></p>' +
         '<p class="muted" id="run-latency">live · waiting for first event</p></section>' +
         '<section class="card run-section"><h2>Evidence</h2>' +
