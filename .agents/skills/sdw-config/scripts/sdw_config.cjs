@@ -16,7 +16,7 @@ try {
 const configDefaults = require('./config_defaults.cjs');
 
 const LLM_ROLES = (llmConfigHelper && llmConfigHelper.LLM_ROLES) || ['orch', 'implement', 'test', 'judge', 'reviewer', 'fixer', 'ship', 'retro', 'refine'];
-const VALID_LLM_EFFORTS = (llmConfigHelper && llmConfigHelper.VALID_EFFORTS) || ['low', 'medium', 'high'];
+const VALID_LLM_EFFORTS = (llmConfigHelper && llmConfigHelper.VALID_EFFORTS) || ['low', 'medium', 'high', 'xhigh', 'max', 'default'];
 
 function resolveLlmConfig(a, b) {
   if (llmConfigHelper && typeof llmConfigHelper.resolveLlmConfig === 'function') {
@@ -379,7 +379,7 @@ const DEFAULT_CONFIG = {
   $schema: './config.schema.json',
   specsDir: '{projectRoot}/.sdw/specs',
   enableTestingFeatures: false,
-  scoreMin: 8,
+  scoreMin: 9,
   scoring: {
     judgeMode: 'subagent',
     judgeTimeoutMs: 600000,
@@ -399,6 +399,7 @@ const DEFAULT_CONFIG = {
   },
   scmCodeReviewEnabled: false,
   pushDelivery: false,
+  autoCleanUpFeatureBranchesAfterMergedPR: false,
   automation: {
     autoShip: false,
     autoMerge: false
@@ -512,7 +513,7 @@ const DEFAULT_SCHEMA = {
       "description": "Minimum conformance score (0-10) required before creating delivery commits.",
       "minimum": 0,
       "maximum": 10,
-      "default": 8
+      "default": 9
     },
     "scoring": {
       "type": "object",
@@ -604,6 +605,11 @@ const DEFAULT_SCHEMA = {
     "pushDelivery": {
       "type": "boolean",
       "description": "Automatically push the delivery commit and branch to remote origin upon workflow completion.",
+      "default": false
+    },
+    "autoCleanUpFeatureBranchesAfterMergedPR": {
+      "type": "boolean",
+      "description": "When true, delete the PR head feature branch (remote and local) after the PR is observed MERGED and the post-merge branch sync succeeded. Protected branches are never deleted.",
       "default": false
     },
     "changelogEnabled": {
@@ -923,7 +929,10 @@ const DEFAULT_SCHEMA = {
               "enum": [
                 "low",
                 "medium",
-                "high"
+                "high",
+                "xhigh",
+                "max",
+                "default"
               ],
               "default": "low",
               "description": "Default reasoning effort for subagent dispatch."
@@ -953,7 +962,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "implement": {
@@ -962,7 +971,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "test": {
@@ -971,7 +980,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "judge": {
@@ -980,7 +989,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "reviewer": {
@@ -989,7 +998,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "fixer": {
@@ -998,7 +1007,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "ship": {
@@ -1007,7 +1016,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "retro": {
@@ -1016,7 +1025,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "refine": {
@@ -1025,7 +1034,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
           ]
         }
       },
@@ -1228,9 +1237,9 @@ function validateConfigSchema(config, projectRoot) {
             errors.push('Property "harness.subagent.defaultModel" must be a string.');
           }
           if ('defaultEffort' in config.harness.subagent) {
-            const allowedEfforts = ['low', 'medium', 'high'];
+            const allowedEfforts = VALID_LLM_EFFORTS;
             if (typeof config.harness.subagent.defaultEffort !== 'string' || !allowedEfforts.includes(config.harness.subagent.defaultEffort)) {
-              errors.push(`Property "harness.subagent.defaultEffort" must be one of: ${allowedEfforts.join(', ')}.`);
+              errors.push(`Property "harness.subagent.defaultEffort" with value "${config.harness.subagent.defaultEffort}" must be one of: ${allowedEfforts.join(', ')}.`);
             }
           }
         }
@@ -1398,6 +1407,13 @@ function validateConfigSchema(config, projectRoot) {
   if ('pushDelivery' in config) {
     if (typeof config.pushDelivery !== 'boolean') {
       errors.push('Property "pushDelivery" must be a boolean.');
+    }
+  }
+
+  // autoCleanUpFeatureBranchesAfterMergedPR
+  if ('autoCleanUpFeatureBranchesAfterMergedPR' in config) {
+    if (typeof config.autoCleanUpFeatureBranchesAfterMergedPR !== 'boolean') {
+      errors.push('Property "autoCleanUpFeatureBranchesAfterMergedPR" must be a boolean.');
     }
   }
 
@@ -1570,7 +1586,7 @@ function validateConfigSchema(config, projectRoot) {
           }
           if ('effort' in value && value.effort !== null && value.effort !== undefined) {
             if (typeof value.effort !== 'string' || !VALID_LLM_EFFORTS.includes(value.effort)) {
-              errors.push(`Property "llmConfig.${key}.effort" must be one of: ${VALID_LLM_EFFORTS.join(', ')}.`);
+              errors.push(`Property "llmConfig.${key}.effort" with value "${value.effort}" must be one of: ${VALID_LLM_EFFORTS.join(', ')}.`);
             }
           }
           for (const sub of objKeys) {

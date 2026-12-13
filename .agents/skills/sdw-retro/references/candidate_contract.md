@@ -16,7 +16,21 @@ changes. A retro report may contain no candidates at all.
 | `evidence` | object | Pointer to the run state or artifact evidence that justifies the candidate. |
 | `proposedChange` | object | The follow-up the candidate proposes; see [Proposed Change](#proposed-change). |
 
-All seven fields are required and must be non-empty.
+All seven fields are required and must be non-empty. The two hint fields in
+the next section are optional and are not part of the seven.
+
+## Optional Invariant / Consumer Hints
+
+A candidate may carry two optional fields: `invariantsTouched`, an array of
+non-empty strings naming the invariants the proposed change touches, and
+`knownConsumers`, an array of non-empty strings naming the known consumers
+of the touched fields, symbols, or state files. Both fields are optional:
+a candidate without them remains valid. When a hint is present it must be
+an array of non-empty strings; a malformed hint is rejected and the
+candidate is not accepted. On `sdw-spec import`, import lifts
+`invariantsTouched` and `knownConsumers` verbatim into the
+`## Invariants & Edge Cases` section of the imported specification, so
+retro evidence is not lost downstream.
 
 ## Evidence
 
@@ -118,6 +132,8 @@ JSON result reports `accepted`, `rejected`, `memoryDrafts`, `order`,
 | `memory-target-not-route` | A memory candidate targets a repository path. |
 | `missing-memory-draft` | A memory candidate has no `memoryRecord` draft. |
 | `invalid-memory-draft` | The draft misses a required field or uses a bad value. |
+| `invalid-invariants-touched` | The optional `invariantsTouched` hint is not an array of non-empty strings. |
+| `invalid-known-consumers` | The optional `knownConsumers` hint is not an array of non-empty strings. |
 
 ## Examples
 

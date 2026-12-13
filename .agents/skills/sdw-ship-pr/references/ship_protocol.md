@@ -26,7 +26,7 @@ When `--run-id` is supplied, `sdw-ship-pr` loads `.sdw/state/{runId}.state.json`
 - Step 4 (`code_review`) is `completed`;
 - Step 6 (`conformance_score`) is `completed`;
 - Step 7 (`delegated_review`) is `completed` when review runs for the ship (`scmCodeReviewEnabled` or `--poll-pr`, with an SCM provider other than `none`);
-- `state.score` is present and `>= scoreMin` (default `8`).
+- `state.score` is present and `>= scoreMin` (default `9`).
 
 A missing, unreadable, or malformed run state fails closed with exit code `1` before any push or pull request call. Without `--run-id`, the gate is not applicable and the board records `runState: skipped`; standalone shipping stays allowed.
 
@@ -143,7 +143,10 @@ When `scmCodeReviewEnabled: true` or `--poll-pr` is active, `sdw-ship-pr` execut
 - Falls back to waiting `--poll-interval` milliseconds between rounds (default `20000`) when the provider, the CLI, or the flag is unavailable.
 - Runs up to `--max-iterations` convergence rounds (default `3`).
 - Polls `provider.checkPrStatus(prNumber)` and `provider.listReviewThreads(prNumber)`.
-- If all checks pass and `activeCount === 0`, marks review converged.
+- If all checks pass and `activeCount === 0`, waits one settle period and re-reads status/threads; only two consecutive all-pass snapshots mark review converged. The settle is bounded and non-zero even on the native-watch path: a native watch that returns immediately for already-finished runs counts toward, but never replaces, a minimum settle of `max(--poll-interval, 1000)` ms before the confirmation snapshot, so a check not yet associated with the PR head can appear. The same confirmation gate applies after a thread-resolution pass, not only to the primary round snapshot.
+- Unknown/non-terminal check states are pending, never passed; only known terminal pass states count (`pass`, `passed`, `success`, `successful`, `succeeded`, `neutral`, `skipped`, `skipping`, and Azure DevOps `approved`/`notApplicable`). A provider reporting no checks or no policies is not passed.
+- Azure DevOps consequence: a repository without branch policies reports an empty policy list, which is pending under the rule above, so convergence can never succeed: the loop exhausts `--max-iterations` and ends `review_pending` with `success: false`. This is indistinguishable from policies not associated yet (both are pending); configure branch policies on the target branch if Azure DevOps convergence must be able to pass.
+- `reviewConvergence.checksStart` keeps the earliest successful detection: a later settle wait that times out (`detected: false`) never overwrites a recorded `{ detected: true, waitedMs, polls }`.
 
 ### 4.2b Concurrent-Push Preemption Adaptation
 Concurrent pushes to the shipped head branch while polling are an allowed event, not a failure. The loop adapts instead of halting:
@@ -155,6 +158,7 @@ Concurrent pushes to the shipped head branch while polling are an allowed event,
 When active review threads or failing checks are detected:
 1. **Analyze Root Cause & Defect Class:** Do not treat review comments as isolated line bugs. Name the underlying defect class (e.g. missing boundary check, unhandled promise rejection, type conversion issue, unrequested scope).
 2. **Proactive Sibling Sweep:** Grep the pull request diff and sibling modules for identical anti-patterns. If the reviewer flagged an issue in one file, proactively inspect and fix the same issue across all related files in the change.
+   - **Same-class sweep (bounded):** After fixing the reported finding, sweep the same function/area for other shapes of the same defect class: enumerate variants considered, fix any in-fence gap with a regression test, and list shapes-considered in the evidence summary. Out-of-fence suspicions are noted in the summary only, not fixed; fence rules still win and this is not an open-ended refactor license.
 3. **Surgical Scope Enclosure:** Apply minimal fixes satisfying acceptance criteria and `sdw-rules` simplicity first. Avoid drive-by refactorings or speculative abstractions.
 4. **Execution Methods:**
    - **Agent / Subagent Mode:** When an AI agent executes `sdw-ship-pr` (standalone or via `sdw-run`), the agent directly performs the cooperative fix cycle, verifies with tests, commits, pushes, and calls `resolve-thread`.
@@ -177,6 +181,7 @@ Defect class: {defectClass}
 Proactive sweep: {proactiveFixed or "None (single instance)"}
 ```
 
+- **Model attribution footer:** the providers append `LLM model: <value>` verbatim. Ship-pr resolves the value before posting: an explicit `--model <canonical-id>` on `resolve-thread` (or a dispatch-envelope model passed as `--model`) wins verbatim for any provider shape; otherwise the shared `resolveLlmConfig(config, role)` resolution supplies it (`ship` for convergence and `resolve-thread`, `fixer` when a delegated fixer resolution posts on its behalf). When no source yields a concrete canonical id (the role resolves to the inherit sentinel `current`), the footer renders exactly `LLM model: unknown - maybe <id> (detected in config.json)` with `<id>` the config-detected role value. The footer is never omitted and never shows a skill name as a model.
 - **GitHub:** Executed via GraphQL mutation atomically calling `addPullRequestReviewThreadReply` and `resolveReviewThread`.
 - **Azure DevOps:** Posts a reply comment via `pullRequestThreadComments` and updates thread status to `fixed` (`2`).
 
@@ -218,7 +223,7 @@ When invoked with `--json`, `sdw-ship-pr` emits JSON with the following structur
     { "check": "build", "status": "skipped", "evidence": "requiredBuild is false" },
     { "check": "tests", "status": "pass", "evidence": "npm test exited 0" },
     { "check": "security", "status": "pass", "evidence": "sdw-security-checks found no blocking leak" },
-    { "check": "runState", "status": "pass", "evidence": "step 4, step 6 and step 7 completed; score 9 >= scoreMin 8" },
+    { "check": "runState", "status": "pass", "evidence": "step 4, step 6 and step 7 completed; score 9 >= scoreMin 9" },
     { "check": "discovery", "status": "pass", "evidence": "acknowledged via --ack-prepare: Ran the release checklist" },
     { "check": "closing-reference", "status": "pass", "evidence": "Closes owner/repo#51 closes the declared github item" }
   ],
@@ -229,7 +234,7 @@ When invoked with `--json`, `sdw-ship-pr` emits JSON with the following structur
     "runId": "run-00050",
     "stateFile": ".sdw/state/run-00050.state.json",
     "score": 9,
-    "scoreMin": 8,
+    "scoreMin": 9,
     "steps": { "4": "completed", "6": "completed", "7": "completed" },
     "codeReviewRequired": true,
     "passed": true,

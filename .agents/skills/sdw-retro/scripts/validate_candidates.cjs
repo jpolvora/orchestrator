@@ -46,7 +46,14 @@ const REASON_CODES = Object.freeze({
   MISSING_MEMORY_DRAFT: 'missing-memory-draft',
   INVALID_MEMORY_DRAFT: 'invalid-memory-draft',
   INVALID_TARGET_SCOPE: 'invalid-target-scope',
-  MISSING_TARGET_SCOPE: 'missing-target-scope'
+  MISSING_TARGET_SCOPE: 'missing-target-scope',
+  INVALID_INVARIANTS_TOUCHED: 'invalid-invariants-touched',
+  INVALID_KNOWN_CONSUMERS: 'invalid-known-consumers'
+});
+
+const OPTIONAL_HINT_FIELDS = Object.freeze({
+  invariantsTouched: REASON_CODES.INVALID_INVARIANTS_TOUCHED,
+  knownConsumers: REASON_CODES.INVALID_KNOWN_CONSUMERS
 });
 
 function normalizePath(value) {
@@ -260,6 +267,16 @@ function validateCandidate(candidate, options = {}) {
     errors.push(reason(REASON_CODES.MISSING_FIELD, 'targetScope', 'targetScope is required'));
   }
 
+  // Spec 00105 AC5: optional invariantsTouched / knownConsumers hints.
+  // Absent hints stay valid; a present hint must be an array of non-empty
+  // strings, and a malformed hint rejects the candidate (zero accepted).
+  for (const [field, code] of Object.entries(OPTIONAL_HINT_FIELDS)) {
+    if (candidate[field] !== undefined
+      && (!Array.isArray(candidate[field]) || candidate[field].some((item) => !isNonEmptyString(item)))) {
+      errors.push(reason(code, field, `candidate.${field} must be an array of non-empty strings`));
+    }
+  }
+
   if (candidate.category === 'memory') {
     if (target !== '' && target !== MEMORY_TARGET) {
       errors.push(reason(
@@ -337,6 +354,9 @@ function validateCandidates(input, options = {}) {
       target: candidate.proposedChange.target,
       evidence: { artifact: normalizePath(candidate.evidence.artifact), ref: candidate.evidence.ref }
     };
+    // Spec 00105 AC5: carry optional hints through exactly, only when present.
+    if (candidate.invariantsTouched !== undefined) entry.invariantsTouched = [...candidate.invariantsTouched];
+    if (candidate.knownConsumers !== undefined) entry.knownConsumers = [...candidate.knownConsumers];
     accepted.push(entry);
     if (candidate.category === 'memory') {
       const draft = { candidateId: id, ...candidate.proposedChange.memoryRecord };

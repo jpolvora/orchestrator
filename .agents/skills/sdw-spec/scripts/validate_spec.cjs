@@ -277,6 +277,90 @@ function negativeScenarioFindings(text) {
   return errors;
 }
 
+const INVARIANTS_HEADING = '## Invariants & Edge Cases';
+const INVARIANT_TOPICS = [
+  { label: 'producers', re: /producers?\b/i },
+  { label: 'consumers', re: /consumers?\b/i },
+  { label: 'ordering keys', re: /ordering\b/i },
+  { label: 'legacy data', re: /legacy\b/i },
+  { label: 'multi-attempt/failure-after-success sequences', re: /(?:multi[-\s]attempt|failure[-\s]after[-\s](?:success|completion))/i },
+];
+
+// Spec 00105 AC1 scoping (spec "required-when-applicable" + audit bullet):
+// the gate applies in authoring mode to imported specs still being authored
+// (draft/awaiting-approval) whose Description or acceptance criteria signal
+// persisted state, shared files, or cross-skill contracts. Specifications
+// already approved or implemented when the gate landed are frozen authoring
+// history and are not retroactively invalidated (re-check them in compat
+// mode); local specs are outside the import gate entirely.
+function invariantsApplicable(text, fm) {
+  if (!fm || !['github', 'azure-devops'].includes(fm.source)) return false;
+  if (!['draft', 'awaiting-approval'].includes(fm.status)) return false;
+  const description = normalizedDescription(text);
+  const acText = [...text.matchAll(/^- AC\d+:.*$/gm)].map((row) => row[0]).join('\n');
+  return /(?:persist|state|shared|contract|cross-skill|on-disk|database|multi-step|lifecycle)/i.test(`${description}\n${acText}`);
+}
+
+function normalizedDescription(text) {
+  return text.match(/## Description\s*\n([\s\S]*?)(?=\n## )/)?.[1] || '';
+}
+
+// CR-002: the import scaffold's own prompt wording must not be mistaken for
+// filled invariant facts. A section still holding the sentinel or a verbatim
+// prompt line is flagged (warning) so untouched scaffolds stay distinguishable
+// from filled sections, while missing/empty/partial sections remain errors.
+const SCAFFOLD_SENTINEL = /sdw-spec-import-scaffold/;
+const SCAFFOLD_PROMPTS = [
+  /name every known producer/,
+  /name every known consumer/,
+  /name the ordering keys/,
+  /describe legacy on-disk data/,
+  /describe multi-attempt sequences/,
+];
+
+function invariantsWarnings(text) {
+  if (!headingPresent(text, INVARIANTS_HEADING)) return [];
+  const body = sectionBody(text, INVARIANTS_HEADING);
+  const trimmed = body.trim();
+  if (!trimmed || /^n\/?a\s+because\b/i.test(trimmed)) return [];
+  if (SCAFFOLD_SENTINEL.test(body) || SCAFFOLD_PROMPTS.some((re) => re.test(body))) {
+    return [{
+      code: 'invariants-scaffold',
+      message: `${INVARIANTS_HEADING} still contains untouched import scaffold prompts; replace each prompt with filled facts, or state n/a because <reason>, so the section records real invariants rather than boilerplate.`,
+    }];
+  }
+  return [];
+}
+
+function invariantsFindings(text) {
+  const errors = [];
+  if (!headingPresent(text, INVARIANTS_HEADING)) {
+    errors.push({
+      code: 'invariants-heading',
+      message: `Imported specifications require ${INVARIANTS_HEADING} in authoring mode (or explicit n/a with reason: n/a because <reason>).`,
+    });
+    return errors;
+  }
+  const body = sectionBody(text, INVARIANTS_HEADING);
+  const trimmed = body.trim();
+  if (!trimmed || sectionIsPlaceholder(body)) {
+    errors.push({
+      code: 'invariants-empty',
+      message: `${INVARIANTS_HEADING} must be non-empty in authoring mode, covering producers, consumers, ordering keys, legacy data, and multi-attempt/failure-after-success sequences where applicable, or explicit n/a with reason (n/a because <reason>).`,
+    });
+    return errors;
+  }
+  if (/^n\/?a\s+because\b/i.test(trimmed)) return errors;
+  const missing = INVARIANT_TOPICS.filter((topic) => !topic.re.test(body)).map((topic) => topic.label);
+  if (missing.length) {
+    errors.push({
+      code: 'invariants-coverage',
+      message: `${INVARIANTS_HEADING} must cover producers, consumers, ordering keys, legacy data, and multi-attempt/failure-after-success sequences where applicable (missing: ${missing.join(', ')}), or state n/a because <reason>.`,
+    });
+  }
+  return errors;
+}
+
 function closureFindings(text) {
   const errors = [];
   const warnings = [];
@@ -347,6 +431,13 @@ function validate(text, options) {
     if (['github', 'azure-devops'].includes(fm.source) && !/^### Prior Work Sweep\s*$/m.test(normalizedText)) {
       errors.push({ code: 'prior-work', message: 'Tracker specifications require ### Prior Work Sweep.' });
     }
+    // Spec 00105 AC1: applicable imported specs carry an Invariants & Edge
+    // Cases section in authoring mode; compat mode, local specs, frozen
+    // approved/implemented specs, and non-applicable specs stay outside.
+    if (mode === 'authoring' && invariantsApplicable(normalizedText, fm)) {
+      errors.push(...invariantsFindings(normalizedText));
+      warnings.push(...invariantsWarnings(normalizedText));
+    }
     // Spec 00080 AC11: the optional tracker coordinates are validated only when
     // present; absent keys stay valid for same-repository and local specs.
     if (fm.sourceIssue !== undefined && fm.sourceIssue !== '' && !/^[1-9][0-9]*$/.test(fm.sourceIssue)) {
@@ -393,7 +484,7 @@ function validate(text, options) {
     }
   });
 
-  const description = normalizedText.match(/## Description\s*\n([\s\S]*?)(?=\n## )/)?.[1] || '';
+  const description = normalizedDescription(normalizedText);
   const modification = (options && options.modification) || /\b(?:modify|modification|bug\s*fix|bugfix|existing\s+(?:feature|workflow|behavior)|refactor|upgrade)\b/i.test(description);
   if (modification && !/^### Design Intent\s*$/m.test(normalizedText)) {
     errors.push({ code: 'design-intent', message: 'Modification specifications require ### Design Intent.' });

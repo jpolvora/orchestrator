@@ -162,6 +162,80 @@ function resolveIssueLink(projectRoot, specSlug) {
   return empty;
 }
 
+// Spec 00109 (RETRO-003): close the spec's source tracker item once its pull
+// request is observed MERGED (any target branch). GitHub only auto-closes
+// closing-keyword issues on merge to the default branch, so an
+// integration-branch merge left delivered work open. The record is exactly
+// { status, issueId, provider, prNumber, reason }: closed/already_closed
+// carry reason null; skipped carries an exact reason and never mutates the
+// tracker; missing/failed name the error without rewriting the landed merge.
+function normalizeClosureProvider(name) {
+  const norm = String(name || '').trim().toLowerCase();
+  if (norm === 'github' || norm === 'gh') return 'github';
+  if (norm === 'ado' || norm === 'azure-devops' || norm === 'azure_devops' || norm === 'az') return 'ado';
+  return null;
+}
+
+const CLOSURE_MISSING_RE = /could not resolve|not found|does not exist/i;
+
+async function reconcileIssueClosure({ issueLink, scmProviderName, prNumber, prUrl, dryRun, merged, provider, createProvider }) {
+  const record = (status, issueId, providerLabel, reason) => ({ status, issueId, provider: providerLabel, prNumber, reason });
+  try {
+    const rawIssueId = issueLink && (issueLink.sourceIssue || issueLink.id);
+    const issueId = rawIssueId && /^\d+$/.test(String(rawIssueId).trim()) ? String(rawIssueId).trim() : null;
+    const trackerProvider = normalizeClosureProvider(issueLink && issueLink.provider);
+    if (!issueId || !trackerProvider) {
+      return record('skipped', null, null, 'specification has no tracker-backed source issue');
+    }
+    const providerLabel = trackerProvider;
+    if (dryRun) {
+      return record('skipped', issueId, providerLabel, 'dry-run');
+    }
+    if (!merged) {
+      return record('skipped', issueId, providerLabel, 'pull request not observed as MERGED');
+    }
+    const repo = trackerProvider === 'github' ? (issueLink.sourceRepo || undefined) : undefined;
+    let closureProvider = null;
+    if (typeof createProvider === 'function') {
+      try { closureProvider = createProvider(providerLabel); } catch (e) { closureProvider = null; }
+    } else {
+      closureProvider = provider || null;
+    }
+    if (!closureProvider || typeof closureProvider.closeIssue !== 'function') {
+      return record('failed', issueId, providerLabel, `closeIssue is not available for provider "${providerLabel}"`);
+    }
+    if (typeof closureProvider.fetchWorkItem === 'function') {
+      try {
+        const item = await closureProvider.fetchWorkItem(issueId, { repo });
+        const state = String((item && item.state) || '').trim().toLowerCase();
+        if (state === 'closed') {
+          return record('already_closed', issueId, providerLabel, null);
+        }
+      } catch (fetchErr) {
+        if (CLOSURE_MISSING_RE.test(fetchErr && fetchErr.message ? fetchErr.message : String(fetchErr))) {
+          return record('missing', issueId, providerLabel, fetchErr.message);
+        }
+        // Any other fetch failure does not block the close attempt below.
+      }
+    }
+    const comment = prUrl
+      ? `Delivered by ${prUrl}`
+      : `Delivered by pull request #${prNumber}`;
+    try {
+      await closureProvider.closeIssue({ issueId, repo, comment });
+      return record('closed', issueId, providerLabel, null);
+    } catch (closeErr) {
+      const message = closeErr && closeErr.message ? closeErr.message : String(closeErr);
+      return record(CLOSURE_MISSING_RE.test(message) ? 'missing' : 'failed', issueId, providerLabel, message);
+    }
+  } catch (err) {
+    const rawIssueId = issueLink && (issueLink.sourceIssue || issueLink.id);
+    const issueId = rawIssueId && /^\d+$/.test(String(rawIssueId).trim()) ? String(rawIssueId).trim() : null;
+    const providerLabel = issueId ? normalizeClosureProvider(issueLink && issueLink.provider) : null;
+    return record('failed', issueId, providerLabel, err && err.message ? err.message : String(err));
+  }
+}
+
 function stripClosingKeywordLines(text) {
   return String(text || '')
     .split(/\r?\n/)
@@ -359,6 +433,7 @@ function parseArgs(args) {
     commentId: null,
     comment: null,
     runId: null,
+    model: null,
     ackPrepare: null,
     spec: null,
     head: null,
@@ -391,6 +466,10 @@ function parseArgs(args) {
       options.comment = args[++i];
     } else if (arg === '--run-id' && args[i + 1]) {
       options.runId = args[++i];
+    } else if (arg === '--model' && args[i + 1]) {
+      options.model = args[++i];
+    } else if (arg.startsWith('--model=')) {
+      options.model = arg.slice(8);
     } else if (arg === '--ack-prepare' && args[i + 1]) {
       options.ackPrepare = args[++i];
     } else if (arg === '--spec' && args[i + 1]) {
@@ -434,6 +513,12 @@ function parseArgs(args) {
     } else if (arg === '--checks-start-interval' && args[i + 1]) {
       const parsedStartInterval = parseInt(args[++i], 10);
       options.checksStartIntervalMs = Number.isFinite(parsedStartInterval) && parsedStartInterval >= 0 ? parsedStartInterval : 5000;
+    } else if (arg === '--merge-settle-timeout' && args[i + 1]) {
+      const parsedTimeout = parseInt(args[++i], 10);
+      options.mergeSettleTimeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout >= 0 ? parsedTimeout : 30000;
+    } else if (arg === '--merge-poll-interval' && args[i + 1]) {
+      const parsedInterval = parseInt(args[++i], 10);
+      options.mergePollIntervalMs = Number.isFinite(parsedInterval) && parsedInterval >= 0 ? parsedInterval : 20000;
     } else if (arg === '--max-preemptions' && args[i + 1]) {
       const parsedPreemptions = parseInt(args[++i], 10);
       options.maxPreemptions = Number.isFinite(parsedPreemptions) && parsedPreemptions >= 0 ? parsedPreemptions : 3;
@@ -445,6 +530,44 @@ function parseArgs(args) {
   }
 
   return options;
+}
+
+/**
+ * Resolves the `LLM model:` footer value for a resolution comment (spec 00125).
+ * Order: an explicit acting-agent model (the `--model` value, which carries a
+ * dispatch-envelope model when the caller supplies one), then the shared role
+ * resolution via resolveLlmConfig for the given role, rendered verbatim for
+ * any provider shape. When neither yields a concrete id, the exact unknown
+ * fallback names the config-detected role value; the footer is never omitted
+ * and never fabricates a skill name as a model.
+ */
+function resolveResolutionModel(config, explicitModel, role = 'ship') {
+  const pickConcrete = (value) => {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    return trimmed && trimmed !== 'current' ? trimmed : null;
+  };
+  const explicit = pickConcrete(explicitModel);
+  if (explicit) return explicit;
+
+  let detected = null;
+  try {
+    if (sdwConfig && typeof sdwConfig.resolveLlmConfig === 'function') {
+      const resolved = sdwConfig.resolveLlmConfig(config || {}, role);
+      const model = resolved && typeof resolved === 'object' ? resolved.model : resolved;
+      detected = pickConcrete(model) || (typeof model === 'string' && model.trim() ? model.trim() : null);
+      if (pickConcrete(model)) return pickConcrete(model);
+    }
+  } catch (e) {}
+  if (!detected) {
+    const roleValue = config && config.llmConfig && typeof config.llmConfig === 'object'
+      ? config.llmConfig[role]
+      : undefined;
+    const roleModel = typeof roleValue === 'string' ? roleValue : (roleValue && typeof roleValue === 'object' ? roleValue.model : null);
+    detected = pickConcrete(roleModel) || (typeof roleModel === 'string' && roleModel.trim() ? roleModel.trim() : 'current');
+    if (pickConcrete(roleModel)) return pickConcrete(roleModel);
+  }
+  return `unknown - maybe ${detected} (detected in config.json)`;
 }
 
 /**
@@ -610,7 +733,7 @@ function evaluateRunStateGate(projectRoot, runId, specSlug, config = {}, options
   gate.steps = { 4: statusOf(4), 6: statusOf(6) };
   if (gate.codeReviewRequired) gate.steps[7] = statusOf(7);
   gate.score = Number.isFinite(Number(state.score)) ? Number(state.score) : null;
-  gate.scoreMin = Number.isFinite(Number(config.scoreMin)) ? Number(config.scoreMin) : 8;
+  gate.scoreMin = Number.isFinite(Number(config.scoreMin)) ? Number(config.scoreMin) : 9;
 
   const failures = [];
   if (gate.steps[4] !== 'completed') failures.push(`step 4 is "${gate.steps[4] || 'missing'}" (expected "completed")`);
@@ -739,7 +862,10 @@ function resolveApprovedDirtyFiles(value) {
 
 // Changed constitution files for the delivered spec (spec 00089 AC10): the
 // router file plus any area subfiles under areasDir, resolved with the same
-// defaults as sdw-project. Empty while the constitution is disabled, so the
+// defaults as sdw-project, plus the generated docs/constitution.html page
+// when this project ships scripts/build-site.cjs (the constitution hook
+// regenerates that page after the fold, so it must ride the same delivery
+// commit). Empty while the constitution is disabled, so the
 // dirty-worktree selection is unchanged in that case.
 function constitutionDeliveryFiles(projectRoot, config = {}) {
   const constitution = config && config.constitution;
@@ -778,6 +904,11 @@ function constitutionDeliveryFiles(projectRoot, config = {}) {
   const files = [];
   const routerRel = toRel(fileAbs);
   if (routerRel && !routerRel.startsWith('../')) files.push(routerRel);
+  // Generated page regenerated by the constitution hook below (CR-001): only
+  // when the project actually ships the generator, matching the hook guard.
+  if (fs.existsSync(path.join(projectRoot, 'scripts', 'build-site.cjs')) && !files.includes('docs/constitution.html')) {
+    files.push('docs/constitution.html');
+  }
   if (fs.existsSync(areasAbs)) {
     for (const name of fs.readdirSync(areasAbs).sort()) {
       if (!/^area-[a-z0-9-]+\.md$/.test(name)) continue;
@@ -809,6 +940,98 @@ function collectRunFiles(projectRoot, options = {}, config = {}) {
   } catch (e) {
     return [...files];
   }
+}
+
+// Spec 00117: branches that must never be deleted by post-merge cleanup,
+// regardless of config or PR data. Configured lanes are added by callers.
+const PROTECTED_BRANCH_NAMES = new Set(['develop', 'main', 'master', 'staging']);
+const PROTECTED_BRANCH_PREFIXES = ['release/', 'hotfix/'];
+
+function isProtectedBranchRef(ref, extraProtectedRefs = []) {
+  const name = String(ref || '').trim();
+  if (!name) return true;
+  if (PROTECTED_BRANCH_NAMES.has(name)) return true;
+  if (PROTECTED_BRANCH_PREFIXES.some((prefix) => name.startsWith(prefix))) return true;
+  return (Array.isArray(extraProtectedRefs) ? extraProtectedRefs : [])
+    .some((candidate) => typeof candidate === 'string' && candidate.trim() && candidate.trim() === name);
+}
+
+function resolveAutoCleanUpFeatureBranches(config) {
+  const value = config ? config.autoCleanUpFeatureBranchesAfterMergedPR : undefined;
+  if (value !== undefined && typeof value !== 'boolean') {
+    throw new Error(`autoCleanUpFeatureBranchesAfterMergedPR must be a boolean (got ${typeof value}: ${value}).`);
+  }
+  return value === true;
+}
+
+/**
+ * Post-merge feature-branch cleanup (spec 00117 AC3). Runs only after the PR
+ * state was observed MERGED and the post-merge branch sync succeeded (or, when
+ * sync is disabled, after this step's own fetch). Deletion failures are
+ * warnings recorded on the outcome, never a delivery failure.
+ */
+function cleanupFeatureBranchAfterMerge(options = {}) {
+  const executor = options.executor;
+  const head = typeof options.head === 'string' ? options.head.trim() : '';
+  const outcome = { enabled: true, remoteDeleted: false, localDeleted: false, skippedReason: null };
+  const reasons = [];
+
+  if (options.dryRun) {
+    outcome.skippedReason = 'dry-run';
+    return outcome;
+  }
+  const protectedRefs = [
+    options.base,
+    options.branching && options.branching.workBranch,
+    options.branching && options.branching.integrationBranch,
+    options.integrationBranch
+  ];
+  if (!head || isProtectedBranchRef(head, protectedRefs)) {
+    outcome.skippedReason = `protected branch "${head}" is never deleted`;
+    return outcome;
+  }
+
+  if (options.syncEnabled) {
+    if (options.syncStatus !== 'synced') {
+      outcome.skippedReason = `branch sync did not succeed (status: ${options.syncStatus || 'unknown'})`;
+      return outcome;
+    }
+  } else {
+    try {
+      executor('git fetch origin');
+    } catch (fetchErr) {
+      outcome.skippedReason = `branch sync fetch failed: ${fetchErr.message}`;
+      return outcome;
+    }
+  }
+
+  if (options.mergeDeletedRemote) {
+    outcome.remoteDeleted = true;
+  } else {
+    try {
+      executor(`git push origin --delete ${head}`);
+      outcome.remoteDeleted = true;
+    } catch (remoteErr) {
+      reasons.push(`remote branch deletion failed: ${remoteErr.message}`);
+    }
+  }
+
+  try {
+    const current = String(executor('git rev-parse --abbrev-ref HEAD') || '').trim();
+    if (current === head) {
+      const switchTarget = (options.branching && typeof options.branching.workBranch === 'string' && options.branching.workBranch.trim())
+        ? options.branching.workBranch.trim()
+        : options.base;
+      if (switchTarget && switchTarget !== head) executor(`git switch ${switchTarget}`);
+    }
+    executor(`git branch -D ${head}`);
+    outcome.localDeleted = true;
+  } catch (localErr) {
+    reasons.push(`local branch deletion failed: ${localErr.message}`);
+  }
+
+  if (reasons.length > 0) outcome.skippedReason = reasons.join('; ');
+  return outcome;
 }
 
 /**
@@ -927,6 +1150,9 @@ async function runShipPr(options = {}, customExecutor = null) {
   const executor = customExecutor || ((cmd, opts = {}) => execSync(cmd, { cwd: projectRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }));
 
   const config = options.config || loadConfig(projectRoot);
+  // Spec 00117 AC1: a non-boolean autoCleanUpFeatureBranchesAfterMergedPR is
+  // rejected by name before any side effect; absent behaves as false (AC2).
+  const autoCleanUpEnabled = resolveAutoCleanUpFeatureBranches(config);
   const dryRun = Boolean(options.dryRun);
   const verificationTimeoutMs = Number(config.verification && config.verification.timeoutMs) > 0
     ? Number(config.verification.timeoutMs)
@@ -1023,6 +1249,7 @@ async function runShipPr(options = {}, customExecutor = null) {
     merge: options.merge
       ? { requested: true, attempted: false, ok: null, reason: 'delivery did not reach merge step' }
       : null,
+    issueClosure: null,
     branchingSync: null,
     reviewConvergence: {
       enabled: scmCodeReviewEnabled,
@@ -1198,6 +1425,12 @@ async function runShipPr(options = {}, customExecutor = null) {
           if (!projectScript) throw new Error('sdw-project script not found');
           const res = spawnSync(process.execPath, [projectScript, 'update', '--spec', specSlug, '--root', projectRoot], { cwd: projectRoot, encoding: 'utf8' });
           if (res.status !== 0) throw new Error(`sdw-project update failed with exit code ${res.status}`);
+          // Keep the generated constitution page in the same delivery commit.
+          const siteScript = path.join(projectRoot, 'scripts', 'build-site.cjs');
+          if (fs.existsSync(siteScript)) {
+            const site = spawnSync(process.execPath, [siteScript, '--root', projectRoot], { cwd: projectRoot, encoding: 'utf8' });
+            if (site.status !== 0) throw new Error(`build-site regeneration failed with exit code ${site.status}`);
+          }
           boardRow('constitution', 'pass', `sdw-project update --spec ${specSlug} exited 0`);
         } catch (constitutionErr) {
           boardRow('constitution', 'fail', `constitution update failed: ${constitutionErr.message}`);
@@ -1469,6 +1702,14 @@ async function runShipPr(options = {}, customExecutor = null) {
         const checksStartIntervalMs = options.checksStartIntervalMs === undefined
           ? 5000
           : (Number.isFinite(Number(options.checksStartIntervalMs)) ? Math.max(10, Number(options.checksStartIntervalMs)) : 5000);
+        // Keep the earliest successful detection as the checksStart evidence:
+        // a later settle wait (for example the spec 00099 confirmation wait)
+        // must not erase how long detection first took.
+        const recordChecksStart = (record) => {
+          const previous = report.reviewConvergence.checksStart;
+          if (previous && (previous.detected || !record.detected)) return;
+          report.reviewConvergence.checksStart = record;
+        };
         const awaitChecksToStart = async () => {
           if (dryRun || pollIntervalMs <= 0 || checksStartTimeoutMs <= 0 || !prResult.number) return;
           const startedAt = Date.now();
@@ -1484,14 +1725,14 @@ async function runShipPr(options = {}, customExecutor = null) {
             }
             const waitedMs = Date.now() - startedAt;
             if (observed > 0) {
-              report.reviewConvergence.checksStart = { detected: true, waitedMs, polls };
+              recordChecksStart({ detected: true, waitedMs, polls });
               if (waitedMs >= 1000) {
                 log(`[sdw-ship-pr] ${observed} check(s) reported after ${waitedMs}ms; watching the pipeline.`);
               }
               return;
             }
             if (waitedMs + checksStartIntervalMs > checksStartTimeoutMs) {
-              report.reviewConvergence.checksStart = { detected: false, waitedMs, polls };
+              recordChecksStart({ detected: false, waitedMs, polls });
               warn(`[sdw-ship-pr] No check run started within ${checksStartTimeoutMs}ms; continuing with ${nativeWatch ? 'the native check watch' : 'the poll interval'}.`);
               return;
             }
@@ -1513,6 +1754,32 @@ async function runShipPr(options = {}, customExecutor = null) {
             }
           }
           if (pollIntervalMs > 0) await new Promise(r => setTimeout(r, pollIntervalMs));
+        };
+        // Confirmation settle (spec 00099, CR-001): a native watch returns
+        // immediately for already-finished runs, so waitForNextRound alone
+        // can confirm 0 ms after the first snapshot and miss a check that is
+        // not associated with the PR head yet. Guarantee a bounded,
+        // non-zero settle before the confirmation snapshot; any time the
+        // native watch or poll interval already spent counts toward it.
+        const waitForConfirmationSettle = async () => {
+          const settleMs = Math.max(pollIntervalMs, 1000);
+          const startedAt = Date.now();
+          await waitForNextRound();
+          const elapsedMs = Date.now() - startedAt;
+          if (elapsedMs < settleMs) {
+            await new Promise(r => setTimeout(r, settleMs - elapsedMs));
+          }
+        };
+        const confirmConverged = async () => {
+          await waitForConfirmationSettle();
+          const confirmedStatus = await provider.checkPrStatus(prResult.number);
+          const confirmedThreads = await provider.listReviewThreads(prResult.number);
+          report.reviewConvergence.activeThreads = confirmedThreads.activeCount;
+          return {
+            confirmedStatus,
+            confirmedThreads,
+            converged: Boolean(confirmedStatus && confirmedStatus.allPassed && confirmedThreads.activeCount === 0)
+          };
         };
         const reviewFixCommand = options.reviewFixCommand || config.reviewFixCommand || null;
         const testCommand = (config.verification && config.verification.testCommand) || 'npm test';
@@ -1546,11 +1813,14 @@ async function runShipPr(options = {}, customExecutor = null) {
         const bucketOf = c => String(c.bucket || '').toLowerCase();
         const isFailedCheck = c => !isSupersededCheck(c) && (FAILED_CHECK_STATES.has(stateOf(c)) || FAILED_CHECK_STATES.has(bucketOf(c)));
         const isSupersededCheck = c => SUPERSEDED_CHECK_STATES.has(stateOf(c)) || SUPERSEDED_CHECK_STATES.has(bucketOf(c));
+        // Only known terminal pass states classify as passed (spec 00099);
+        // an unknown/non-terminal state stays pending, never passed.
+        const PASSED_CHECK_STATES = new Set(['pass', 'passed', 'success', 'successful', 'succeeded', 'neutral', 'skipped', 'skipping', 'approved', 'notapplicable']);
         const checkClassOf = c => {
           if (isFailedCheck(c)) return 'failed';
           if (isSupersededCheck(c)) return 'superseded';
-          if (PENDING_CHECK_STATES.has(stateOf(c)) || PENDING_CHECK_STATES.has(bucketOf(c))) return 'pending';
-          return 'passed';
+          if (PASSED_CHECK_STATES.has(stateOf(c)) || PASSED_CHECK_STATES.has(bucketOf(c))) return 'passed';
+          return 'pending';
         };
         const maxPreemptions = Number.isFinite(Number(options.maxPreemptions ?? config.maxPreemptions))
           ? Math.max(0, Number(options.maxPreemptions ?? config.maxPreemptions))
@@ -1574,16 +1844,31 @@ async function runShipPr(options = {}, customExecutor = null) {
           }
 
           // Check CI and policies
-          const status = await provider.checkPrStatus(prResult.number);
-          const reviewThreads = await provider.listReviewThreads(prResult.number);
+          let status = await provider.checkPrStatus(prResult.number);
+          let reviewThreads = await provider.listReviewThreads(prResult.number);
 
           report.reviewConvergence.activeThreads = reviewThreads.activeCount;
 
           if (status.allPassed && reviewThreads.activeCount === 0) {
-            log('[sdw-ship-pr] All checks passed and 0 active review threads detected. Review converged successfully.');
-            converged = true;
-            report.reviewConvergence.converged = true;
-            break;
+            // Spec 00099: an all-pass snapshot can predate a check that is
+            // not associated with the PR head yet (a fast check passes while
+            // a slower Actions run has not appeared). Confirm stability
+            // after a bounded settle (at least max(pollIntervalMs, 1000) ms,
+            // even when the native watch returns immediately) and only
+            // converge when the confirmation snapshot still passes;
+            // otherwise fall through and process the
+            // confirmation snapshot as this round's status.
+            log('[sdw-ship-pr] All checks passed and 0 active review threads detected; confirming stability before declaring convergence.');
+            const confirmation = await confirmConverged();
+            if (confirmation.converged) {
+              log('[sdw-ship-pr] All checks passed and 0 active review threads detected. Review converged successfully.');
+              converged = true;
+              report.reviewConvergence.converged = true;
+              break;
+            }
+            warn('[sdw-ship-pr] Confirmation snapshot did not pass (late-associated or non-terminal checks); continuing convergence rounds.');
+            status = confirmation.confirmedStatus;
+            reviewThreads = confirmation.confirmedThreads;
           }
 
           const activeList = reviewThreads.threads.filter(t => !t.isResolved);
@@ -1810,7 +2095,7 @@ async function runShipPr(options = {}, customExecutor = null) {
                   threadId: thread.id,
                   commentId: thread.comments && thread.comments[0] ? thread.comments[0].id : null,
                   comment: summaryNote,
-                  model: 'sdw-ship-pr',
+                  model: resolveResolutionModel(config, options.model, fixerNote ? 'fixer' : 'ship'),
                   dryRun
                 });
 
@@ -1831,10 +2116,16 @@ async function runShipPr(options = {}, customExecutor = null) {
             const updatedThreads = await provider.listReviewThreads(prResult.number);
             report.reviewConvergence.activeThreads = updatedThreads.activeCount;
             if (updatedStatus.allPassed && updatedThreads.activeCount === 0) {
-              log('[sdw-ship-pr] All checks passed and 0 active review threads detected after resolution pass. Review converged successfully.');
-              converged = true;
-              report.reviewConvergence.converged = true;
-              break;
+              // Same confirmation gate as the primary path (CR-001): this
+              // snapshot can also predate a late-associated check.
+              const confirmation = await confirmConverged();
+              if (confirmation.converged) {
+                log('[sdw-ship-pr] All checks passed and 0 active review threads detected after resolution pass. Review converged successfully.');
+                converged = true;
+                report.reviewConvergence.converged = true;
+                break;
+              }
+              warn('[sdw-ship-pr] Post-resolution confirmation snapshot did not pass (late-associated or non-terminal checks); continuing convergence rounds.');
             }
           }
 
@@ -1874,11 +2165,14 @@ async function runShipPr(options = {}, customExecutor = null) {
       }
     }
 
-    // Step 4.5: Optional merge (opt-in, fire and forget)
-    // `--merge` / `--allow-merge` asks the SCM CLI to merge the converged pull
-    // request. The outcome is advisory: missing permissions, approvals, or
-    // unmet branch rules are outside this skill's contract and must never fail
-    // the delivery.
+    // Step 4.5: Optional merge (opt-in, spec 00108)
+    // `--merge` / `--allow-merge` merges the converged pull request only after
+    // its required checks settle (bounded wait on provider checkPrStatus).
+    // GitHub prefers `--auto` so branch rules queue the merge instead of
+    // refusing it outright. Success is recorded only once the MERGED state is
+    // observed; a refusal, unsettled checks, or an unobserved merge maps to
+    // `awaiting_merge` and is never an unqualified delivered verdict.
+    let mergeDeletedRemoteBranch = false;
     if (options.merge) {
       const mergePrNumber = report.pullRequest ? report.pullRequest.number : null;
       const convergedOk = Boolean(report.reviewConvergence && report.reviewConvergence.converged);
@@ -1895,24 +2189,109 @@ async function runShipPr(options = {}, customExecutor = null) {
       } else if (scmProviderName === 'none' || !scmContract) {
         report.merge.reason = 'scm provider disabled';
       } else {
-        report.merge.attempted = true;
         const mergeStartedAt = Date.now();
         try {
           const mergeProvider = providerEarly || scmContract.createScmProvider(scmProviderName, { executor });
-          const mergeResult = await mergeProvider.mergePullRequest({ prNumber: mergePrNumber });
-          report.merge.ok = true;
-          report.merge.result = mergeResult;
-          log(`[sdw-ship-pr] Merge command accepted for PR #${mergePrNumber} (fire and forget).`);
+          const isGitHubProvider = ['github', 'gh'].includes(String(scmProviderName || '').toLowerCase());
+          const mergePollIntervalMs = options.mergePollIntervalMs !== undefined && Number.isFinite(Number(options.mergePollIntervalMs))
+            ? Math.max(1000, Number(options.mergePollIntervalMs))
+            : (options.pollIntervalMs !== undefined && Number.isFinite(Number(options.pollIntervalMs))
+              ? Math.max(1000, Number(options.pollIntervalMs))
+              : 20000);
+          const mergeSettleTimeoutMs = options.mergeSettleTimeoutMs !== undefined && Number.isFinite(Number(options.mergeSettleTimeoutMs))
+            ? Math.max(0, Number(options.mergeSettleTimeoutMs))
+            : 30000;
+          // Required-check settlement: the provider reports every check for the
+          // PR head in a terminal state (none pending), including checks that
+          // associate only after convergence declared the PR delivered-ready.
+          // An empty check set is vacuously settled: there is no required check
+          // to wait for. Non-empty sets must reach a terminal state.
+          const checksTerminal = (status) => {
+            if (!status || !Array.isArray(status.checks)) return false;
+            if (status.checks.length === 0) {
+              if (typeof status.pendingCount === 'number') return status.pendingCount === 0;
+              if (typeof status.completed === 'boolean') return status.completed || status.allPassed === true;
+              return status.allPassed === true;
+            }
+            if (typeof status.completed === 'boolean') return status.completed;
+            if (typeof status.pendingCount === 'number') return status.pendingCount === 0;
+            return status.allPassed === true;
+          };
+          let settled = false;
+          const settleStartedAt = Date.now();
+          while (true) {
+            let status = null;
+            try {
+              status = await mergeProvider.checkPrStatus(mergePrNumber);
+            } catch (statusErr) {
+              status = null;
+            }
+            if (checksTerminal(status)) {
+              settled = true;
+              break;
+            }
+            if (Date.now() - settleStartedAt + mergePollIntervalMs > mergeSettleTimeoutMs) break;
+            await new Promise(r => setTimeout(r, mergePollIntervalMs));
+          }
+          report.merge.settled = settled;
+          if (!settled && !isGitHubProvider) {
+            // No auto-merge equivalent to queue behind unsettled checks: never
+            // issue a plain complete while required checks are still running.
+            report.merge.attempted = false;
+            report.merge.ok = false;
+            report.merge.status = 'awaiting_merge';
+            report.merge.error = `required checks did not settle within ${mergeSettleTimeoutMs}ms`;
+            warn(`[sdw-ship-pr] Merge for PR #${mergePrNumber} is awaiting_merge: ${report.merge.error}.`);
+          } else {
+            report.merge.attempted = true;
+            // Spec 00117 AC3: with cleanup enabled, the provider deletes the
+            // remote head branch at merge time; protected heads never carry
+            // the flag. With the option false/absent this is byte-identical
+            // to today (AC2): the provider appends no delete flag.
+            const cleanupProtectedRefs = [base, branching && branching.workBranch, branching && branching.integrationBranch];
+            const wantDeleteBranch = autoCleanUpEnabled && !isProtectedBranchRef(head, cleanupProtectedRefs);
+            const mergeResult = await mergeProvider.mergePullRequest({
+              prNumber: mergePrNumber,
+              ...(isGitHubProvider ? { auto: true, deleteBranch: wantDeleteBranch } : { deleteSourceBranch: wantDeleteBranch })
+            });
+            let observedMerged = false;
+            if (mergeProvider && typeof mergeProvider.isPullRequestMerged === 'function') {
+              try {
+                observedMerged = Boolean(await mergeProvider.isPullRequestMerged(mergePrNumber));
+              } catch (observeErr) {
+                observedMerged = false;
+              }
+            }
+            report.merge.result = mergeResult;
+            if (observedMerged) {
+              mergeDeletedRemoteBranch = wantDeleteBranch;
+              report.merge.ok = true;
+              report.merge.status = 'merged';
+              log(`[sdw-ship-pr] Merge observed MERGED for PR #${mergePrNumber}.`);
+            } else {
+              report.merge.ok = false;
+              report.merge.status = 'awaiting_merge';
+              report.merge.error = settled
+                ? `merge for PR #${mergePrNumber} was accepted but the MERGED state was not observed`
+                : `required checks did not settle within ${mergeSettleTimeoutMs}ms and the MERGED state was not observed`;
+              warn(`[sdw-ship-pr] Merge for PR #${mergePrNumber} is awaiting_merge: ${report.merge.error}.`);
+            }
+          }
         } catch (mergeErr) {
           report.merge.ok = false;
+          report.merge.status = 'awaiting_merge';
           report.merge.error = mergeErr.message;
-          warn(`[sdw-ship-pr] Merge attempt for PR #${mergePrNumber} did not complete (${mergeErr.message}). Ignored by design: permissions, approvals, and branch rules are outside this skill's contract.`);
+          warn(`[sdw-ship-pr] Merge attempt for PR #${mergePrNumber} did not complete (${mergeErr.message}); recorded as awaiting_merge.`);
         }
         report.merge.durationMs = Date.now() - mergeStartedAt;
       }
 
       if (report.merge.reason) {
         log(`[sdw-ship-pr] Merge skipped: ${report.merge.reason}.`);
+      }
+      if (report.merge.status === 'awaiting_merge') {
+        report.shipStatus = 'awaiting_merge';
+        report.success = false;
       }
     }
 
@@ -1924,19 +2303,23 @@ async function runShipPr(options = {}, customExecutor = null) {
     const mergeAccepted = Boolean(report.merge && report.merge.ok === true);
     const syncEnabled = Boolean(branching && branching.syncWorkBranchAfterMerge);
     const prNumberForSync = report.pullRequest && report.pullRequest.number;
-    let mergeObserver = null;
-    if (syncEnabled && !dryRun) {
+    // The observer is not gated on branch sync: a maintainer merge observed
+    // on a later run must discharge issue closure (Step 4.7) even when
+    // post-merge sync is disabled. It only supplies the merged observation;
+    // the sync below still runs solely when sync is enabled.
+    let observedMerged = mergeAccepted;
+    if (!mergeAccepted && !dryRun && prNumberForSync && scmProviderName !== 'none') {
       try {
-        mergeObserver = providerEarly || (scmContract && scmContract.createScmProvider
+        const mergeObserver = providerEarly || (scmContract && scmContract.createScmProvider
           ? scmContract.createScmProvider(scmProviderName, { executor })
           : null);
+        if (mergeObserver && typeof mergeObserver.isPullRequestMerged === 'function') {
+          observedMerged = Boolean(await mergeObserver.isPullRequestMerged(prNumberForSync));
+        }
       } catch (observerErr) {
-        mergeObserver = null;
+        observedMerged = false;
       }
     }
-    const observedMerged = mergeObserver && typeof mergeObserver.isPullRequestMerged === 'function'
-      ? Boolean(await mergeObserver.isPullRequestMerged(prNumberForSync))
-      : false;
     const prMerged = dryRun ? mergeAccepted : observedMerged;
     if (!prMerged && syncEnabled) {
       report.branchingSync = {
@@ -1964,6 +2347,64 @@ async function runShipPr(options = {}, customExecutor = null) {
       }
     }
 
+    // Step 4.65: Post-merge feature-branch cleanup (spec 00117 AC3). Runs
+    // only when the option is enabled and the PR was observed MERGED plus
+    // the branch sync above succeeded (or sync is disabled and the cleanup
+    // step performs its own fetch first). With the option false or absent
+    // nothing is recorded or deleted here: behavior is identical to today
+    // (AC2). Cleanup failure warns on the outcome, never fails delivery.
+    if (autoCleanUpEnabled) {
+      let branchCleanup;
+      if (prMerged || dryRun) {
+        branchCleanup = cleanupFeatureBranchAfterMerge({
+          executor,
+          head,
+          base,
+          branching,
+          integrationBranch: integrationBranch || base,
+          syncEnabled,
+          syncStatus: report.branchingSync ? report.branchingSync.status : null,
+          mergeDeletedRemote: mergeDeletedRemoteBranch,
+          dryRun
+        });
+      } else {
+        branchCleanup = {
+          enabled: true,
+          remoteDeleted: false,
+          localDeleted: false,
+          skippedReason: 'pull request not observed as MERGED'
+        };
+      }
+      if (branchCleanup.skippedReason && branchCleanup.skippedReason !== 'dry-run') {
+        warn(`[Branch Cleanup] ${branchCleanup.skippedReason}`);
+      }
+      report.branchCleanup = branchCleanup;
+      if (report.merge) report.merge.branchCleanup = branchCleanup;
+    }
+
+    // Step 4.7: Source-issue closure on observed MERGED (spec 00109).
+    // Discharge uses only observations already made above: this run's own
+    // --merge observation (mergeAccepted) or the merge observer's read of a
+    // later maintainer merge (prMerged), independent of branch sync being
+    // enabled. A closure failure is recorded on
+    // the report and never rewrites the landed delivery.
+    if (report.pullRequest && report.pullRequest.number !== null && report.pullRequest.number !== undefined && String(report.pullRequest.number).trim() !== '') {
+      const rawPrNumber = report.pullRequest.number;
+      const closurePrNumber = /^\d+$/.test(String(rawPrNumber).trim()) ? Number(String(rawPrNumber).trim()) : rawPrNumber;
+      report.issueClosure = await reconcileIssueClosure({
+        issueLink,
+        scmProviderName,
+        prNumber: closurePrNumber,
+        prUrl: report.pullRequest.url || null,
+        dryRun,
+        merged: Boolean(mergeAccepted || prMerged),
+        provider: null,
+        createProvider: (name) => (scmContract && typeof scmContract.createScmProvider === 'function' && name)
+          ? scmContract.createScmProvider(name, { executor })
+          : null
+      });
+    }
+
     // Step 5: State Persistence (never in dry-run: AC13 forbids writing run state)
     if (options.runId && !dryRun) {
       const stateFilePath = locateStateFile(projectRoot, options.runId, specSlug, config);
@@ -1973,13 +2414,16 @@ async function runShipPr(options = {}, customExecutor = null) {
           if (!stateData.steps) stateData.steps = {};
           
           const hasActivePr = Boolean(report.pullRequest && (report.pullRequest.url || report.pullRequest.number));
-          const isStepCompleted = report.success || (hasActivePr && report.shipStatus === 'review_pending');
+          const isStepCompleted = report.success
+            || (hasActivePr && (report.shipStatus === 'review_pending' || report.shipStatus === 'awaiting_merge'));
           const existingStep8 = stateData.steps[8] || {};
+          const nowIso = new Date().toISOString();
           stateData.steps[8] = {
             step: 8,
             name: 'pr_preparation',
             status: isStepCompleted ? 'completed' : 'failed',
-            timestamp: new Date().toISOString(),
+            timestamp: nowIso,
+            completedAt: isStepCompleted ? nowIso : (existingStep8.completedAt || null),
             artifact: existingStep8.artifact !== undefined ? existingStep8.artifact : null,
             output: {
               ...(existingStep8.output || {}),
@@ -1989,6 +2433,7 @@ async function runShipPr(options = {}, customExecutor = null) {
               adaptedActivePr: Boolean(report.adaptedActivePr),
               pushedBranch: report.pushed ? head : null,
               merge: report.merge || null,
+              issueClosure: report.issueClosure || null,
               branchingSync: report.branchingSync || null,
               reviewConvergence: report.reviewConvergence
             }
@@ -1996,9 +2441,26 @@ async function runShipPr(options = {}, customExecutor = null) {
 
           stateData.pullRequest = report.pullRequest;
           stateData.shipStatus = report.shipStatus;
+          // Mirror steps[8].output.merge at top level (same `|| null` shape):
+          // sdw-batch reconciliation reads state.merge.ok, so a steps-only
+          // observed merge left the top level stale ok:false after a direct
+          // invocation. Unconditional assignment also clears a stale refusal
+          // when this invocation records no merge.
+          stateData.merge = report.merge || null;
           if (report.branchingSync) stateData.branchingSync = report.branchingSync;
           if (report.merge && report.merge.ok === true) {
             stateData.status = 'completed';
+            // CR-001 (round 4): a successful ship/merge supersedes earlier
+            // Step 8 ship failures (tagged or pre-tag untagged), so status
+            // no longer advertises the stale gate error. Preserve warnings
+            // and the untagged 'git push failed:' advisory from sdw-run.
+            if (Array.isArray(stateData.errors)) {
+              stateData.errors = stateData.errors.filter((e) => {
+                if (!e) return false;
+                if (e.warning || Number(e.step) !== 8) return true;
+                return typeof e.error === 'string' && e.error.startsWith('git push failed:');
+              });
+            }
             if (config && config.retro && config.retro.enabled) {
               try {
                 let retroModule = null;
@@ -2053,10 +2515,20 @@ async function runShipPr(options = {}, customExecutor = null) {
         try {
           const stateData = JSON.parse(fs.readFileSync(stateFilePath, 'utf8'));
           if (!stateData.errors) stateData.errors = [];
+          stateData.status = 'failed';
+          stateData.steps = stateData.steps || {};
+          stateData.steps[8] = {
+            ...(stateData.steps[8] || {}),
+            step: 8,
+            name: 'pr_preparation',
+            status: 'failed',
+            error: err.message
+          };
           stateData.errors.push({
             step: 8,
             timestamp: new Date().toISOString(),
-            error: err.message
+            error: err.message,
+            stepFailure: true
           });
           fs.writeFileSync(stateFilePath, JSON.stringify(stateData, null, 2), 'utf8');
         } catch (e) {}
@@ -2166,7 +2638,7 @@ async function cmdResolveThread(options, customExecutor) {
     threadId,
     commentId: options.commentId || null,
     comment: formattedComment,
-    model: options.model || 'sdw-ship-pr',
+    model: resolveResolutionModel(config, options.model, 'ship'),
     dryRun: Boolean(options.dryRun)
   });
 }
@@ -2302,6 +2774,7 @@ if (require.main === module) {
 module.exports = {
   runShipPr,
   parseArgs,
+  resolveResolutionModel,
   loadConfig,
   locateStateFile,
   resolvePrePrDiscovery,
@@ -2321,6 +2794,9 @@ module.exports = {
   buildPrBody,
   buildDefaultFixerCommand,
   syncWorkBranchAfterMerge,
+  cleanupFeatureBranchAfterMerge,
+  isProtectedBranchRef,
+  resolveAutoCleanUpFeatureBranches,
   selectDirtyFiles,
   commitDirtyWorktree,
   collectRunFiles,

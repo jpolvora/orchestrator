@@ -41,7 +41,7 @@ function writeArtifactSafely(targetRoot, runId, stepNum, filePath, content) {
 }
 
 function writeStep2Artifact(options) {
-  const { targetRoot, specSlug, runId, grillingResult, effectiveSpecContent, artifactsDir } = options;
+  const { targetRoot, specSlug, runId, grillingResult, effectiveSpecContent, artifactsDir, harnessReload } = options;
   try {
     const absDir = ensureArtifactDir(targetRoot, specSlug, runId, artifactsDir);
     const fileName = `${specSlug}-step-2.md`;
@@ -54,6 +54,20 @@ function writeStep2Artifact(options) {
     md += `- **Step:** 2 (Refinement)\n`;
     md += `- **Status:** completed\n`;
     md += `- **Generated At:** ${now}\n\n`;
+
+    // Spec 00113 AC3: a delegated harness reload record rides in the artifact.
+    if (harnessReload && typeof harnessReload === 'object' && !Array.isArray(harnessReload)) {
+      md += `## Harness Reload\n\n`;
+      md += `- **Previous Slug:** ${harnessReload.previousSlug || '(unknown)'}\n`;
+      md += `- **Changed Files:**\n`;
+      const changedFiles = Array.isArray(harnessReload.changedFiles) ? harnessReload.changedFiles : [];
+      if (changedFiles.length > 0) {
+        changedFiles.forEach(f => { md += `  - \`${f}\`\n`; });
+      } else {
+        md += `  - (none)\n`;
+      }
+      md += `- **At Head:** ${harnessReload.atHead || '(unknown)'}\n\n`;
+    }
 
     // Decision Gaps & Resolutions
     md += `## Decision Gaps & Resolutions\n\n`;
@@ -201,7 +215,7 @@ function writeStep5Artifact(options) {
     md += `## Conformance Score\n\n`;
     const report = scoreReport || {};
     md += `- **Score:** ${report.score !== undefined ? report.score : 0}/10\n`;
-    md += `- **Required Score:** ${report.minScore !== undefined ? report.minScore : 8}/10\n`;
+    md += `- **Required Score:** ${report.minScore !== undefined ? report.minScore : 9}/10\n`;
     md += `- **Result:** ${report.passed ? 'PASSED' : 'FAILED'}\n`;
     md += `- **Total Acceptance Criteria:** ${report.totalAcs || 0}\n`;
     md += `- **Verified Acceptance Criteria:** ${report.verifiedCount || 0}\n`;

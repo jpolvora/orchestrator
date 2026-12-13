@@ -57,11 +57,15 @@ All provider implementations must return items normalized to this canonical stru
   "project": null,
   "url": "https://github.com/org/repo/issues/1234",
   "state": "open",
-  "tags": ["feature", "backend"]
+  "tags": ["feature", "backend"],
+  "invariantsTouched": ["optional retro hint, lifted verbatim on import"],
+  "knownConsumers": ["optional retro hint, lifted verbatim on import"]
 }
 ```
 
 `repo` is set by the GitHub provider from the item URL; `org` and `project` are set by the Azure DevOps provider, which refuses a work item when neither coordinate is derivable. `sdw-spec import` persists only the truthy ones (see §2.1).
+
+`invariantsTouched` and `knownConsumers` are optional retro hints (spec 00105 AC5). Providers ordinarily omit them; when present on the fetched item, in the retro candidate JSON handed to `sdw-spec import --candidate <path>`, or passed as repeatable `--invariants-touched` / `--known-consumers` flags, import lifts them verbatim into the `## Invariants & Edge Cases` section.
 
 ### 2.1 Persisted Specification Coordinates (spec 00080)
 

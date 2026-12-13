@@ -5,6 +5,7 @@ const path = require('path');
 const { execSync, spawnSync } = require('child_process');
 const { parseAcceptanceCriteria } = require('./dag_planner.cjs');
 const { followUpRootFlag } = require('./harness_adapters.cjs');
+const { WORKER_ENVIRONMENT_BLOCK } = require('./worker_environment.cjs');
 
 const CRITICITY_LEVELS = ['permissive', 'strict', 'perfectionist'];
 const DEFAULT_CRITICITY = 'strict';
@@ -160,6 +161,7 @@ function resolveJudgePaths(options) {
   const promptFile = path.join(dir, 'step-5-judge.prompt.md');
   const verdictFile = path.join(dir, 'step-5-judge.verdict.json');
   const diffFile = path.join(dir, 'step-5-judge.diff.txt');
+  const uncappedDiffFile = path.join(dir, 'step-5-judge-uncapped.diff.txt');
   const criteriaFile = path.join(dir, 'step-5-judge.criteria.txt');
   return {
     dir,
@@ -169,6 +171,8 @@ function resolveJudgePaths(options) {
     verdictFileRel: rel(verdictFile),
     diffFileAbs: diffFile,
     diffFileRel: rel(diffFile),
+    uncappedDiffFileAbs: uncappedDiffFile,
+    uncappedDiffFileRel: rel(uncappedDiffFile),
     criteriaFileAbs: criteriaFile,
     criteriaFileRel: rel(criteriaFile)
   };
@@ -258,9 +262,12 @@ function buildJudgeEnvelope(options) {
 }
 
 /**
- * Collects the generated diff for the judge context (Spec 027 AC3).
+ * Collects the raw generated diff with no byte cap (Spec 00119 round 2):
+ * the single source both the capped judge diff and the uncapped split-judge
+ * source are derived from, so subset diffs are never carved from the capped
+ * `step-5-judge.diff.txt` artifact.
  */
-function collectDiff(targetRoot, baseCommit) {
+function collectRawDiff(targetRoot, baseCommit) {
   const cwd = targetRoot || process.cwd();
   let text = '';
   let files = [];
@@ -284,15 +291,158 @@ function collectDiff(targetRoot, baseCommit) {
   } catch (e) {
     files = [];
   }
+  return { text, bytes: Buffer.byteLength(text, 'utf8'), files };
+}
 
-  const bytes = Buffer.byteLength(text, 'utf8');
-  let truncated = false;
-  if (bytes > DIFF_BYTE_LIMIT) {
-    text = Buffer.from(text, 'utf8').subarray(0, DIFF_BYTE_LIMIT).toString('utf8') + '\n... [diff truncated at ' + DIFF_BYTE_LIMIT + ' bytes]\n';
-    truncated = true;
+/**
+ * Collects the generated diff for the judge context (Spec 027 AC3), capped
+ * at DIFF_BYTE_LIMIT with an explicit truncation marker.
+ */
+function collectDiff(targetRoot, baseCommit) {
+  const raw = collectRawDiff(targetRoot, baseCommit);
+  const capped = capSubsetDiff(raw.text);
+  return { text: capped.text, bytes: raw.bytes, truncated: capped.truncated, files: raw.files };
+}
+
+/**
+ * Collects the full uncapped diff (`git diff <baseCommit>`, the same command
+ * collectDiff uses, without the 120000-byte cap). Split-judge subset diffs
+ * are carved from this source only, never from the capped judge artifact.
+ */
+function collectUncappedDiff(targetRoot, baseCommit) {
+  const raw = collectRawDiff(targetRoot, baseCommit);
+  return { text: raw.text, bytes: raw.bytes, truncated: false, files: raw.files };
+}
+
+/**
+ * Caps a diff text at DIFF_BYTE_LIMIT with the explicit truncation marker,
+ * mirroring collectDiff. `bytes` always records the pre-cap byte count so a
+ * truncated bundle/prompt reports the true size of the diff it was handed,
+ * while `text` is what a judge can actually see. A carved subset can exceed
+ * the cap even though each file is carved whole (one oversized file section,
+ * or many files whose sections sum past the cap), so subset emission must
+ * cap its carve instead of assuming the carve fits.
+ */
+function capSubsetDiff(text) {
+  const source = typeof text === 'string' ? text : '';
+  const bytes = Buffer.byteLength(source, 'utf8');
+  if (bytes <= DIFF_BYTE_LIMIT) return { text: source, bytes, truncated: false };
+  return {
+    text: Buffer.from(source, 'utf8').subarray(0, DIFF_BYTE_LIMIT).toString('utf8') + '\n... [diff truncated at ' + DIFF_BYTE_LIMIT + ' bytes]\n',
+    bytes,
+    truncated: true
+  };
+}
+
+/**
+ * Caps an over-cap judge diff handed directly to a prompt builder (the
+ * exported supplementary/primary builders are documented dispatch-prompt
+ * equivalents, so a direct caller must not bypass the emitter cap). A text
+ * already carrying the truncation marker is returned unchanged: it was
+ * capped by its producer and its byte count records the original size.
+ * When this helper performs the cap, the touched-files list is trimmed to
+ * files whose sections survive in the capped text, so the prompt never
+ * claims a file its visible window does not contain.
+ */
+function capDiffInput(diff) {
+  if (!diff || typeof diff !== 'object' || typeof diff.text !== 'string') return diff;
+  if (Buffer.byteLength(diff.text, 'utf8') <= DIFF_BYTE_LIMIT) return diff;
+  if (/\[diff truncated at \d+ bytes\]/.test(diff.text)) return diff;
+  const capped = capSubsetDiff(diff.text);
+  const result = { ...diff, text: capped.text, bytes: capped.bytes, truncated: true };
+  if (Array.isArray(diff.files) && diff.files.length > 0) {
+    const visible = new Set();
+    for (const section of parseDiffSections(capped.text)) {
+      visible.add(section.file);
+      visible.add(section.aFile);
+    }
+    if (visible.size > 0) {
+      result.files = diff.files.filter(f => visible.has(normalizeDiffPath(String(f))));
+    }
   }
+  return result;
+}
 
-  return { text, bytes, truncated, files };
+function normalizeDiffPath(p) {
+  let out = String(p || '').trim().replace(/\\/g, '/');
+  while (out.startsWith('./')) out = out.slice(2);
+  if (out.startsWith('a/') || out.startsWith('b/')) out = out.slice(2);
+  return out;
+}
+
+/**
+ * Splits a unified diff into per-file sections by `diff --git` headers.
+ * Each section carries its a/b paths, char offset of its header in the
+ * source text, and its verbatim text.
+ */
+function parseDiffSections(diffText) {
+  if (typeof diffText !== 'string' || !diffText) return [];
+  const sections = [];
+  const lines = diffText.split('\n');
+  let current = null;
+  let offset = 0;
+  for (const line of lines) {
+    const match = /^diff --git a\/(.*) b\/(.*)$/.exec(line.trimEnd());
+    if (match) {
+      if (current) sections.push(current);
+      current = {
+        aFile: normalizeDiffPath(match[1]),
+        bFile: normalizeDiffPath(match[2]),
+        file: normalizeDiffPath(match[2]),
+        index: offset,
+        lines: [line]
+      };
+    } else if (current) {
+      current.lines.push(line);
+    }
+    offset += line.length + 1;
+  }
+  if (current) sections.push(current);
+  for (const section of sections) {
+    section.text = section.lines.join('\n');
+    if (section.text && !section.text.endsWith('\n')) section.text += '\n';
+    delete section.lines;
+  }
+  return sections;
+}
+
+function diffFilesInText(diffText) {
+  const files = [];
+  for (const section of parseDiffSections(diffText)) {
+    for (const f of [section.aFile, section.bFile]) {
+      if (f && !files.includes(f)) files.push(f);
+    }
+  }
+  return files;
+}
+
+/**
+ * Deterministically carves a subset diff for the listed files out of a full
+ * (uncapped) diff, in diff order. With no files listed the whole diff is
+ * returned. Requested files absent from the source are reported in
+ * `missingFiles` instead of silently producing an empty or head-only carve.
+ */
+function carveSubsetDiff(diffText, files) {
+  const source = typeof diffText === 'string' ? diffText : '';
+  const sections = parseDiffSections(source);
+  const requestedRaw = Array.isArray(files) ? files.map(f => normalizeDiffPath(f)).filter(Boolean) : [];
+  const requested = Array.from(new Set(requestedRaw));
+  if (requested.length === 0) {
+    return {
+      text: source && !source.endsWith('\n') ? source + '\n' : source,
+      files: sections.map(s => s.file),
+      missingFiles: []
+    };
+  }
+  const wanted = new Set(requested);
+  const picked = sections.filter(s => wanted.has(s.file) || wanted.has(s.aFile));
+  const found = new Set();
+  picked.forEach(s => { found.add(s.file); found.add(s.aFile); });
+  return {
+    text: picked.map(s => s.text).join(''),
+    files: picked.map(s => s.file),
+    missingFiles: requested.filter(f => !found.has(f))
+  };
 }
 
 function criteriaBlock(acs) {
@@ -305,7 +455,8 @@ function criteriaBlock(acs) {
  * deliberately excluded so the judge cannot inherit the implementer's claims.
  */
 function buildJudgePrompt(options) {
-  const { slug, acs, diff, criticity, judge } = options;
+  const { slug, acs, criticity, judge } = options;
+  const diff = capDiffInput(options.diff);
   const criticityLevel = CRITICITY_LEVELS.includes(criticity) ? criticity : DEFAULT_CRITICITY;
   const total = acs.length;
 
@@ -318,6 +469,8 @@ function buildJudgePrompt(options) {
   if (fenceOpts) {
     lines.push(fenceOpts.fenceText);
   }
+  lines.push(WORKER_ENVIRONMENT_BLOCK);
+  lines.push('');
   lines.push(`## Criticity: ${criticityLevel}`);
   lines.push(CRITICITY_RUBRIC[criticityLevel]);
   lines.push('');
@@ -370,6 +523,25 @@ function buildJudgePrompt(options) {
   lines.push('- `evidence` cites a file path from the diff; when failing, state the missing behaviour instead.');
   lines.push('- Judge the criteria and the diff only. Never assume work that is not visible in the diff.');
   lines.push('- When the diff is truncated, judge only what is visible and say so in `notes`.');
+  // Artifact names are caller-owned (Step 5 writes step-5-judge.* beside
+  // the run state; sandbox promote writes promote-judge.* in its eval
+  // directory from prePromoteTip), so the truncated-diff guidance below
+  // must name the artifacts the actual producer emits, never a fixed
+  // context's files.
+  const diffFileName = normOpt(options.diffFileName) || 'step-5-judge.diff.txt';
+  const uncappedDiffFileName = normOpt(options.uncappedDiffFileName) || 'step-5-judge-uncapped.diff.txt';
+  const uncappedDiffBaseLabel = normOpt(options.uncappedDiffBaseLabel) || 'baseCommit';
+  const uncappedDiffEmission = normOpt(options.uncappedDiffEmission) || 'at Step 5';
+  if (diff.truncated) {
+    lines.push('');
+    lines.push('## Split-judge completion for a truncated diff (diffTruncated)');
+    lines.push('- When `diffTruncated` is true, this prompt may be one of several disjoint criterion subsets: if you were dispatched as a supplementary fresh-context judge, judge only the criteria and the subset diff supplied to you.');
+    lines.push('- State in `notes` that this is a split-judge subset, and judge each criterion supplied to you exactly once from the diff supplied to you.');
+    lines.push('- Do not merge subset verdicts yourself and do not judge any criterion outside your subset diff: merging is host work (the host merges disjoint subset verdicts mechanically before `score submit`), not judge work.');
+    lines.push('- No criterion may be host-judged: judge only what is visible in the diff supplied to you, and say so in `notes` when the diff is truncated.');
+    lines.push(`- The written \`${diffFileName}\` is capped at 120000 bytes: subset diffs are carved from the uncapped full diff only (the \`${uncappedDiffFileName}\` emitted beside it ${uncappedDiffEmission} when truncated, otherwise regenerated with \`git diff <${uncappedDiffBaseLabel}>\`), never from the capped judge diff.`);
+    lines.push('- Each supplementary dispatch prompt restates the verdict output contract (one entry per supplied criterion, non-empty evidence, `qualitativeFindings`, and the subset note in `notes`) and the criticity rubric above; the subset criteria and subset diff files carry criteria and hunks only.');
+  }
   lines.push('');
 
   const judgeMeta = [];
@@ -386,8 +558,300 @@ function buildJudgePrompt(options) {
     totalAcs: total,
     diffBytes: diff.bytes,
     diffTruncated: diff.truncated,
-    diffFiles: diff.files
+    diffFiles: diff.files,
+    diffFileName,
+    uncappedDiffFileName
   };
+}
+
+const SUBSET_LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+function subsetArtifactNames(label) {
+  return {
+    criteriaFileName: `step-5-judge-subset-${label}.criteria.txt`,
+    diffFileName: `step-5-judge-subset-${label}.diff.txt`,
+    promptFileName: `step-5-judge-subset-${label}.prompt.md`,
+    verdictFileName: `step-5-judge-subset-${label}.verdict.json`
+  };
+}
+
+function normalizeDiffInput(diff) {
+  if (typeof diff === 'string') {
+    return { text: diff, files: diffFilesInText(diff), bytes: Buffer.byteLength(diff, 'utf8'), truncated: null };
+  }
+  if (diff && typeof diff === 'object') {
+    const text = typeof diff.text === 'string' ? diff.text : '';
+    return {
+      text,
+      files: Array.isArray(diff.files) && diff.files.length > 0 ? diff.files.map(f => String(f)) : diffFilesInText(text),
+      bytes: typeof diff.bytes === 'number' ? diff.bytes : Buffer.byteLength(text, 'utf8'),
+      truncated: diff.truncated === undefined ? null : Boolean(diff.truncated)
+    };
+  }
+  return { text: '', files: [], bytes: 0, truncated: null };
+}
+
+/**
+ * Builds the supplementary split-judge dispatch prompt (Spec 00119 round 2).
+ * The two subset data files (criteria + diff) carry criteria and hunks only;
+ * this prompt restates the verdict output contract and the criticity rubric
+ * for the supplementary fresh-context judge, because the primary Step 5
+ * prompt guidance never reaches that judge.
+ */
+function buildSupplementaryJudgePrompt(options) {
+  const opts = options || {};
+  const slug = opts.slug || 'spec';
+  const label = opts.label || 'subset';
+  const acs = Array.isArray(opts.acs) ? opts.acs : [];
+  const criticityLevel = CRITICITY_LEVELS.includes(opts.criticity) ? opts.criticity : DEFAULT_CRITICITY;
+  const diff = capDiffInput(normalizeDiffInput(opts.diff));
+  const truncated = Boolean(diff.truncated) || /\[diff truncated at \d+ bytes\]/.test(diff.text);
+  const names = subsetArtifactNames(label);
+
+  const rolePhrase = label === 'primary'
+    ? 'a fresh-context judge for the primary (head) subset'
+    : 'a supplementary fresh-context judge';
+  const lines = [];
+  lines.push(`# Conformance judge (split-judge subset) — ${slug} (${label})`);
+  lines.push('');
+  lines.push(`You are ${rolePhrase} for one disjoint criterion subset of a truncated Step 5 diff. Decide, for every criterion supplied below, whether the provided subset diff satisfies it. Judge only the criteria and the subset diff supplied to you.`);
+  lines.push('');
+  const fenceOpts = sandboxFenceFor(opts);
+  if (fenceOpts) {
+    lines.push(fenceOpts.fenceText);
+  }
+  lines.push(WORKER_ENVIRONMENT_BLOCK);
+  lines.push('');
+  lines.push(`## Criticity: ${criticityLevel}`);
+  lines.push(CRITICITY_RUBRIC[criticityLevel]);
+  lines.push('');
+  lines.push(`## Acceptance criteria (${acs.length}, subset ${label} only)`);
+  lines.push(criteriaBlock(acs));
+  lines.push('');
+  lines.push(`## Code diff (subset diff, ${diff.files.length} file(s), ${diff.bytes} byte(s)${truncated ? ', TRUNCATED' : ''})`);
+  if (diff.files.length > 0) {
+    lines.push('');
+    lines.push('### Touched files');
+    diff.files.forEach(f => lines.push(`- ${f}`));
+  }
+  lines.push('');
+  lines.push('```diff');
+  lines.push(diff.text || '(empty diff)');
+  lines.push('```');
+  lines.push('');
+  const resolvedSkillsRoot = opts.skillsRoot || 'skills';
+  lines.push('## Qualitative evaluation instructions (sdw-rules harness)');
+  lines.push(`Load and apply the \`sdw-rules\` skill (located at \`${resolvedSkillsRoot}/sdw-rules/SKILL.md\` or \`.agents/skills/sdw-rules/SKILL.md\`) and its anti-patterns reference (\`${resolvedSkillsRoot}/sdw-rules/references/anti_patterns.md\`).`);
+  lines.push('Conduct an in-depth qualitative evaluation across the following dimensions:');
+  lines.push('1. Strict Acceptance Criteria verification against actual diff and touched files (verify each criterion independently with concrete file and diff citations).');
+  lines.push('2. Code quality, correctness, and implementation soundness.');
+  lines.push('3. Best practices, idioms, and design consistency.');
+  lines.push('4. Performance efficiency and unnecessary computational overhead.');
+  lines.push('5. Redundancy, duplicated logic, and repeated function calls.');
+  lines.push('6. Simplicity and anti-overengineering (enforce YAGNI; flag excessive abstractions or single-use patterns per sdw-rules).');
+  lines.push('7. File organization and modular structure.');
+  lines.push('Assess these dimensions for this subset only.');
+  lines.push('');
+  lines.push('## Output contract');
+  lines.push('Reply with JSON only, no prose around it, written to the subset verdict file:');
+  lines.push('```json');
+  lines.push('{');
+  lines.push('  "score": 0,');
+  lines.push('  "verdicts": [');
+  const exampleId = acs.length > 0 ? String(acs[0].id).trim() : 'AC1';
+  lines.push(`    { "id": "${exampleId}", "verdict": "verified", "evidence": "path/to/file:line" }`);
+  lines.push('  ],');
+  lines.push('  "qualitativeFindings": {');
+  lines.push('    "quality": "assessment of code quality and correctness",');
+  lines.push('    "simplicity": "YAGNI compliance assessment",');
+  lines.push('    "performance": "efficiency assessment"');
+  lines.push('  },');
+  lines.push(`  "notes": "split-judge subset ${label}: ..."` );
+  lines.push('}');
+  lines.push('```');
+  lines.push('');
+  lines.push('## Rules');
+  lines.push(`- \`score\` is an integer from 0 to 10 and must equal round(verified criteria in this subset / ${acs.length} supplied criteria * 10); the host derives the merged score from the merged verdicts.`);
+  lines.push('- One entry per supplied criterion: every supplied criterion above appears exactly once in `verdicts`, with `verdict` set to `verified` or `failed`; judge no criterion outside this subset.');
+  lines.push('- `evidence` is a non-empty string citing a file path visible in the subset diff; when failing, state the missing behaviour instead.');
+  lines.push('- `qualitativeFindings` is required: an object of dimension assessments for this subset.');
+  lines.push(`- \`notes\` must state that this is a split-judge subset (${label}) and judge each criterion supplied exactly once from the diff supplied.`);
+  lines.push('- Never assume work that is not visible in the subset diff, and never verify a criterion from hunks outside the subset diff supplied to you.');
+  lines.push('- This subset diff was carved from the uncapped full diff, never from the capped `step-5-judge.diff.txt`; if a criterion\'s behaviour is not visible in it, mark that criterion `failed` instead of verifying it.');
+  if (truncated) {
+    lines.push('- The subset diff supplied to you is truncated: judge only what is visible and say so in `notes`.');
+  }
+  lines.push('- Do not merge subset verdicts yourself: merging is host work, not judge work.');
+  lines.push('- No criterion may be host-judged: do not defer any supplied criterion to the host.');
+  lines.push('');
+
+  return {
+    prompt: lines.join('\n'),
+    criteriaText: criteriaBlock(acs) + '\n',
+    criticity: criticityLevel,
+    totalAcs: acs.length,
+    acIds: acs.map(ac => String(ac.id).trim()),
+    label,
+    diffBytes: diff.bytes,
+    diffTruncated: truncated,
+    diffFiles: diff.files,
+    verdictFileName: names.verdictFileName
+  };
+}
+
+/**
+ * Deterministically emits one split-judge subset (criteria text, subset diff
+ * carved from an uncapped full diff, and the supplementary dispatch prompt)
+ * for a labelled disjoint criterion subset. Criterion order follows the
+ * specification order regardless of the order ids were listed in. Unknown
+ * or duplicate ids, an unsafe label, an empty uncapped diff, or a requested
+ * file absent from the uncapped diff fail closed with `data: null`. A carve
+ * larger than DIFF_BYTE_LIMIT is emitted capped with the truncation marker
+ * (`diffTruncated: true`, `diffBytes` records the pre-cap size, `diffFiles`
+ * lists only files visible in the capped text) so the subset prompt never
+ * presents an over-cap window as complete.
+ */
+function buildSplitSubsetArtifacts(options) {
+  const fail = (errors) => ({ valid: false, errors, data: null });
+  const opts = options || {};
+  const errors = [];
+  const label = typeof opts.label === 'string' ? opts.label.trim() : '';
+  if (!SUBSET_LABEL_PATTERN.test(label)) {
+    errors.push(`subset label "${label}" must match ${SUBSET_LABEL_PATTERN} (stable slug without path separators).`);
+  }
+  const acs = Array.isArray(opts.acs) ? opts.acs : [];
+  const byId = new Map();
+  for (const ac of acs) {
+    const id = ac && typeof ac.id === 'string' ? ac.id.trim() : '';
+    if (id) byId.set(id, ac);
+  }
+  const idsRaw = Array.isArray(opts.criterionIds) ? opts.criterionIds : [];
+  const ids = [];
+  const seenIds = new Set();
+  idsRaw.forEach(rawId => {
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!id) {
+      errors.push('subset criterion ids must be non-empty strings.');
+    } else if (seenIds.has(id)) {
+      errors.push(`subset criterion id "${id}" appears more than once (duplicate).`);
+    } else if (!byId.has(id)) {
+      errors.push(`subset criterion id "${id}" is not an acceptance criterion of this specification.`);
+    }
+    seenIds.add(id);
+    ids.push(id);
+  });
+  if (ids.length === 0) {
+    errors.push('subset requires at least one criterion id.');
+  }
+  const uncappedDiffText = typeof opts.uncappedDiffText === 'string' ? opts.uncappedDiffText : '';
+  if (!uncappedDiffText.trim()) {
+    errors.push('subset requires a non-empty uncapped full diff as its carve source; never carve from the capped step-5-judge.diff.txt.');
+  }
+  if (opts.files !== undefined && !Array.isArray(opts.files)) {
+    errors.push('subset files must be an array of file paths when present (omit the option to carve the whole uncapped diff).');
+  }
+  if (errors.length > 0) return fail(errors);
+
+  const wanted = new Set(ids);
+  const subsetAcs = acs.filter(ac => wanted.has(String(ac.id).trim()));
+  const carved = carveSubsetDiff(uncappedDiffText, opts.files);
+  if (carved.missingFiles.length > 0) {
+    return fail([`subset file(s) not present in the uncapped diff: ${carved.missingFiles.join(', ')} (provenance: carve from the uncapped full diff, never the capped judge diff).`]);
+  }
+  // The carve itself can exceed the judge cap (one whole oversized file
+  // section, or many files whose sections sum past the cap): cap it so the
+  // emitted diff artifact, the prompt header/marker, and the merge
+  // provenance flag all describe the same visible window.
+  const cappedSubset = capSubsetDiff(carved.text);
+  const visibleFileSet = new Set();
+  for (const section of parseDiffSections(cappedSubset.text)) {
+    visibleFileSet.add(section.file);
+    visibleFileSet.add(section.aFile);
+  }
+  const visibleFiles = cappedSubset.truncated && visibleFileSet.size > 0
+    ? carved.files.filter(f => visibleFileSet.has(f))
+    : carved.files;
+  const bundle = buildSupplementaryJudgePrompt({
+    slug: opts.slug || 'spec',
+    label,
+    acs: subsetAcs,
+    diff: { text: cappedSubset.text, files: visibleFiles, bytes: cappedSubset.bytes, truncated: cappedSubset.truncated },
+    criticity: opts.criticity,
+    skillsRoot: opts.skillsRoot,
+    ...((opts.fenceRoot || opts.cloneRoot || opts.sandboxRoot) ? { fenceRoot: opts.fenceRoot, cloneRoot: opts.cloneRoot, sandboxRoot: opts.sandboxRoot, sourceRoot: opts.sourceRoot } : {})
+  });
+  const names = subsetArtifactNames(label);
+  return {
+    valid: true,
+    errors: [],
+    data: {
+      label,
+      acIds: subsetAcs.map(ac => String(ac.id).trim()),
+      criteriaText: bundle.criteriaText,
+      diffText: cappedSubset.text,
+      diffFiles: visibleFiles,
+      diffBytes: cappedSubset.bytes,
+      diffTruncated: cappedSubset.truncated,
+      prompt: bundle.prompt,
+      ...names
+    }
+  };
+}
+
+/**
+ * Slices a full-coverage verdict to the listed criterion ids (Spec 00119
+ * round 3): the primary Step 5 verdict covers every criterion, so before it
+ * can be merged beside supplementary subset parts the entries those parts
+ * supplied must be dropped from it. Slicing only removes entries, in source
+ * order; it never edits a verdict value, evidence, or any other field, and
+ * the deep-cloned remainder (notes, qualitativeFindings, score) carries
+ * through the merge unchanged. Unknown, duplicate, or absent ids, duplicate
+ * ids inside the source verdict, and malformed shapes fail closed with
+ * `data: null`.
+ */
+function sliceVerdictToIds(verdict, criterionIds) {
+  const fail = (errors) => ({ valid: false, errors, data: null });
+  if (!verdict || typeof verdict !== 'object' || Array.isArray(verdict)) {
+    return fail(['sliceVerdictToIds requires a verdict object with a verdicts array.']);
+  }
+  if (!Array.isArray(verdict.verdicts) || verdict.verdicts.length === 0) {
+    return fail(['sliceVerdictToIds requires a verdict with a non-empty verdicts array.']);
+  }
+  const errors = [];
+  const sourceIds = new Set();
+  verdict.verdicts.forEach((entry, index) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      errors.push(`verdicts[${index}] must be an object.`);
+      return;
+    }
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    if (!id) {
+      errors.push(`verdicts[${index}].id must be a non-empty acceptance criterion id.`);
+    } else if (sourceIds.has(id)) {
+      errors.push(`verdicts[${index}] (${id}) judges ${id} more than once (duplicate) in the source verdict.`);
+    }
+    sourceIds.add(id);
+  });
+  const wanted = new Set();
+  const ids = Array.isArray(criterionIds) ? criterionIds : [];
+  if (ids.length === 0) {
+    errors.push('sliceVerdictToIds requires at least one criterion id to keep.');
+  }
+  ids.forEach(rawId => {
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!id) {
+      errors.push('slice criterion ids must be non-empty strings.');
+    } else if (wanted.has(id)) {
+      errors.push(`slice criterion id "${id}" appears more than once (duplicate).`);
+    } else if (!sourceIds.has(id)) {
+      errors.push(`slice criterion id "${id}" is not present in the source verdict.`);
+    }
+    wanted.add(id);
+  });
+  if (errors.length > 0) return fail(errors);
+  const data = JSON.parse(JSON.stringify(verdict));
+  data.verdicts = data.verdicts.filter(entry => wanted.has(String(entry.id).trim()));
+  return { valid: true, errors: [], data };
 }
 
 /**
@@ -477,13 +941,386 @@ function validateVerdict(raw, options) {
 }
 
 /**
+ * Mechanically merges disjoint split-judge subset verdicts into one verdict
+ * for `score submit` (Spec 00119): each criterion judged exactly once by a
+ * fresh judge, score derived from the merged verdicts, split recorded in
+ * `notes`. Derived score through production code only; overlaps, missing or
+ * unknown criteria, and malformed entries fail closed with `data: null`.
+ * Legacy parts carrying only `verdicts` (no score, no notes) merge the same way.
+ *
+ * Carry-through semantics for every other Step 5 contract field, pinned
+ * deterministically (CR-001): part `score` values are ignored and the score
+ * is derived from the merged verdicts; non-empty `notes` are trimmed and
+ * joined in part order after the split marker; per-criterion `evidence` is
+ * trimmed and the merged verdicts are emitted in criterion order.
+ * `qualitativeFindings` merge per dimension over the union of dimension
+ * names (trimmed) from all parts, in part order: differing non-empty string
+ * assessments for one dimension join with ` | `, exact duplicates collapse
+ * to one, empty-string/null/missing dimensions contribute nothing, unknown
+ * dimensions are preserved, and no non-empty findings anywhere yields
+ * `qualitativeFindings: null`. A non-string dimension value or an empty
+ * dimension name is malformed and fails closed. Unknown top-level part and
+ * verdict-entry fields are dropped (the merged verdict is rebuilt from the
+ * contract fields only).
+ *
+ * Coverage-by-provenance guard (Spec 00119 round 2, optional
+ * `options.visibleDiffs`): when the host supplies the exact diff text each
+ * part judge saw (one entry per part, a string or `{ text, truncated?,
+ * criterionIds? }`), a part verdict only counts for a criterion it was
+ * supplied (`criterionIds`, when present, must match the part verdict ids
+ * exactly), and a `verified` verdict whose evidence cites no file visible
+ * in that part diff (or cites no file at all when that diff is truncated
+ * or empty, or cites a line outside the visible hunks of a truncated diff)
+ * fails closed. Visible hunks are the new-side lines actually present in
+ * that part's diff text, so a line inside a partially shown hunk header's
+ * declared range but past the truncation cut (or in a file whose hunks are
+ * not shown at all) is beyond truncation. A `failed` verdict citing only
+ * hunks beyond truncation in
+ * that visible diff (truncation marker, or a cited file whose section
+ * starts at or beyond DIFF_BYTE_LIMIT in `options.uncappedDiffText`)
+ * likewise fails closed instead of silently counting an invisibility
+ * failure. A `failed` verdict with no file citation, or citing a file
+ * absent from a non-truncated subset diff, still counts (fail-closed
+ * direction). Without `visibleDiffs` the legacy id-only merge is unchanged.
+ */
+
+function citedPathsFromEvidence(evidence) {
+  const cited = [];
+  const seen = new Set();
+  const tokens = String(evidence || '').split(/[\s"'`[\](){},;]+/).filter(Boolean);
+  for (let token of tokens) {
+    token = token.replace(/^[([{]+/, '').replace(/[.:;]+$/, '');
+    if (!token || token.startsWith('http://') || token.startsWith('https://')) continue;
+    let line = null;
+    const lineMatch = /^(.+?):(\d+)(?::\d+)?$/.exec(token);
+    let rawPath = token;
+    if (lineMatch) {
+      rawPath = lineMatch[1];
+      line = Number(lineMatch[2]);
+    }
+    const p = normalizeDiffPath(rawPath).replace(/^\/+/, '');
+    const pathlike = p.includes('/') || /\.[A-Za-z0-9]{1,10}$/.test(p);
+    if (!p || !pathlike) continue;
+    const key = `${p}:${line === null ? '' : line}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cited.push({ path: p, line });
+  }
+  return cited;
+}
+
+function visibleLineRanges(diffText) {
+  const ranges = new Map();
+  let currentFiles = [];
+  let hunk = null;
+  const flushHunk = () => {
+    if (!hunk) return;
+    // A capped diff can cut a hunk body short: the visible range ends at
+    // the last new-side line actually present in the text, never past the
+    // truncation cut inside the header's declared count.
+    const presentEnd = hunk.present > 0 ? hunk.start + hunk.present - 1 : hunk.start - 1;
+    const end = Math.min(hunk.declaredEnd, presentEnd);
+    for (const currentFile of hunk.files) {
+      if (!ranges.has(currentFile)) ranges.set(currentFile, []);
+      ranges.get(currentFile).push({ start: hunk.start, end });
+    }
+    hunk = null;
+  };
+  for (const line of String(diffText || '').split('\n')) {
+    const header = /^diff --git a\/(.*) b\/(.*)$/.exec(line.trimEnd());
+    if (header) {
+      flushHunk();
+      currentFiles = [normalizeDiffPath(header[1]), normalizeDiffPath(header[2])];
+      continue;
+    }
+    const headerMatch = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (headerMatch && currentFiles.length > 0) {
+      flushHunk();
+      const start = Number(headerMatch[1]);
+      const count = headerMatch[2] === undefined ? 1 : Number(headerMatch[2]);
+      hunk = {
+        files: currentFiles,
+        start,
+        declaredEnd: count === 0 ? start - 1 : start + count - 1,
+        present: 0
+      };
+      continue;
+    }
+    if (hunk && (line.startsWith('+') || line.startsWith(' '))) hunk.present += 1;
+  }
+  flushHunk();
+  return ranges;
+}
+
+function normalizeVisibleDiffs(visibleDiffs, parts, knownIds) {
+  const errors = [];
+  if (!Array.isArray(visibleDiffs) || visibleDiffs.length !== parts.length) {
+    return {
+      errors: [`options.visibleDiffs must be an array with exactly one entry per part (${parts.length} part(s) supplied).`],
+      provenance: null
+    };
+  }
+  const provenance = visibleDiffs.map((entry, index) => {
+    const label = `options.visibleDiffs[${index}]`;
+    let text = null;
+    let truncatedFlag = undefined;
+    let criterionIds = null;
+    if (typeof entry === 'string') {
+      text = entry;
+    } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      if (typeof entry.text === 'string') text = entry.text;
+      else if (typeof entry.diffText === 'string') text = entry.diffText;
+      else errors.push(`${label} must carry the diff text that part saw as a string (.text or the entry itself).`);
+      if (entry.truncated !== undefined && typeof entry.truncated !== 'boolean') {
+        errors.push(`${label}.truncated must be a boolean when present.`);
+      } else {
+        truncatedFlag = entry.truncated;
+      }
+      if (entry.criterionIds !== undefined) {
+        if (!Array.isArray(entry.criterionIds) || entry.criterionIds.length === 0) {
+          errors.push(`${label}.criterionIds must be a non-empty array of criterion ids when present.`);
+        } else {
+          criterionIds = [];
+          const seen = new Set();
+          entry.criterionIds.forEach(rawId => {
+            const id = typeof rawId === 'string' ? rawId.trim() : '';
+            if (!id) errors.push(`${label}.criterionIds must contain only non-empty string ids.`);
+            else if (seen.has(id)) errors.push(`${label}.criterionIds contains "${id}" more than once (duplicate).`);
+            else if (!knownIds.has(id)) errors.push(`${label}.criterionIds contains unknown criterion "${id}".`);
+            seen.add(id);
+            criterionIds.push(id);
+          });
+        }
+      }
+    } else {
+      errors.push(`${label} must be a diff string or an object carrying the diff text that part saw.`);
+    }
+    const safeText = typeof text === 'string' ? text : '';
+    const markerTruncated = /\[diff truncated at \d+ bytes\]/.test(safeText);
+    return {
+      text: safeText,
+      truncated: Boolean(truncatedFlag) || markerTruncated,
+      criterionIds,
+      files: new Set(diffFilesInText(safeText).map(f => normalizeDiffPath(f).replace(/^\/+/, ''))),
+      lineRanges: visibleLineRanges(safeText)
+    };
+  });
+  return { errors, provenance: errors.length > 0 ? null : provenance };
+}
+function mergeSplitVerdicts(parts, options) {
+  const fail = (errors) => ({ valid: false, errors, data: null });
+  const acs = options && options.acs;
+  if (!Array.isArray(acs) || acs.length === 0) {
+    return fail(['mergeSplitVerdicts requires options.acs: a non-empty array of acceptance criteria.']);
+  }
+  const acIds = [];
+  const knownIds = new Set();
+  for (const ac of acs) {
+    const id = ac && typeof ac.id === 'string' ? ac.id.trim() : '';
+    if (!id) {
+      return fail(['mergeSplitVerdicts requires every criterion in options.acs to carry a non-empty string id.']);
+    }
+    if (knownIds.has(id)) {
+      return fail([`mergeSplitVerdicts requires unique criteria in options.acs: "${id}" appears more than once (duplicate).`]);
+    }
+    knownIds.add(id);
+    acIds.push(id);
+  }
+  if (!Array.isArray(parts) || parts.length === 0) {
+    return fail(['mergeSplitVerdicts requires parts: a non-empty array of subset verdicts, each with a non-empty verdicts array.']);
+  }
+
+  let provenance = null;
+  let uncappedSections = [];
+  if (options.visibleDiffs !== undefined) {
+    const normalized = normalizeVisibleDiffs(options.visibleDiffs, parts, knownIds);
+    if (normalized.errors.length > 0) return fail(normalized.errors);
+    provenance = normalized.provenance;
+    if (options.uncappedDiffText !== undefined && typeof options.uncappedDiffText !== 'string') {
+      return fail(['options.uncappedDiffText must be a string (the full uncapped diff) when present.']);
+    }
+    if (typeof options.uncappedDiffText === 'string') {
+      uncappedSections = parseDiffSections(options.uncappedDiffText);
+    }
+  } else if (options.uncappedDiffText !== undefined && typeof options.uncappedDiffText !== 'string') {
+    return fail(['options.uncappedDiffText must be a string (the full uncapped diff) when present.']);
+  }
+  const byteOffsetInUncapped = (file) => {
+    const section = uncappedSections.find(s => s.file === file || s.aFile === file);
+    if (!section) return null;
+    return Buffer.byteLength(options.uncappedDiffText.slice(0, section.index), 'utf8');
+  };
+
+  const errors = [];
+  const byId = new Map();
+  const partNotes = [];
+  const partFindings = [];
+  parts.forEach((part, partIndex) => {
+    const label = `parts[${partIndex}]`;
+    if (!part || typeof part !== 'object' || Array.isArray(part)) {
+      errors.push(`${label} must be an object with a verdicts array.`);
+      return;
+    }
+    if (part.notes !== undefined && part.notes !== null && typeof part.notes !== 'string') {
+      errors.push(`${label}.notes must be a string when present.`);
+    }
+    if (part.qualitativeFindings !== undefined && part.qualitativeFindings !== null
+      && (typeof part.qualitativeFindings !== 'object' || Array.isArray(part.qualitativeFindings))) {
+      errors.push(`${label}.qualitativeFindings must be an object when present.`);
+    } else if (part.qualitativeFindings && typeof part.qualitativeFindings === 'object') {
+      for (const [dimension, value] of Object.entries(part.qualitativeFindings)) {
+        if (!dimension.trim()) {
+          errors.push(`${label}.qualitativeFindings dimension names must be non-empty.`);
+        } else if (value !== undefined && value !== null && typeof value !== 'string') {
+          errors.push(`${label}.qualitativeFindings.${dimension.trim()} must be a string when present.`);
+        }
+      }
+    }
+    if (!Array.isArray(part.verdicts) || part.verdicts.length === 0) {
+      errors.push(`${label}.verdicts must be a non-empty array of verdict entries.`);
+      return;
+    }
+    const partProvenance = provenance ? provenance[partIndex] : null;
+    if (partProvenance && partProvenance.criterionIds) {
+      const partIds = part.verdicts
+        .map(entry => (entry && typeof entry === 'object' && typeof entry.id === 'string') ? entry.id.trim() : '')
+        .filter(Boolean);
+      const partIdSet = new Set(partIds);
+      const suppliedSet = new Set(partProvenance.criterionIds);
+      for (const suppliedId of partProvenance.criterionIds) {
+        if (!partIdSet.has(suppliedId)) {
+          errors.push(`${label} (provenance criterionIds) was supplied ${suppliedId} but carries no verdict for ${suppliedId}: coverage must come from the part that was supplied the criterion.`);
+        }
+      }
+      for (const judgedId of partIdSet) {
+        if (!suppliedSet.has(judgedId)) {
+          errors.push(`${label} (${judgedId}) judges ${judgedId} outside the criteria supplied to that part (provenance criterionIds): a part verdict only counts for a criterion its judge was supplied.`);
+        }
+      }
+    }
+    if (typeof part.notes === 'string' && part.notes.trim()) partNotes.push(part.notes.trim());
+    if (part.qualitativeFindings && typeof part.qualitativeFindings === 'object' && !Array.isArray(part.qualitativeFindings)) {
+      partFindings.push(part.qualitativeFindings);
+    }
+    part.verdicts.forEach((entry, entryIndex) => {
+      const entryLabel = `${label}.verdicts[${entryIndex}]`;
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        errors.push(`${entryLabel} must be an object.`);
+        return;
+      }
+      const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+      if (!id) {
+        errors.push(`${entryLabel}.id must be a non-empty acceptance criterion id.`);
+        return;
+      }
+      const named = `${entryLabel} (${id})`;
+      if (!knownIds.has(id)) {
+        errors.push(`${named}.id "${id}" is not an acceptance criterion of this specification.`);
+      } else if (byId.has(id)) {
+        errors.push(`${named} judges ${id} more than once (duplicate): each criterion must be judged exactly once across the split subsets.`);
+      } else {
+        byId.set(id, entry);
+      }
+      const verdict = typeof entry.verdict === 'string' ? entry.verdict.trim().toLowerCase() : '';
+      if (!VERDICT_VALUES.includes(verdict)) {
+        errors.push(`${named}.verdict must be one of: ${VERDICT_VALUES.join(', ')} (received: ${JSON.stringify(entry.verdict)}).`);
+      }
+      const evidence = typeof entry.evidence === 'string' ? entry.evidence.trim() : '';
+      if (!evidence) {
+        errors.push(`${named}.evidence must be a non-empty string citing the diff or the missing behaviour.`);
+      }
+      if (partProvenance && evidence && VERDICT_VALUES.includes(verdict)) {
+        const cited = citedPathsFromEvidence(evidence);
+        const matchVisibleFile = (p) => {
+          if (partProvenance.files.has(p)) return p;
+          for (const f of partProvenance.files) {
+            if (p.endsWith(`/${f}`) || f.endsWith(`/${p}`)) return f;
+          }
+          return null;
+        };
+        const invisibleCited = cited.filter(c => !matchVisibleFile(c.path));
+        let lineOutsideTruncated = false;
+        if (partProvenance.truncated) {
+          for (const c of cited) {
+            if (c.line === null) continue;
+            const visibleFile = matchVisibleFile(c.path);
+            if (!visibleFile) continue;
+            const ranges = partProvenance.lineRanges.get(visibleFile);
+            if (!ranges || ranges.length === 0 || !ranges.some(r => c.line >= r.start && c.line <= r.end)) {
+              lineOutsideTruncated = true;
+            }
+          }
+        }
+        if (verdict === 'verified') {
+          if (partProvenance.files.size === 0) {
+            errors.push(`${named} is verified but its visible diff contains no hunks (provenance: empty visible diff): a verified verdict must cite hunks visible in the diff that part saw.`);
+          } else if (invisibleCited.length > 0) {
+            errors.push(`${named} is verified but its evidence cites ${invisibleCited.map(c => c.path).join(', ')} outside the visible diff that part saw (provenance: beyond truncation or outside the subset diff).`);
+          } else if (cited.length === 0 && partProvenance.truncated) {
+            errors.push(`${named} is verified but its evidence cites no file visible in that part's truncated visible diff (provenance: beyond truncation).`);
+          } else if (lineOutsideTruncated) {
+            errors.push(`${named} is verified but its evidence cites a line outside the visible hunks of that part's truncated visible diff (provenance: beyond truncation).`);
+          }
+        } else if (verdict === 'failed') {
+          const beyondTruncation = invisibleCited.some(c => {
+            const offset = byteOffsetInUncapped(c.path);
+            return partProvenance.truncated || (offset !== null && offset >= DIFF_BYTE_LIMIT);
+          }) || lineOutsideTruncated;
+          if (beyondTruncation) {
+            errors.push(`${named} is failed on hunks beyond truncation in the visible diff that part saw (provenance): the criterion must be judged by a part whose visible diff contains those hunks, not counted from an invisibility failure.`);
+          }
+        }
+      }
+    });
+  });
+  for (const id of acIds) {
+    if (!byId.has(id)) {
+      errors.push(`Missing verdict for acceptance criterion ${id}: ${id} is missing from every split subset.`);
+    }
+  }
+  if (errors.length > 0) return fail(errors);
+
+  const verdicts = acIds.map(id => {
+    const entry = byId.get(id);
+    return {
+      id,
+      verdict: String(entry.verdict).trim().toLowerCase(),
+      evidence: entry.evidence.trim()
+    };
+  });
+  const verifiedCount = verdicts.filter(v => v.verdict === 'verified').length;
+  const score = Math.max(0, Math.min(10, Math.round((verifiedCount / acIds.length) * 10)));
+  const notes = ['split-judge merge: disjoint subset verdicts merged mechanically, each criterion judged exactly once by a fresh judge',
+    ...partNotes].join(' | ');
+  const findingsByDimension = new Map();
+  for (const findings of partFindings) {
+    for (const [rawDimension, rawValue] of Object.entries(findings)) {
+      const dimension = rawDimension.trim();
+      const value = typeof rawValue === 'string' ? rawValue.trim() : '';
+      if (!dimension || !value) continue;
+      if (!findingsByDimension.has(dimension)) findingsByDimension.set(dimension, []);
+      const values = findingsByDimension.get(dimension);
+      if (!values.includes(value)) values.push(value);
+    }
+  }
+  const qualitativeFindings = findingsByDimension.size === 0
+    ? null
+    : Object.fromEntries(Array.from(findingsByDimension.entries(), ([dimension, values]) => [dimension, values.join(' | ')]));
+  return {
+    valid: true,
+    errors: [],
+    data: { score, verdicts, qualitativeFindings, notes }
+  };
+}
+
+/**
  * Applies a validated verdict to produce the Step 5 score report (Spec 027 AC7, AC9).
  * The score is derived from the per-criterion verdicts so it stays deterministic;
  * a divergent judge-reported score is recorded instead of trusted.
  */
 function applyVerdict(verdict, options) {
   const acs = (options && options.acs) || [];
-  const minScore = options && options.minScore !== undefined ? options.minScore : 8;
+  const minScore = options && options.minScore !== undefined ? options.minScore : 9;
   const judgeMeta = (options && options.judge) || {};
 
   const byId = {};
@@ -639,6 +1476,303 @@ function readVerdictFile(verdictFileAbs) {
   return { ok: true, verdict: parsed };
 }
 
+const MERGE_CLI_USAGE = 'Usage: node skills/sdw-run/scripts/score_evaluator.cjs merge --spec <specFile> --parts <a.json>,<b.json> [--parts <c.json>] [--diffs <a.diff.txt>,<b.diff.txt> [--uncapped-diff <uncapped.diff.txt>]] --out <verdictFile>';
+const SUBSET_CLI_USAGE = 'Usage: node skills/sdw-run/scripts/score_evaluator.cjs subset --spec <specFile> --uncapped <uncapped.diff.txt> --label <slug> --ids <AC1,AC2> [--files <f1,f2>] [--criticity <level>] [--skills-root <dir>] --out-dir <dir>';
+const SLICE_CLI_USAGE = 'Usage: node skills/sdw-run/scripts/score_evaluator.cjs slice --in <verdict.json> --ids <AC1,AC2> --out <subset-verdict.json>';
+
+function scanLastFlagValue(args, flag) {
+  let value = null;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === flag && args[i + 1] && !String(args[i + 1]).startsWith('--')) value = args[i + 1];
+  }
+  return value;
+}
+
+function removeStaleFile(file, context) {
+  if (!file) return;
+  try {
+    const stat = fs.statSync(file);
+    if (stat.isDirectory()) {
+      console.error(`${context}: could not remove stale output "${file}": path is a directory (gate submission on the exit code).`);
+      return;
+    }
+    fs.unlinkSync(file);
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      console.error(`${context}: could not remove stale output "${file}": ${err.message} (gate submission on the exit code).`);
+    }
+  }
+}
+
+function parseFlagArgs(args, allowedFlags) {
+  const values = new Map();
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!allowedFlags.includes(arg)) return { error: `Unknown argument "${arg}".` };
+    const value = args[++i];
+    if (!value || String(value).startsWith('--')) return { error: `Missing value for ${arg}.` };
+    if (!values.has(arg)) values.set(arg, []);
+    values.get(arg).push(value);
+  }
+  return { values };
+}
+
+function lastFlag(values, flag) {
+  const list = values.get(flag);
+  return list && list.length > 0 ? list[list.length - 1] : null;
+}
+
+function allFlagValues(values, flag) {
+  const out = [];
+  for (const value of values.get(flag) || []) {
+    out.push(...value.split(',').map(s => s.trim()).filter(Boolean));
+  }
+  return out;
+}
+
+/**
+ * Deterministic subset emitter (Spec 00119 round 2): carves one labelled
+ * subset criteria/diff/prompt artifact set from an uncapped full diff.
+ * Exit codes: 0 written, 1 subset rejected (unknown/duplicate ids, unsafe
+ * label, requested file absent from the uncapped diff), 2 usage or
+ * unreadable input. On any failure after the label/out-dir are known the
+ * stale subset artifacts for that label are removed, including the
+ * judge-written verdict file, so a previous iteration's judged part cannot
+ * survive a rejected re-emit into a later merge. A successful (re-)emit
+ * likewise removes that previous verdict file: the fresh artifacts start a
+ * new judging round, and only a verdict written for them may merge.
+ */
+function subsetCliMain(argv) {
+  const args = Array.isArray(argv) ? argv : [];
+  const knownLabel = scanLastFlagValue(args, '--label');
+  const knownOutDir = scanLastFlagValue(args, '--out-dir');
+  const knownInputs = [scanLastFlagValue(args, '--spec'), scanLastFlagValue(args, '--uncapped')]
+    .filter(Boolean)
+    .map(p => path.resolve(p));
+  const removeStaleArtifacts = () => {
+    if (!knownLabel || !knownOutDir || !SUBSET_LABEL_PATTERN.test(knownLabel)) return;
+    const names = subsetArtifactNames(knownLabel);
+    // The verdict file is judge-written, not emitter-written, but it is a
+    // stale artifact of this label exactly like the other three: the merge
+    // has no freshness anchor for part verdicts, so a rejected re-emit must
+    // not leave a previous iteration's verdict behind to be merged.
+    for (const name of [names.criteriaFileName, names.diffFileName, names.promptFileName, names.verdictFileName]) {
+      const artifactPath = path.join(knownOutDir, name);
+      // An artifact path that is also an input (host pointed --uncapped or
+      // --spec at a previously emitted artifact) is never deleted before
+      // the invocation has consumed it; the exit code still gates reuse.
+      if (knownInputs.includes(path.resolve(artifactPath))) continue;
+      removeStaleFile(artifactPath, 'subset');
+    }
+  };
+  const removeStaleVerdict = () => {
+    if (!knownLabel || !knownOutDir || !SUBSET_LABEL_PATTERN.test(knownLabel)) return;
+    const names = subsetArtifactNames(knownLabel);
+    const verdictPath = path.join(knownOutDir, names.verdictFileName);
+    if (knownInputs.includes(path.resolve(verdictPath))) return;
+    removeStaleFile(verdictPath, 'subset');
+  };
+  const failWith = (code, message) => {
+    if (message) console.error(message);
+    removeStaleArtifacts();
+    return code;
+  };
+  const parsed = parseFlagArgs(args.slice(1), ['--spec', '--uncapped', '--label', '--ids', '--files', '--criticity', '--skills-root', '--out-dir']);
+  if (parsed.error) return failWith(2, `${parsed.error} ${SUBSET_CLI_USAGE}`);
+  const values = parsed.values;
+  const specFile = lastFlag(values, '--spec');
+  const uncappedFile = lastFlag(values, '--uncapped');
+  const label = lastFlag(values, '--label');
+  const outDir = lastFlag(values, '--out-dir');
+  if (!specFile || !uncappedFile || !label || !outDir || !lastFlag(values, '--ids')) {
+    return failWith(2, SUBSET_CLI_USAGE);
+  }
+  const criticity = lastFlag(values, '--criticity');
+  if (criticity !== null && !CRITICITY_LEVELS.includes(criticity)) {
+    return failWith(2, `subset: unknown criticity "${criticity}". ${SUBSET_CLI_USAGE}`);
+  }
+  let specText;
+  let uncappedDiffText;
+  try {
+    specText = fs.readFileSync(specFile, 'utf8');
+    uncappedDiffText = fs.readFileSync(uncappedFile, 'utf8');
+  } catch (err) {
+    return failWith(2, `subset: ${err.message}`);
+  }
+  const slugMatch = /^slug:\s*"?([^"\n]+)"?\s*$/m.exec(specText);
+  const built = buildSplitSubsetArtifacts({
+    slug: slugMatch ? slugMatch[1].trim() : 'spec',
+    label,
+    acs: parseAcceptanceCriteria(specText),
+    criterionIds: allFlagValues(values, '--ids'),
+    uncappedDiffText,
+    files: allFlagValues(values, '--files'),
+    criticity: criticity || undefined,
+    skillsRoot: lastFlag(values, '--skills-root') || undefined
+  });
+  if (!built.valid) return failWith(1, built.errors.join('\n'));
+  try {
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(path.join(outDir, built.data.criteriaFileName), built.data.criteriaText, 'utf8');
+    fs.writeFileSync(path.join(outDir, built.data.diffFileName), built.data.diffText, 'utf8');
+    fs.writeFileSync(path.join(outDir, built.data.promptFileName), built.data.prompt, 'utf8');
+  } catch (err) {
+    return failWith(2, `subset: ${err.message}`);
+  }
+  // The emitter writes no verdict, so a previous round's verdict for this
+  // label would otherwise survive beside the fresh artifacts and could be
+  // merged as if the fresh judge had written it.
+  removeStaleVerdict();
+  console.log(`Wrote split-judge subset ${label} (${built.data.acIds.join(', ')}) to ${outDir}: ${built.data.criteriaFileName}, ${built.data.diffFileName}, ${built.data.promptFileName}.`);
+  return 0;
+}
+
+/**
+ * Deterministic host anchor for slicing a full-coverage verdict to a
+ * disjoint subset (Spec 00119 round 3): reads one verdict JSON, drops every
+ * entry whose criterion id is not listed in `--ids`, and writes the sliced
+ * verdict for the merge CLI. Verdict values and evidence are never edited.
+ * Exit codes: 0 written, 1 slice rejected (unknown/duplicate/absent ids or
+ * a malformed verdict shape), 2 usage, unreadable input, or malformed JSON.
+ * On any failure a pre-existing `--out` file is removed (unless it aliases
+ * the `--in` input and the input has not been read yet), so a stale sliced
+ * verdict never survives a rejected re-slice.
+ */
+function sliceCliMain(argv) {
+  const args = Array.isArray(argv) ? argv : [];
+  const knownOut = scanLastFlagValue(args, '--out');
+  const knownIn = scanLastFlagValue(args, '--in');
+  let inputsRead = false;
+  const removeKnownOut = () => {
+    if (!knownOut) return;
+    if (!inputsRead && knownIn && path.resolve(knownOut) === path.resolve(knownIn)) return;
+    removeStaleFile(knownOut, 'slice');
+  };
+  const failWith = (code, message) => {
+    if (message) console.error(message);
+    removeKnownOut();
+    return code;
+  };
+  const parsed = parseFlagArgs(args.slice(1), ['--in', '--ids', '--out']);
+  if (parsed.error) return failWith(2, `${parsed.error} ${SLICE_CLI_USAGE}`);
+  const values = parsed.values;
+  const inFile = lastFlag(values, '--in');
+  const outFile = lastFlag(values, '--out');
+  const ids = allFlagValues(values, '--ids');
+  if (!inFile || !outFile || ids.length === 0) {
+    return failWith(2, SLICE_CLI_USAGE);
+  }
+  let verdict;
+  try {
+    verdict = JSON.parse(fs.readFileSync(inFile, 'utf8'));
+  } catch (err) {
+    return failWith(2, `slice: ${err.message}`);
+  }
+  inputsRead = true;
+  const sliced = sliceVerdictToIds(verdict, ids);
+  if (!sliced.valid) {
+    return failWith(1, sliced.errors.join('\n'));
+  }
+  try {
+    fs.writeFileSync(outFile, JSON.stringify(sliced.data, null, 2) + '\n');
+  } catch (err) {
+    return failWith(2, `slice: ${err.message}`);
+  }
+  console.log(`Sliced verdict to ${sliced.data.verdicts.map(v => String(v.id).trim()).join(', ')} in ${outFile}.`);
+  return 0;
+}
+
+/**
+ * Deterministic host anchor for merging split-judge subset verdicts
+ * (CR-003, round 2 provenance): reads the spec criteria and every subset
+ * verdict JSON file, merges mechanically, and writes the merged verdict
+ * for `score submit`. `--diffs` (one diff file per part, in `--parts`
+ * order) plus an optional `--uncapped-diff` source enable the
+ * coverage-by-provenance guard in mergeSplitVerdicts.
+ * Exit codes: 0 merged and written, 1 merge rejected (errors on stderr),
+ * 2 usage / unreadable input / malformed JSON. On any failure the
+ * pre-existing `--out` file (when known) is removed, so a stale merged
+ * verdict never survives a rejected or malformed re-merge; hosts must
+ * still gate submission on the exit code.
+ */
+function mergeCliMain(argv) {
+  const args = Array.isArray(argv) ? argv : [];
+  const knownOut = scanLastFlagValue(args, '--out');
+  let inputsRead = false;
+  const scannedInputs = [];
+  for (const flag of ['--spec', '--parts', '--diffs', '--uncapped-diff']) {
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === flag && args[i + 1] && !String(args[i + 1]).startsWith('--')) {
+        scannedInputs.push(...String(args[i + 1]).split(',').map(s => path.resolve(s.trim())).filter(Boolean));
+      }
+    }
+  }
+  const removeKnownOut = () => {
+    if (!knownOut) return;
+    // Before the inputs have been read, an --out path that aliases an
+    // input path cannot be told apart from that input: preserve it.
+    // Once inputs are in memory a failure removes it like any stale
+    // output (a successful merge would have overwritten it anyway).
+    if (!inputsRead && scannedInputs.includes(path.resolve(knownOut))) return;
+    removeStaleFile(knownOut, 'merge');
+  };
+  const failWith = (code, message) => {
+    if (message) console.error(message);
+    removeKnownOut();
+    return code;
+  };
+  if (args[0] === 'subset') return subsetCliMain(args);
+  if (args[0] === 'slice') return sliceCliMain(args);
+  if (args[0] !== 'merge') {
+    return failWith(2, `${MERGE_CLI_USAGE}\n${SUBSET_CLI_USAGE}\n${SLICE_CLI_USAGE}`);
+  }
+  const parsed = parseFlagArgs(args.slice(1), ['--spec', '--parts', '--out', '--diffs', '--uncapped-diff']);
+  if (parsed.error) return failWith(2, `${parsed.error} ${MERGE_CLI_USAGE}`);
+  const values = parsed.values;
+  const specFile = lastFlag(values, '--spec');
+  const outFile = lastFlag(values, '--out');
+  const partFiles = allFlagValues(values, '--parts');
+  const diffFiles = allFlagValues(values, '--diffs');
+  const uncappedDiffFile = lastFlag(values, '--uncapped-diff');
+  if (!specFile || !outFile || partFiles.length === 0) {
+    return failWith(2, MERGE_CLI_USAGE);
+  }
+  if (diffFiles.length > 0 && diffFiles.length !== partFiles.length) {
+    return failWith(2, `merge: --diffs must supply exactly one diff file per part (${partFiles.length} part(s), ${diffFiles.length} diff(s) supplied). ${MERGE_CLI_USAGE}`);
+  }
+  if (uncappedDiffFile && diffFiles.length === 0) {
+    return failWith(2, `merge: --uncapped-diff requires --diffs so each part carries its visible diff provenance. ${MERGE_CLI_USAGE}`);
+  }
+  let acs;
+  let parts;
+  let visibleDiffs;
+  let uncappedDiffText;
+  try {
+    acs = parseAcceptanceCriteria(fs.readFileSync(specFile, 'utf8'));
+    parts = partFiles.map(f => JSON.parse(fs.readFileSync(f, 'utf8')));
+    if (diffFiles.length > 0) visibleDiffs = diffFiles.map(f => fs.readFileSync(f, 'utf8'));
+    if (uncappedDiffFile) uncappedDiffText = fs.readFileSync(uncappedDiffFile, 'utf8');
+  } catch (err) {
+    return failWith(2, `merge: ${err.message}`);
+  }
+  inputsRead = true;
+  const merged = mergeSplitVerdicts(parts, {
+    acs,
+    ...(visibleDiffs ? { visibleDiffs } : {}),
+    ...(uncappedDiffText !== undefined ? { uncappedDiffText } : {})
+  });
+  if (!merged.valid) {
+    return failWith(1, merged.errors.join('\n'));
+  }
+  try {
+    fs.writeFileSync(outFile, JSON.stringify(merged.data, null, 2) + '\n');
+  } catch (err) {
+    return failWith(2, `merge: ${err.message}`);
+  }
+  console.log(`Merged ${parts.length} subset verdict(s) into ${outFile} (score ${merged.data.score}/10).`);
+  return 0;
+}
+
 module.exports = {
   CRITICITY_LEVELS,
   DEFAULT_CRITICITY,
@@ -650,10 +1784,27 @@ module.exports = {
   resolveJudgePaths,
   buildJudgeEnvelope,
   collectDiff,
+  collectUncappedDiff,
+  collectRawDiff,
+  parseDiffSections,
+  carveSubsetDiff,
   buildJudgePrompt,
+  buildSupplementaryJudgePrompt,
+  buildSplitSubsetArtifacts,
+  subsetArtifactNames,
+  sliceVerdictToIds,
   validateVerdict,
+  mergeSplitVerdicts,
+  mergeCliMain,
+  subsetCliMain,
+  sliceCliMain,
+  cliMain: mergeCliMain,
   applyVerdict,
   runJudgeCommand,
   readVerdictFile,
   parseAcceptanceCriteria
 };
+
+if (require.main === module) {
+  process.exitCode = mergeCliMain(process.argv.slice(2));
+}
