@@ -22,7 +22,6 @@ web/.vite/
 .vite/
 
 # TypeScript cache
-*.tsbuildinfo
 .tsc-cache/
 
 # SQLite / local data (homelab runtime, never commit DBs)
@@ -33,6 +32,9 @@ web/.vite/
 *.sqlite3
 *.sqlite3-shm
 *.sqlite3-wal
+*.db-journal
+*.sqlite-journal
+*.sqlite3-journal
 data/
 .var/
 var/
