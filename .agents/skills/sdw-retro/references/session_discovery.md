@@ -61,7 +61,8 @@ node skills/sdw-retro/scripts/retro.cjs run --run-id <runId> \
 
 ### Facts The Finder Uses
 
-The finder has no product-specific layout. It inspects environment values:
+The finder has no product-specific layout beyond the OpenCode host roots below.
+It inspects environment values:
 
 1. **File-valued variables.** A variable whose value is an existing file with a
    transcript-shaped extension is a direct candidate.
@@ -69,7 +70,16 @@ The finder has no product-specific layout. It inspects environment values:
    `CONVERSATION`, `THREAD`, or `RUN` and whose value is an 8-64 character
    identifier of letters, digits, `_`, or `-` is a session id. When several
    match, the longest value wins.
-3. **Candidate roots.** A variable whose value is an existing directory and
+3. **OpenCode host roots.** When the host is OpenCode (`OPENCODE_RUN`,
+   `OPENCODE_SESSION_ID`, `OPENCODE`, or `AI_AGENT=opencode`), the `opencode`
+   directory under the XDG data and state homes is a candidate root when it
+   exists: `$XDG_DATA_HOME/opencode` and `$XDG_STATE_HOME/opencode`, falling
+   back to `~/.local/share/opencode` and `~/.local/state/opencode` under the
+   home directory (`HOME`, then `USERPROFILE`, then the OS home directory).
+   These roots
+   are searched before every environment-derived root and occupy the first
+   slots of the six-root bound.
+4. **Candidate roots.** A variable whose value is an existing directory and
    whose name contains `HOME`, `DIR`, `ROOT`, `DATA`, `CONFIG`, or `PROFILE` is
    a candidate root. Operating-system trees are skipped: a root inside the
    directory named by `SystemRoot`, `windir`, `ProgramFiles`, or `ProgramData`,

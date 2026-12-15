@@ -52,26 +52,36 @@ A valid specification must contain the following section hierarchy in order:
    - Architectural motivation, rationale, or greenfield statement.
 4. `### Prior Work Sweep` *(Mandatory only when `source` is `github` or `azure-devops`)*
    - Cross-references to existing code, previous PRs, or existing modules.
-5. `## Acceptance Criteria`
+5. `## Acceptance sketch` *(Preparation output for `new` / `import` drafts, before refine authoring)*
+   - Verbatim source checklist items in source order; refine authoring replaces this section with the EARS criteria under `## Acceptance Criteria`.
+6. `## Acceptance Criteria`
    - Enumerable bullets formatted strictly as `- AC<number>: <EARS pattern>`.
    - Sequential 1-based indexing (`AC1`, `AC2`, ..., `ACn`).
    - Atomic requirements (no composite requirements joining multiple imperatives with 'and'/'or').
-6. `## Invariants & Edge Cases` *(Mandatory in authoring mode for imported specs (`source` is `github` or `azure-devops`) still being authored (`draft`/`awaiting-approval`) whose Description or acceptance criteria signal persisted state, shared files, or cross-skill contracts; compat mode does not hard-fail, local specs are outside this gate, and specs already approved or implemented when the gate landed are frozen authoring history, not retroactively invalidated)*
+7. `## Invariants & Edge Cases` *(Mandatory in authoring mode for imported specs (`source` is `github` or `azure-devops`) still being authored (`draft`/`awaiting-approval`) whose Description or acceptance criteria signal persisted state, shared files, or cross-skill contracts; compat mode does not hard-fail, local specs are outside this gate, and specs already approved or implemented when the gate landed are frozen authoring history, not retroactively invalidated)*
    - Covers producers, consumers, ordering keys, legacy data, and multi-attempt/failure-after-success sequences where applicable.
    - An empty section, a bare `n/a`, or a section naming only some topics fails authoring validation; state `n/a because <reason>` when the section truly does not apply.
    - `sdw-spec import` scaffolds this section with one prompt per topic for every imported spec.
    - Retro candidates may carry optional `invariantsTouched` and `knownConsumers` hints; on `sdw-spec import`, import lifts those retro hints verbatim into this section.
-7. `## Notes`
+8. `## Notes`
    - Implementation constraints, schema details, interface signatures.
-8. `## Out of Scope`
+9. `## Out of Scope`
    - Markdown table (`Feature` | `Reason`) with at least one non-placeholder row.
-9. `## Assumptions & Open Questions`
+10. `## Assumptions & Open Questions`
    - Markdown table (`Assumption` | `Chosen default` | `Rationale` | `Confirmed`) with non-placeholder rationale.
-10. `## Definition of Ready (DoR)`
+11. `## Definition of Ready (DoR)`
    - Markdown table (`Readiness Item` | `Requirement` | `Verification Method`).
-11. `## Validation & Observation Notes`
+12. `## Validation & Observation Notes`
     - `### Telemetry & Observable Signals`
     - `### Negative & Failing Test Scenarios` (at least one failing/error test case).
+
+### Preparation and refine authoring (`new` / `import`)
+
+Preparation (deterministic plumbing in `spec_creator.cjs`) and authoring (LLM work) are separate steps:
+
+- `sdw-spec new` and `sdw-spec import` prepare the specification file and register it as `draft` with validation `FAIL`. Preparation preserves each source checklist item verbatim in the `## Acceptance sketch` section, in source order, and fabricates no acceptance criteria; an item without a checklist gets an empty sketch, never a default criterion.
+- When a host agent executes the `sdw-spec` import or new skill step, it shall dispatch a fresh authoring subagent using the model and effort configured for the `refine` role in `llmConfig`. Point the authoring subagent at `references/spec_standard.md` (this file), the prepared specification file, and the fetched source. The author writes Description, Evidence, Impact, and EARS acceptance criteria in checklist order, replacing the Acceptance sketch, and invents no scope beyond the source.
+- The host then runs `validate_spec.cjs --mode=authoring`. Failures go back to the authoring step for correction; the registry records `PASS` only after authoring validation passes (for example through `sdw-spec sync`). Until refine authoring completes, the verbatim Acceptance sketch is the fallback content and no criterion is fabricated.
 
 ## 4. EARS Syntax Patterns
 

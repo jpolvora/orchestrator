@@ -37,45 +37,33 @@ function slugify(text) {
     .slice(0, 40) || 'spec';
 }
 
-const EARS_PATTERNS = [
-  /^the\s+.+\s+shall\s+.+/i,
-  /^when\s+.+,\s*the\s+.+\s+shall\s+.+/i,
-  /^while\s+.+,\s*the\s+.+\s+shall\s+.+/i,
-  /^where\s+.+,\s*the\s+.+\s+shall\s+.+/i,
-  /^if\s+.+,\s*then\s+the\s+.+\s+shall\s+.+/i,
-];
-
-function toEarsCriterion(text) {
-  const trimmed = text.trim().replace(/^[-*+]\s+/, '').replace(/^AC\d+:\s*/i, '').trim();
-  for (const p of EARS_PATTERNS) {
-    if (p.test(trimmed)) {
-      return trimmed;
+// Spec 00131: preparation preserves each source checklist item verbatim in
+// the Acceptance sketch. Turning checklist text into EARS criteria is
+// authoring work for the configured refine model, never string synthesis:
+// strip only the list marker (bullet, numbered, checkbox, AC-number prefix)
+// a provider or free-text input may carry, and keep the item text itself
+// untouched. This is the single place markers are stripped, so the `new`
+// and import surfaces render the same checklist identically.
+function sketchItems(acceptanceCriteria) {
+  if (!Array.isArray(acceptanceCriteria)) return [];
+  const items = [];
+  for (const entry of acceptanceCriteria) {
+    if (entry === null || entry === undefined) continue;
+    for (const line of String(entry).split('\n')) {
+      const trimmed = line.trim();
+      const hadBullet = /^[-*+]\s+/.test(trimmed);
+      let item = trimmed.replace(/^[-*+]\s+/, '');
+      const hadNumbered = /^\d+[.)]\s+/.test(item);
+      item = item.replace(/^\d+[.)]\s+/, '');
+      // A checkbox marker is list syntax only after a bullet or number
+      // ("- [ ] ..." / "1. [ ] ..."); a bare "[ ] ..." item is source text
+      // and stays verbatim.
+      if (hadBullet || hadNumbered) item = item.replace(/^\[[ xX]\]\s+/, '');
+      item = item.replace(/^AC\d+:\s*/i, '').trim();
+      if (item) items.push(item);
     }
   }
-
-  // Convert "When X, system will Y" or "When X then Y"
-  if (/^when\s+/i.test(trimmed)) {
-    const whenMatch = trimmed.match(/^when\s+([^,]+)(?:,\s*|\s+then\s+)(.+)$/i);
-    if (whenMatch) {
-      const condition = whenMatch[1].trim();
-      let outcome = whenMatch[2].trim().replace(/^the\s+system\s+(?:shall|should|will|must)\s+/i, '');
-      return `When ${condition}, the system shall ${outcome}`;
-    }
-  }
-
-  // Convert "If X then Y"
-  if (/^if\s+/i.test(trimmed)) {
-    const ifMatch = trimmed.match(/^if\s+([^,]+)(?:,\s*|\s+then\s+)(.+)$/i);
-    if (ifMatch) {
-      const condition = ifMatch[1].trim();
-      let outcome = ifMatch[2].trim().replace(/^the\s+system\s+(?:shall|should|will|must)\s+/i, '');
-      return `If ${condition}, then the system shall ${outcome}`;
-    }
-  }
-
-  // Convert imperative: "Create ...", "Validate ...", "Support ..."
-  const cleanedAction = trimmed.charAt(0).toLowerCase() + trimmed.slice(1);
-  return `The system shall ${cleanedAction}`;
+  return items;
 }
 
 // Spec 00105 AC5: retro invariant/consumer hints are optional arrays of
@@ -107,9 +95,7 @@ function synthesizeCanonicalSpec(options) {
     isTracker = false
   } = options;
 
-  const acLines = (acceptanceCriteria.length > 0 ? acceptanceCriteria : [
-    `The system shall implement ${title} in accordance with architectural standards.`
-  ]).map((ac, idx) => `- AC${idx + 1}: ${toEarsCriterion(ac)}`).join('\n');
+  const sketchLines = sketchItems(acceptanceCriteria).map((item) => `- ${item}`);
 
   const priorWorkSweep = isTracker
     ? `\n### Prior Work Sweep\n\nReviewed existing workspace implementations and tracker references prior to specification formulation.\n`
@@ -173,9 +159,10 @@ ${description || `Implementation and lifecycle specification for ${title}.`}
 
 Establish deterministic architectural standards, test criteria, and automated verification boundaries for ${title}.
 ${priorWorkSweep}
-## Acceptance Criteria
+## Acceptance sketch
 
-${acLines}
+${sketchLines.length > 0 ? sketchLines.join('\n') + '\n' : ''}
+## Acceptance Criteria
 ${invariantsSection}
 ## Notes
 
@@ -232,13 +219,12 @@ function createNewSpec(inputText, options = {}) {
   const rawSlug = options.slug || slugify(title);
   const slug = `${prefix}-${rawSlug.replace(/^\d{5}-/, '')}`;
 
-  // Extract raw criteria or bullets if present
+  // Extract raw list items if present. Markers are stripped later, in one
+  // place, by sketchItems (shared with the import surface).
   const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
-  const bullets = lines.filter(l => /^[-*+]\s+/.test(l) || /^AC\d+:\s*/i.test(l));
+  const bullets = lines.filter(l => /^[-*+]\s+/.test(l) || /^\d+[.)]\s+/.test(l) || /^AC\d+:\s*/i.test(l));
 
-  const criteria = bullets.length > 0
-    ? bullets.map(b => b.replace(/^[-*+]\s+/, '').replace(/^AC\d+:\s*/i, ''))
-    : [firstLine];
+  const criteria = bullets.length > 0 ? bullets : [firstLine];
 
   const specType = options.type ? String(options.type).trim().toLowerCase() : DEFAULT_TYPE;
   if (options.type && !SPEC_TYPES.includes(specType)) {
@@ -263,7 +249,9 @@ function createNewSpec(inputText, options = {}) {
 
   fs.writeFileSync(targetFile, specContent, 'utf8');
 
-  // Register in index.specs.md (AC12)
+  // Register in index.specs.md (AC12). Spec 00131: a prepared draft carries
+  // no authored criteria yet, so it registers FAIL; PASS is earned only
+  // after refine authoring passes authoring validation (see spec_sync).
   registerSpec({
     prefix,
     slug,
@@ -272,7 +260,7 @@ function createNewSpec(inputText, options = {}) {
     status: 'pending',
     source: 'local',
     specDate: new Date().toISOString().slice(0, 10),
-    validation: 'PASS'
+    validation: 'FAIL'
   }, options);
 
   return {
@@ -474,9 +462,9 @@ async function importRemoteSpec(options = {}) {
   const cleanTitleSlug = slugify(item.title || `us-${item.id}`);
   const slug = `${prefix}-us-${item.id}-${cleanTitleSlug}`.slice(0, 45).replace(/-+$/, '');
 
-  const acceptanceCriteria = item.acceptanceCriteria && item.acceptanceCriteria.length > 0
-    ? item.acceptanceCriteria
-    : [`The system shall deliver requirements for remote work item #${item.id}: ${item.title}`];
+  // Spec 00131: no checklist on the source means an empty sketch, never a
+  // fabricated default criterion.
+  const acceptanceCriteria = Array.isArray(item.acceptanceCriteria) ? item.acceptanceCriteria : [];
 
   // Spec 00105 AC5: lift retro hints from the retro candidate, the fetched
   // work item, or explicit import options, whichever source carries them.
@@ -509,7 +497,9 @@ async function importRemoteSpec(options = {}) {
   const targetFile = path.join(specsDir, `${slug}.md`);
   fs.writeFileSync(targetFile, specContent, 'utf8');
 
-  // Register in index.specs.md (AC12)
+  // Register in index.specs.md (AC12). Spec 00131: a prepared draft carries
+  // no authored criteria yet, so it registers FAIL; PASS is earned only
+  // after refine authoring passes authoring validation (see spec_sync).
   registerSpec({
     prefix,
     slug,
@@ -517,7 +507,7 @@ async function importRemoteSpec(options = {}) {
     status: 'pending',
     source: item.source,
     specDate: new Date().toISOString().slice(0, 10),
-    validation: 'PASS'
+    validation: 'FAIL'
   }, options);
 
   return {
@@ -533,7 +523,6 @@ async function importRemoteSpec(options = {}) {
 module.exports = {
   getNextPrefix,
   slugify,
-  toEarsCriterion,
   synthesizeCanonicalSpec,
   createNewSpec,
   createSpecRevision,

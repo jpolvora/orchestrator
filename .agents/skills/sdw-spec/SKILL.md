@@ -59,7 +59,8 @@ Order: `draft` -> `awaiting-approval` -> `ready-to-implement` -> `implemented`. 
 2. **Author or Import New Specification**
    Create a new specification with an autoincremented 5-digit prefix (`NNNNN`) from free-text or remote SCM issue. Apply `sdw-rules` for scope enclosure; never infer unprompted features without a user-gate.
    - Run: `node skills/sdw-spec/scripts/sdw_spec.cjs new "<requirements>" [--type bugfix|feature|task]` or `node skills/sdw-spec/scripts/sdw_spec.cjs import --provider <github|azure-devops> --id <id>`
-   - Done when: Canonical `.sdw/specs/NNNNN-{slug}.md` file exists with `status: draft` and a `pending` registry row.
+   - Then dispatch refine authoring: the executing host agent dispatches a fresh authoring subagent using the model/effort configured for the `refine` role in `llmConfig` (or authors directly when the host already runs that model), pointed at [`references/spec_standard.md`](references/spec_standard.md), the prepared file, and the fetched source; the author writes Description/Evidence/Impact/EARS ACs in checklist order inventing no scope, replacing the Acceptance sketch, and validation failures loop back to the author.
+   - Done when: refine authoring completed AND `validate_spec.cjs --mode=authoring` passes AND the registry records `PASS` only then; until then the canonical `.sdw/specs/NNNNN-{slug}.md` file exists with `status: draft`, a `pending` registry row at `FAIL`, and the verbatim Acceptance sketch.
 
 3. **Grill for Cohesion (optional)**
    Interview the maintainer until the frontier is empty: ask in rounds, never ahead of settled prerequisites, and stop when nothing is left unstated. One feature per spec; if the draft spans multiple domains, areas, or groups of modifications, propose a split by feature before asking behaviour questions. Full protocol: [`references/grilling.md`](references/grilling.md).

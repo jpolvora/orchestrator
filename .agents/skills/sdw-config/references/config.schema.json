@@ -504,11 +504,22 @@
           "enum": [
             "auto",
             "antigravity",
+            "dsh",
             "claude-code",
-            "opencode",
+            "cursor-sdk",
             "cursor",
+            "opencode",
+            "muse",
             "generic",
-            "dsh"
+            "agy",
+            "deepseek-harness",
+            "claude",
+            "cursor-sdk-engine",
+            "cursor-cli",
+            "grok",
+            "opencode2",
+            "meta-muse",
+            "unknown"
           ],
           "default": "auto",
           "description": "Active agent harness adapter. Defaults to auto-detection."
