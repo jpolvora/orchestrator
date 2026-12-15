@@ -13,6 +13,72 @@ function normalizePath(p) {
 }
 
 /**
+ * Strips checkout-absolute `<checkoutRoot>/` prefixes from prompt text before
+ * hashing (Spec 00130), so prompt hash pins stay machine-independent.
+ * The checkout root defaults to this script's repository root; a caller may
+ * pass an explicit checkoutRoot (for example a simulated second checkout).
+ * Fenced (sandbox) prompts embed two roots: the clone fence root and the real
+ * source workspace, so callers may pass an array `[cloneRoot, sourceRoot]`.
+ * Bare roots (no trailing slash) are replaced with `<checkoutRoot>` instead of
+ * being dropped, so absolutePaths `--root "<root>"` and fence lines stay
+ * structurally intact.
+ */
+function normalizePromptPaths(text, checkoutRoot) {
+  if (typeof text !== 'string') {
+    throw new Error('normalizePromptPaths: prompt text must be a string');
+  }
+  const requestedRoots = checkoutRoot === undefined ? []
+    : (Array.isArray(checkoutRoot) ? checkoutRoot : [checkoutRoot]);
+  if (requestedRoots.some((r) => typeof r !== 'string' || !r.trim())) {
+    // `null` is a non-string here and is rejected like any other invalid value;
+    // only an omitted (undefined) checkoutRoot falls back to the repo root.
+    throw new Error('normalizePromptPaths: checkoutRoot must be a string when provided');
+  }
+  const roots = new Set();
+  const addRoot = (value) => {
+    const normalized = typeof value === 'string'
+      ? normalizePath(value).replace(/\/+$/, '')
+      : '';
+    if (normalized) roots.add(normalized);
+  };
+  for (const r of requestedRoots) addRoot(r);
+  addRoot(path.resolve(__dirname, '../../..'));
+  // Longest root first so a nested checkout root is consumed before the
+  // shorter root that contains it.
+  const orderedRoots = [...roots].sort((a, b) => b.length - a.length);
+  let normalizedText = text;
+  // `<root>/...` (finish-command script path, absolute skills roots): drop the
+  // root so the parsed remainder is project-relative. Roots are matched in
+  // both separator forms: producers normalize most embeddings to forward
+  // slashes, but a native Windows path.join embedding (for example the
+  // skillsRoot template substitution) keeps backslashes, and those must not
+  // survive normalization either. Other backslashes in prompt text (diff
+  // contents, escapes) are left untouched.
+  for (const root of orderedRoots) {
+    normalizedText = normalizedText.split(`${root}/`).join('');
+    const backslashRoot = root.split('/').join('\\');
+    if (backslashRoot !== root) {
+      normalizedText = normalizedText.split(`${backslashRoot}\\`).join('');
+    }
+  }
+  // Bare `<root>` (absolutePaths `--root "<root>"`, working directory line,
+  // sandbox fence): keep a stable token so the surrounding structure survives.
+  // Replacement is boundary-aware: a longer sibling path that merely starts
+  // with the root (`/srv/repository` for root `/srv/repo`) is not a bare root
+  // and must survive untouched, in both separator forms.
+  for (const root of orderedRoots) {
+    const variants = [...new Set([root, root.split('/').join('\\')])];
+    for (const variant of variants) {
+      const escaped = variant.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      normalizedText = normalizedText.replace(
+        new RegExp(`(^|[^A-Za-z0-9._-])${escaped}(?![A-Za-z0-9._-])`, 'g'),
+        '$1<checkoutRoot>');
+    }
+  }
+  return normalizedText;
+}
+
+/**
  * Renders the dispatch prompt for a DAG task (Spec 028).
  *
  * The prompt is a complete brief: assigned criteria verbatim, the criteria it
@@ -702,6 +768,7 @@ function executeTaskCommand(options) {
 }
 
 module.exports = {
+  normalizePromptPaths,
   renderTaskPrompt,
   collectModifiedPaths,
   captureDispatchBaseline,

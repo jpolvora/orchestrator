@@ -338,12 +338,14 @@ Re-executes an already delivered specification in refinement mode instead of imp
 
 The Harness Adapter Layer (`skills/sdw-run/scripts/harness_adapters.cjs`) abstracts environment-specific subagent dispatch mechanics, model/effort flags, and user confirmation modalities while preserving core SDW agnosticism.
 
-- **Auto-Detection (`adapter: "auto"`):** Evaluates environment markers:
-  - `antigravity`: `ANTIGRAVITY_APP` or `AGY_SESSION_ID`
-  - `dsh`: `DSH_USER_AGENT_SUFFIX` starting with `dsh-profile/` (env-only; no filesystem fallback)
-  - `claude-code`: `CLAUDE_CODE` or `CLAUDE_PROJECT_DIR`
-  - `opencode`: `OPENCODE_API_KEY` or `OPENCODE_RUN`
-  - `cursor`: `CURSOR_PROJECT_DIR`
+- **Auto-Detection (`adapter: "auto"`):** Evaluates environment and filesystem markers from the one adapter registry in `harness_adapters.cjs`. Canonical ids and registered aliases (`agy`, `deepseek-harness`, `claude`, `cursor-sdk-engine`, `cursor-cli`, `grok`, `opencode2`, `meta-muse`, `unknown`) resolve to their canonical adapter. Precedence (most specific first): `antigravity` > `dsh` > `claude-code` > `cursor-sdk` > `cursor` > `opencode` > `muse` > `generic`. Markers:
+  - `antigravity`: `ANTIGRAVITY_*` or `AGY_*` env, or `~/.gemini/antigravity`
+  - `dsh`: `DSH_USER_AGENT_SUFFIX` starting with `dsh-profile/`, `DSH_HOME` set, `$DSH_HOME/profiles`, or `~/.dsh/profiles`
+  - `claude-code`: `CLAUDE_*` env
+  - `cursor-sdk`: `CURSOR_SDK_*` env
+  - `cursor`: `CURSOR_*` (except `CURSOR_SDK_*`) or `GROK_*` env
+  - `opencode`: `OPENCODE_*` env
+  - `muse`: `MUSE_*` env, `$XDG_CONFIG_HOME/muse`, or `~/.config/muse`
   - `generic`: Default fallback when no specific markers match
 - **Dispatch Formatting:** CLI adapters embed the shared prompt instruction text (shell-escaped) and omit model flags for the `current` sentinel:
   - `antigravity`: Emits `agy -p "<promptText>" [--model <model>] [--effort <effort>]` CLI execution command.
@@ -351,12 +353,14 @@ The Harness Adapter Layer (`skills/sdw-run/scripts/harness_adapters.cjs`) abstra
   - `opencode`: Emits `opencode run [-m <model>] [--variant <effort>] "<promptText>"` CLI execution command.
   - `claude-code`: Emits `claude -p "<promptText>" [--model <model>]` CLI execution command.
   - `cursor`: Emits `agent -p --trust --force [--model <model>] "<promptText>"` CLI execution command.
+  - `muse`: Emits `muse exec [--model <model>] [--reasoning-effort <effort>] "<promptText>"` CLI execution command.
+  - `cursor-sdk`: Emits an instruction-mode envelope (no CLI binary exists; same envelope shape as `generic` with `harness: cursor-sdk`).
   - `generic`: Emits generic child process execution instruction.
 - **Model & Effort Precedence:**
   1. Specification frontmatter overrides (`model: ...`, `effort: ...`).
   2. Project configuration defaults (`harness.subagent.defaultModel`, `harness.subagent.defaultEffort`).
   3. Built-in defaults (`model: "flash"`, `effort: "low"`).
-- **Confirmation Modality:** Maps to `ask_question` in Antigravity and interactive `readline` in generic/terminal environments (including `dsh`, `claude-code`, `opencode`, and `cursor`).
+- **Confirmation Modality:** Maps to `ask_question` in Antigravity and interactive `readline` in generic/terminal environments (including `dsh`, `claude-code`, `opencode`, `cursor`, `cursor-sdk`, and `muse`).
 
 
 

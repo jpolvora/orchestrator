@@ -41,6 +41,21 @@ with explicit maintainer order (`implement <spec>`).
 - **`sdw-config`** — workspace: `init`, `check`, `parse`.
 - **`sdw-doctor`** — installation + workspace health: `check`.
 
+**Alias / command route — `sdw` / `sdw-skills`:** In developer prompts in this repo,
+bare `sdw` and `sdw-skills` (also `sdw skills`, `/sdw`, `update sdw-skills`, …) always
+refer to the upstream **sdw-skills** project —
+[`github.com/jpolvora/spec-driven-workflow`](https://github.com/jpolvora/spec-driven-workflow) —
+whose skills are installed locally in `.agents/skills/` with the Skills CLI
+(`npx skills …`, pinned per-skill in `skills-lock.json`). They do **not** mean this
+orchestrator codebase, and they do not override an explicit `sdw-<name>` skill
+invocation (`sdw-spec`, `sdw-run`, …), which keeps the routing above. Route:
+
+| Developer says | Agent action |
+|---|---|
+| `update sdw` / `update sdw-skills` / `update sdw to latest version` / `sdw update` | Check installed state vs `skills-lock.json` (`npx skills list`), then install/update to latest upstream per §8 (`npx skills update -p -y`; `npx skills add jpolvora/spec-driven-workflow -y` if missing/not installed), review `git diff` + refreshed `skills-lock.json`, run `sdw-doctor check` + `sdw-config check`, report before/after |
+| `install sdw` / `install sdw-skills` / `add sdw-skills` | Fresh install per §8 (`npx skills add jpolvora/spec-driven-workflow -y`, or `npx skills install` to restore exactly from `skills-lock.json`), then same verification |
+| `sdw` / `sdw-skills` (status / version / check only) | Report only: `npx skills list`, `skills-lock.json` sources/commits, `sdw-doctor check`; do not update unless asked |
+
 Local installs (`.agents/skills/`) take priority over global (`~/.agents/skills`).
 Verify with `sdw-router scan`. Never hand-edit shipped skill files — raise fixes
 upstream in `jpolvora/spec-driven-workflow` and re-run the update.
@@ -406,17 +421,28 @@ protection plus the `gitflow-guard` CI job, not by convention alone.
 
 ## 8. Updating skills from upstream
 
-Canonical source: `jpolvora/spec-driven-workflow`. Requires Node.js 26 LTS (this project's pin: `package.json` engines + `.nvmrc`; upstream minimum is 22.20+).
+This project uses the **sdw-skills** project (aliases: `sdw`, `sdw-skills`; §2 route
+table). Canonical source: [`github.com/jpolvora/spec-driven-workflow`](https://github.com/jpolvora/spec-driven-workflow)
+(package `spec-driven-workflow`). Skills are installed into `.agents/skills/` with the
+Skills CLI (`npx skills …`) and pinned per skill in `skills-lock.json`
+(`source: jpolvora/spec-driven-workflow`, `sourceType: github`). Requires Node.js
+26 LTS (this project's pin: `package.json` engines + `.nvmrc`; upstream minimum is 22.20+).
 
 ```bash
-npx skills list
-npx skills update -p -y
+# fresh install / reinstall (add), or restore exactly what's locked (install)
+npx skills add jpolvora/spec-driven-workflow -y
+npx skills install            # restore from skills-lock.json (--dry-run = preview only)
+
+# update sdw / sdw-skills to latest (check first, then update)
+npx skills list               # what is installed, from which source
+npx skills update -p -y       # project skills only, non-interactive
 node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check
 node .agents/skills/sdw-config/scripts/sdw_config.cjs check
 ```
 
-Rules: `update` overwrites `.agents/skills/` — review `git diff` after; commit the
-refreshed tree with `skills-lock.json`; never commit `.env` or secrets.
+Rules: `add`/`install`/`update` overwrite `.agents/skills/` — review `git diff` after; commit the
+refreshed tree with `skills-lock.json`; never commit `.env` or secrets. On an update
+route (§2), report the `skills-lock.json` commits before/after.
 
 ## 9. Documentation maintenance (mandatory after every spec run)
 

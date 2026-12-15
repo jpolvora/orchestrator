@@ -1364,7 +1364,7 @@ async function runShipPr(options = {}, customExecutor = null) {
       boardRow('tests', 'skipped', 'dry-run: tests were not executed');
     } else {
       const testCmd = (config.verification && config.verification.testCommand) || 'npm test';
-      log(`[sdw-ship-pr] Running runAllTests (${testCmd})...`);
+      log(`[sdw-ship-pr] Running runAllTests test gate (${testCmd}); expected duration up to ${verificationTimeoutMs}ms (timeout budget).`);
       try {
         executor(testCmd, { timeout: verificationTimeoutMs });
         boardRow('tests', 'pass', `${testCmd} exited 0`);
@@ -1597,6 +1597,58 @@ async function runShipPr(options = {}, customExecutor = null) {
       }
     }
 
+    // Spec 00132: bounded waits emit progress lines so a healthy wait is
+    // distinguishable from a hang. Shared by the convergence poll sleeps,
+    // the confirmation settle, the native check watch heartbeat, and the
+    // merge settle poll. The summary reuses the last check snapshot already
+    // fetched by the caller (no extra provider poll): awaitChecksToStart,
+    // each convergence round, the confirmation snapshot, and each merge
+    // settle poll refresh it from their own status reads.
+    let lastChecksSnapshot = [];
+    const FAILED_CHECK_STATES = new Set(['fail', 'failure', 'failed', 'action_required', 'rejected', 'broken', 'timed_out', 'startup_failure']);
+    const SUPERSEDED_CHECK_STATES = new Set(['cancelled', 'cancel']);
+    const PENDING_CHECK_STATES = new Set(['pending', 'in_progress', 'queued', 'waiting', 'running']);
+    const stateOf = c => String(c.state || '').toLowerCase();
+    const bucketOf = c => String(c.bucket || '').toLowerCase();
+    const isFailedCheck = c => !isSupersededCheck(c) && (FAILED_CHECK_STATES.has(stateOf(c)) || FAILED_CHECK_STATES.has(bucketOf(c)));
+    const isSupersededCheck = c => SUPERSEDED_CHECK_STATES.has(stateOf(c)) || SUPERSEDED_CHECK_STATES.has(bucketOf(c));
+    // Only known terminal pass states classify as passed (spec 00099);
+    // an unknown/non-terminal state stays pending, never passed.
+    const PASSED_CHECK_STATES = new Set(['pass', 'passed', 'success', 'successful', 'succeeded', 'neutral', 'skipped', 'skipping', 'approved', 'notapplicable']);
+    const checkClassOf = c => {
+      if (isFailedCheck(c)) return 'failed';
+      if (isSupersededCheck(c)) return 'superseded';
+      if (PASSED_CHECK_STATES.has(stateOf(c)) || PASSED_CHECK_STATES.has(bucketOf(c))) return 'passed';
+      return 'pending';
+    };
+    const summarizeChecks = (checks) => {
+      if (!Array.isArray(checks) || checks.length === 0) return 'no checks reported yet';
+      let passed = 0;
+      let failed = 0;
+      let pending = 0;
+      for (const check of checks) {
+        const cls = check ? checkClassOf(check) : 'pending';
+        if (cls === 'passed') passed += 1;
+        else if (cls === 'failed') failed += 1;
+        else pending += 1;
+      }
+      return `${checks.length} checks (pass: ${passed}, pending: ${pending}, fail: ${failed})`;
+    };
+    const sleepWithProgress = async (sleepMs, startedAt = Date.now(), cadenceMs = Math.max(1000, Number(options.pollIntervalMs) || 20000), label = 'Waiting for checks') => {
+      if (!(sleepMs > 0)) return;
+      const cadence = Math.max(1, cadenceMs);
+      const logProgress = () => log(`[sdw-ship-pr] ${label}: elapsed ${Date.now() - startedAt}ms; ${summarizeChecks(lastChecksSnapshot)} (poll interval ${cadence}ms).`);
+      // Entry heartbeat: the wait is visible from its start, not only its end.
+      logProgress();
+      let remainingMs = sleepMs;
+      while (remainingMs > 0) {
+        const chunkMs = Math.min(remainingMs, cadence);
+        await new Promise(r => setTimeout(r, chunkMs));
+        remainingMs -= chunkMs;
+        logProgress();
+      }
+    };
+
     // Step 3: Pull Request Creation / Idempotent Reuse
     if (scmProviderName === 'none') {
       log('[sdw-ship-pr] scmProvider is set to "none". Skipping remote pull request creation.');
@@ -1692,6 +1744,11 @@ async function runShipPr(options = {}, customExecutor = null) {
           : Math.max(0, Number(options.pollIntervalMs) || 0);
         // Native SCM wait first: a provider that supports watch blocks until the
         // checks settle, so no shell timer is needed. Otherwise interval polling.
+        // Spec 00132: announce the watch budget before the support probe (itself
+        // a `gh run watch` call) and before any blocking watch.
+        if (pollIntervalMs > 0 && !dryRun && options.nativeWatch !== false && prResult.number) {
+          log(`[sdw-ship-pr] Native check watch budget: if supported, watching until checks settle (refresh every ${Math.max(1, Math.ceil(pollIntervalMs / 1000) || 10)}s); otherwise the bounded poll interval (${pollIntervalMs}ms) applies.`);
+        }
         const nativeWatch = pollIntervalMs > 0
           && !dryRun
           && options.nativeWatch !== false
@@ -1710,6 +1767,9 @@ async function runShipPr(options = {}, customExecutor = null) {
           if (previous && (previous.detected || !record.detected)) return;
           report.reviewConvergence.checksStart = record;
         };
+        // Spec 00132 progress helpers (sleepWithProgress, summarizeChecks,
+        // lastChecksSnapshot) are defined once above Step 3 so the merge
+        // settle poll reuses the same sleep.
         const awaitChecksToStart = async () => {
           if (dryRun || pollIntervalMs <= 0 || checksStartTimeoutMs <= 0 || !prResult.number) return;
           const startedAt = Date.now();
@@ -1719,6 +1779,7 @@ async function runShipPr(options = {}, customExecutor = null) {
             let observed = 0;
             try {
               const snapshot = await provider.checkPrStatus(prResult.number);
+              if (snapshot && Array.isArray(snapshot.checks)) lastChecksSnapshot = snapshot.checks;
               observed = snapshot && Array.isArray(snapshot.checks) ? snapshot.checks.length : 0;
             } catch (e) {
               observed = 0;
@@ -1744,14 +1805,68 @@ async function runShipPr(options = {}, customExecutor = null) {
           if (nativeWatch && prResult.number) {
             try {
               const seconds = Math.max(1, Math.ceil(pollIntervalMs / 1000) || 10);
-              log(`[sdw-ship-pr] Waiting with native check watch (${scmProviderName} PR #${prResult.number}).`);
-              const watchedRaw = await provider.watchPrChecks(prResult.number, { intervalSeconds: seconds });
+              log(`[sdw-ship-pr] Waiting with native check watch (${scmProviderName} PR #${prResult.number}). Expected wait budget: watching until checks settle, refreshed every ${seconds}s.`);
+              // The production executor is execSync, which blocks the event
+              // loop for the whole watch, so a setInterval heartbeat can
+              // never tick during it. Segment the watch instead: each chunk
+              // is bounded to one poll cadence via the provider timeout,
+              // and elapsed+summary progress is logged (with a refreshed
+              // check snapshot) between chunks, where the event loop is
+              // free again. A chunk that only timed out continues; a chunk
+              // that actually completes ends the wait with the semantics
+              // below (success returns, any other outcome falls back).
+              const watchStartedAt = Date.now();
+              const logWatchProgress = () => log(`[sdw-ship-pr] Waiting for checks: elapsed ${Date.now() - watchStartedAt}ms; ${summarizeChecks(lastChecksSnapshot)} (native check watch, PR #${prResult.number}; poll interval ${pollIntervalMs}ms).`);
+              logWatchProgress();
+              const segmentMs = Math.max(1000, pollIntervalMs);
+              const nativeWatchBudgetMs = 600000;
+              const maxSegments = Math.max(1, Math.ceil(nativeWatchBudgetMs / segmentMs));
+              const isTimeoutText = (value) => /timed?\s*out|ETIMEDOUT/i.test(String(value || ''));
+              const isTimeoutEntry = (entry) => Boolean(entry && !entry.ok && isTimeoutText(entry.reason));
+              const isTimeoutError = (err) => Boolean(err && (err.code === 'ETIMEDOUT' || (err.killed && err.signal === 'SIGTERM') || isTimeoutText(err.message) || isTimeoutText(err.code)));
+              const refreshSnapshotAndLog = async () => {
+                try {
+                  const snapshot = await provider.checkPrStatus(prResult.number);
+                  if (snapshot && Array.isArray(snapshot.checks)) lastChecksSnapshot = snapshot.checks;
+                } catch (e) {
+                  // Keep the last snapshot; the progress line still logs.
+                }
+                logWatchProgress();
+              };
               let watched = [];
-              try { watched = JSON.parse(String(watchedRaw || '[]')); } catch (e) { watched = []; }
-              if (Array.isArray(watched) && watched.length > 0 && watched.every(w => w && w.ok)) return;
+              let completed = false;
+              for (let segment = 0; segment < maxSegments; segment++) {
+                let watchedRaw;
+                try {
+                  watchedRaw = await provider.watchPrChecks(prResult.number, { intervalSeconds: seconds, timeoutMs: segmentMs });
+                } catch (segmentErr) {
+                  if (isTimeoutError(segmentErr) && segment + 1 < maxSegments) {
+                    await refreshSnapshotAndLog();
+                    continue;
+                  }
+                  throw segmentErr;
+                }
+                try { watched = JSON.parse(String(watchedRaw || '[]')); } catch (e) { watched = []; }
+                if (Array.isArray(watched) && watched.length > 0 && watched.every(w => w && w.ok)) {
+                  completed = true;
+                  break;
+                }
+                // Segment killed by its timeout (every failure entry is a
+                // timeout): refresh the snapshot, log progress, watch again.
+                const segmentTimedOut = Array.isArray(watched) && watched.length > 0
+                  && watched.some(isTimeoutEntry)
+                  && watched.every(w => (w && w.ok) || isTimeoutEntry(w));
+                if (segmentTimedOut && segment + 1 < maxSegments) {
+                  await refreshSnapshotAndLog();
+                  continue;
+                }
+                break;
+              }
+              if (completed) return;
               // No run was watched successfully (for example every watch
-              // failed instantly): fall through to the poll interval so the
-              // round still waits instead of burning the iteration budget.
+              // failed instantly, or the segmented budget ran out): fall
+              // through to the poll interval so the round still waits
+              // instead of burning the iteration budget.
               warn('[sdw-ship-pr] Native check watch reported no successful run watch; falling back to the poll interval.');
             } catch (watchErr) {
               // The watch can end early (no checks registered yet, runner errors).
@@ -1759,7 +1874,7 @@ async function runShipPr(options = {}, customExecutor = null) {
               warn(`[sdw-ship-pr] Native check watch ended (${watchErr.message}); falling back to the poll interval.`);
             }
           }
-          if (pollIntervalMs > 0) await new Promise(r => setTimeout(r, pollIntervalMs));
+          if (pollIntervalMs > 0) await sleepWithProgress(pollIntervalMs);
         };
         // Confirmation settle (spec 00099, CR-001): a native watch returns
         // immediately for already-finished runs, so waitForNextRound alone
@@ -1773,12 +1888,13 @@ async function runShipPr(options = {}, customExecutor = null) {
           await waitForNextRound();
           const elapsedMs = Date.now() - startedAt;
           if (elapsedMs < settleMs) {
-            await new Promise(r => setTimeout(r, settleMs - elapsedMs));
+            await sleepWithProgress(settleMs - elapsedMs, startedAt);
           }
         };
         const confirmConverged = async () => {
           await waitForConfirmationSettle();
           const confirmedStatus = await provider.checkPrStatus(prResult.number);
+          if (confirmedStatus && Array.isArray(confirmedStatus.checks)) lastChecksSnapshot = confirmedStatus.checks;
           const confirmedThreads = await provider.listReviewThreads(prResult.number);
           report.reviewConvergence.activeThreads = confirmedThreads.activeCount;
           return {
@@ -1812,22 +1928,8 @@ async function runShipPr(options = {}, customExecutor = null) {
         // superseded run (cancelled by a newer push) is recognized as preemption,
         // not failure. A preempted round grants the replacement run a fresh
         // convergence window instead of burning the iteration budget.
-        const FAILED_CHECK_STATES = new Set(['fail', 'failure', 'failed', 'action_required', 'rejected', 'broken', 'timed_out', 'startup_failure']);
-        const SUPERSEDED_CHECK_STATES = new Set(['cancelled', 'cancel']);
-        const PENDING_CHECK_STATES = new Set(['pending', 'in_progress', 'queued', 'waiting', 'running']);
-        const stateOf = c => String(c.state || '').toLowerCase();
-        const bucketOf = c => String(c.bucket || '').toLowerCase();
-        const isFailedCheck = c => !isSupersededCheck(c) && (FAILED_CHECK_STATES.has(stateOf(c)) || FAILED_CHECK_STATES.has(bucketOf(c)));
-        const isSupersededCheck = c => SUPERSEDED_CHECK_STATES.has(stateOf(c)) || SUPERSEDED_CHECK_STATES.has(bucketOf(c));
-        // Only known terminal pass states classify as passed (spec 00099);
-        // an unknown/non-terminal state stays pending, never passed.
-        const PASSED_CHECK_STATES = new Set(['pass', 'passed', 'success', 'successful', 'succeeded', 'neutral', 'skipped', 'skipping', 'approved', 'notapplicable']);
-        const checkClassOf = c => {
-          if (isFailedCheck(c)) return 'failed';
-          if (isSupersededCheck(c)) return 'superseded';
-          if (PASSED_CHECK_STATES.has(stateOf(c)) || PASSED_CHECK_STATES.has(bucketOf(c))) return 'passed';
-          return 'pending';
-        };
+        // Check-state classification (FAILED/PASSED/etc. sets, checkClassOf)
+        // is defined once above Step 3 and shared with summarizeChecks.
         const maxPreemptions = Number.isFinite(Number(options.maxPreemptions ?? config.maxPreemptions))
           ? Math.max(0, Number(options.maxPreemptions ?? config.maxPreemptions))
           : 3;
@@ -1851,6 +1953,7 @@ async function runShipPr(options = {}, customExecutor = null) {
 
           // Check CI and policies
           let status = await provider.checkPrStatus(prResult.number);
+          if (status && Array.isArray(status.checks)) lastChecksSnapshot = status.checks;
           let reviewThreads = await provider.listReviewThreads(prResult.number);
 
           report.reviewConvergence.activeThreads = reviewThreads.activeCount;
@@ -2119,6 +2222,7 @@ async function runShipPr(options = {}, customExecutor = null) {
             // Re-evaluate checks and review threads after the resolution pass. The pre-fix status
             // snapshot is stale once a commit is pushed.
             const updatedStatus = await provider.checkPrStatus(prResult.number);
+            if (updatedStatus && Array.isArray(updatedStatus.checks)) lastChecksSnapshot = updatedStatus.checks;
             const updatedThreads = await provider.listReviewThreads(prResult.number);
             report.reviewConvergence.activeThreads = updatedThreads.activeCount;
             if (updatedStatus.allPassed && updatedThreads.activeCount === 0) {
@@ -2232,12 +2336,13 @@ async function runShipPr(options = {}, customExecutor = null) {
             } catch (statusErr) {
               status = null;
             }
+            if (status && Array.isArray(status.checks)) lastChecksSnapshot = status.checks;
             if (checksTerminal(status)) {
               settled = true;
               break;
             }
             if (Date.now() - settleStartedAt + mergePollIntervalMs > mergeSettleTimeoutMs) break;
-            await new Promise(r => setTimeout(r, mergePollIntervalMs));
+            await sleepWithProgress(mergePollIntervalMs, settleStartedAt, mergePollIntervalMs, 'Waiting for merge checks');
           }
           report.merge.settled = settled;
           if (!settled && !isGitHubProvider) {

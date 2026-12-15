@@ -18,6 +18,25 @@ const configDefaults = require('./config_defaults.cjs');
 const LLM_ROLES = (llmConfigHelper && llmConfigHelper.LLM_ROLES) || ['orch', 'implement', 'test', 'judge', 'reviewer', 'fixer', 'ship', 'retro', 'refine'];
 const VALID_LLM_EFFORTS = (llmConfigHelper && llmConfigHelper.VALID_EFFORTS) || ['low', 'medium', 'high', 'xhigh', 'max', 'default'];
 
+// Spec 00133 AC6: the harness.adapter enum is driven by the one adapter
+// registry in sdw-run (VALID_ADAPTERS: 'auto' sentinel, canonical ids, then
+// aliases, all in registry order). The literal fallback only covers a
+// standalone sdw-config install without its sibling sdw-run skill.
+let harnessAdaptersFromRegistry = null;
+try {
+  const harnessAdapters = require('../../sdw-run/scripts/harness_adapters.cjs');
+  if (harnessAdapters && Array.isArray(harnessAdapters.VALID_ADAPTERS) && harnessAdapters.VALID_ADAPTERS.length > 0) {
+    harnessAdaptersFromRegistry = [...harnessAdapters.VALID_ADAPTERS];
+  }
+} catch (_) {
+  harnessAdaptersFromRegistry = null;
+}
+const HARNESS_ADAPTERS = harnessAdaptersFromRegistry || [
+  'auto',
+  'antigravity', 'dsh', 'claude-code', 'cursor-sdk', 'cursor', 'opencode', 'muse', 'generic',
+  'agy', 'deepseek-harness', 'claude', 'cursor-sdk-engine', 'cursor-cli', 'grok', 'opencode2', 'meta-muse', 'unknown'
+];
+
 function resolveLlmConfig(a, b) {
   if (llmConfigHelper && typeof llmConfigHelper.resolveLlmConfig === 'function') {
     return llmConfigHelper.resolveLlmConfig(a, b);
@@ -903,15 +922,7 @@ const DEFAULT_SCHEMA = {
       "properties": {
         "adapter": {
           "type": "string",
-          "enum": [
-            "auto",
-            "antigravity",
-            "claude-code",
-            "opencode",
-            "cursor",
-            "generic",
-            "dsh"
-          ],
+          "enum": [...HARNESS_ADAPTERS],
           "default": "auto",
           "description": "Active agent harness adapter. Defaults to auto-detection."
         },
@@ -1224,7 +1235,7 @@ function validateConfigSchema(config, projectRoot) {
       errors.push('Property "harness" must be an object.');
     } else {
       if ('adapter' in config.harness) {
-        const allowedAdapters = ['auto', 'antigravity', 'claude-code', 'opencode', 'cursor', 'generic', 'dsh'];
+        const allowedAdapters = HARNESS_ADAPTERS;
         if (typeof config.harness.adapter !== 'string' || !allowedAdapters.includes(config.harness.adapter)) {
           errors.push(`Property "harness.adapter" must be one of: ${allowedAdapters.join(', ')}.`);
         }
