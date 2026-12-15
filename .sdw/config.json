@@ -106,13 +106,13 @@
   "llmConfig": {
     "orch": { "model": "opencode-go/muse-ember-1.1-free", "effort": "high" },
     "refine": { "model": "opencode-go/deepseek-v4.1-flash", "effort": "max" },
-    "implement": { "model": "opencode-go/muse-ember-1.1-free", "effort": "xhigh" },
-    "test": { "model": "opencode-go/mimo-v2.6-flash", "effort": "high" },
+    "implement": { "model": "opencode-go/muse-ember-1.1-free", "effort": "max" },
+    "test": { "model": "opencode-go/deepseek-v4.1-flash", "effort": "high" },
     "fixer": { "model": "opencode-go/deepseek-v4.1-flash", "effort": "high" },
-    "reviewer": { "model": "opencode-go/muse-ember-1.1-free", "effort": "high" },
-    "judge": { "model": "opencode-go/step-5", "effort": "high" },
-    "ship": { "model": "opencode-go/mimo-v2.6-flash", "effort": "default" },
-    "retro": { "model": "opencode-go/hy4-flash", "effort": "default" }
+    "reviewer": { "model": "opencode-go/muse-spark-1.3-contributor", "effort": "high" },
+    "judge": { "model": "opencode-go/deepseek-v4.1-flash", "effort": "high" },
+    "ship": { "model": "opencode-go/deepseek-v4.1-flash", "effort": "default" },
+    "retro": { "model": "opencode-go/deepseek-v4.1-flash", "effort": "default" }
   },
   "availableModels": [
     "opencode-go/beam-contributor",
