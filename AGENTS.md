@@ -118,7 +118,8 @@ starts. See §6.7.
 5. No code without explicit `implement <spec>` order (per `sdw-rules`).
 6. Defect specifications are created with `node .agents/skills/sdw-spec/scripts/sdw_spec.cjs new "<requirements>" --type bugfix`.
 7. Imported tracker issues use `sdw-spec import` and keep their provider coordinates so the delivered PR closes the source issue.
-8. After every delivery, update docs per §9 in the same PR.
+8. **Branch → commit → push → PR → converge → merge — honor the active branching model.** Active model: gitflow (§7; `.sdw/config.json` `branching.strategy`). For every fix/chore/prompt/config/update: branch off the integration branch (`develop`) as `chore/<slug>`/`feature/<slug>`/…, commit + save there, push, PR into `develop`, converge required checks (`test` + `review`) + resolve all review threads, then merge (merge commit only, §7). Never commit/push directly on `develop`/`master` (branch protection rejects it, GH006); work already committed locally on a lane is moved onto a work branch and PR'd instead.
+9. After every delivery, update docs per §9 in the same PR.
 
 ## 5. Repo conventions (v0.0.1)
 
