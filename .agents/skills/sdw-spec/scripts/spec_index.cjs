@@ -59,6 +59,11 @@ function parseSpecFilename(filename) {
   const base = String(filename || '').split('/').pop();
   const m = base.match(SPEC_FILENAME_RE);
   if (!m) return null;
+  // A `NNNNN-<slug>-report.md` delivery companion is not a specification:
+  // excluding the `-report` suffix here keeps every consumer of this parser
+  // (directory scan, group lookup, spec sync) from registering it as a spec
+  // or resolving a prefix key to the companion instead of the specification.
+  if (/-report$/.test(m[3])) return null;
   return {
     prefix: m[1],
     version: m[2] ? parseInt(m[2], 10) : 0,

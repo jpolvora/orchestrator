@@ -678,6 +678,15 @@ function readPromoteSpecAcs(sourceRoot, cloneRoot, slug, config) {
   return [];
 }
 
+function quotePathForCommand(value) {
+  const str = String(value);
+  if (process.platform === 'win32') {
+    if (/["\r\n]/.test(str)) throw new Error(`Unsafe path for command substitution: ${str}`);
+    return `"${str}"`;
+  }
+  return `'${str.replace(/'/g, "'\\''")}'`;
+}
+
 function runPromoteGateCommand(sourceRoot, command) {
   return spawnSync(command, {
     cwd: sourceRoot,
@@ -687,21 +696,93 @@ function runPromoteGateCommand(sourceRoot, command) {
   });
 }
 
+// Spec 00153 AC4 (round-2 fix): loadConfig merges
+// DEFAULT_CONFIG.enableTestingFeatures (false), so a merged
+// enableTestingFeatures:false cannot distinguish an omitted key from an
+// explicit false. Only an explicit false disables testing; an absent key
+// preserves the legacy promote behavior (gates run). The merged config
+// carries config.raw (the raw file content); direct configs fall back to
+// their own key presence.
+function isTestingExplicitlyDisabled(config) {
+  if (!config || typeof config !== 'object') return false;
+  const raw = config.raw;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    if (!Object.prototype.hasOwnProperty.call(raw, 'enableTestingFeatures')) return false;
+    return raw.enableTestingFeatures === false;
+  }
+  if (!Object.prototype.hasOwnProperty.call(config, 'enableTestingFeatures')) return false;
+  return config.enableTestingFeatures === false;
+}
+
 function evaluatePromotedResult(ctx) {
   const { sourceRoot, cloneRoot, runId, slug, config, threshold } = ctx;
   const facts = { gates: {}, score: undefined, judge: null, review: null };
   const verification = (config && config.verification) || {};
   const gateSpecs = [];
   const reqBuild = Boolean((config && config.requiredBuild) || (typeof verification.buildCommand === 'string' && verification.buildCommand.trim()));
-  const reqTests = Boolean((config && config.runAllTests) || (typeof verification.testCommand === 'string' && verification.testCommand.trim()));
+  // Spec 00153 AC4: with enableTestingFeatures:false test gates stay skipped
+  // exactly as today and the selector is never invoked, at every promote gate.
+  // Absence is not disabling: loadConfig merges DEFAULT_CONFIG (false), so an
+  // omitted key must preserve the legacy promote behavior (gates run) and
+  // only an explicit false skips. The merged config carries config.raw, so
+  // check the raw file presence first; direct (unmerged) configs fall back to
+  // their own key presence.
+  const testingDisabled = isTestingExplicitlyDisabled(config);
+  const reqTests = !testingDisabled && Boolean((config && config.runAllTests) || (typeof verification.testCommand === 'string' && verification.testCommand.trim()));
   if (reqBuild) gateSpecs.push(['build', (typeof verification.buildCommand === 'string' && verification.buildCommand.trim()) || 'npm run build']);
-  if (reqTests) gateSpecs.push(['test', (typeof verification.testCommand === 'string' && verification.testCommand.trim()) || 'npm test']);
+  const fullTestCommand = (typeof verification.testCommand === 'string' && verification.testCommand.trim()) || 'npm test';
+  const resolvePromoteTestSelection = () => {
+    const result = { command: fullTestCommand, scope: 'affected', fallbackReason: null, selected: [], total: 0, selectorMs: 0 };
+    let selector = null;
+    try { selector = require('./test_selection.cjs'); } catch (e) {}
+    const scope = selector && typeof selector.resolveTestScope === 'function'
+      ? selector.resolveTestScope(verification)
+      : (verification.testScope === 'full' ? 'full' : 'affected');
+    result.scope = scope;
+    if (scope === 'full') { result.fallbackReason = 'full-mode'; return result; }
+    if (ctx.fullTests === true || (ctx.state && ctx.state.verification && ctx.state.verification.fullTests === true)) {
+      result.fallbackReason = 'full-mode';
+      return result;
+    }
+    const affectedCommand = typeof verification.affectedTestCommand === 'string' && verification.affectedTestCommand.trim().length > 0
+      ? verification.affectedTestCommand
+      : null;
+    if (!affectedCommand) { result.fallbackReason = 'no-affected-command'; return result; }
+    if (!selector || typeof selector.selectAffectedTests !== 'function') {
+      result.fallbackReason = 'selector-error';
+      return result;
+    }
+    let changed = null;
+    if (ctx.prePromoteTip) {
+      const diffOut = tryGit(sourceRoot, ['diff', '--name-only', ctx.prePromoteTip]);
+      if (diffOut === null) { result.fallbackReason = 'selector-error'; return result; }
+      changed = diffOut ? diffOut.split(/\r?\n/).map(line => normalizePath(line.trim())).filter(Boolean) : [];
+    }
+    const selectorStart = Date.now();
+    const selection = selector.selectAffectedTests({
+      root: sourceRoot,
+      changed,
+      testPatterns: config && config.implementation && config.implementation.testPatterns,
+      maxImportDepth: 1
+    });
+    result.selectorMs = Date.now() - selectorStart;
+    result.selected = Array.isArray(selection.selected) ? selection.selected : [];
+    result.total = typeof selection.total === 'number' ? selection.total : 0;
+    if (selection.mode === 'affected') {
+      result.command = affectedCommand.replace(/\{files\}/g, result.selected.map(s => quotePathForCommand(s.file)).join(' '));
+      return result;
+    }
+    result.fallbackReason = selection.fallbackReason || 'selector-error';
+    return result;
+  };
   // Gates run at the top of every evaluation attempt: when the review step
   // moves the tip (fixer commits), the retry loop re-judges and re-reviews
   // the new tip, and it must also re-run the gates on it before ship-ready
   // can be recorded for that tip.
   const runPromoteGates = () => {
     facts.gates = {};
+    // Spec 00153 AC4: keep the Step 4 skipped shape when testing is disabled.
+    if (testingDisabled) facts.gates.test = { status: 'skipped', reason: 'enableTestingFeatures is false' };
     for (const [gateName, command] of gateSpecs) {
       const started = Date.now();
       const proc = runPromoteGateCommand(sourceRoot, command);
@@ -712,6 +793,25 @@ function evaluatePromotedResult(ctx) {
         throw promoteEvalError(`verification gate "${gateName}" failed on the merged feature branch (gate ${gateName}): ${detail || 'command exited non-zero'}`, facts);
       }
       facts.gates[gateName] = { status: 'passed', exitCode: 0, durationMs };
+    }
+    if (reqTests) {
+      const testSelectionResult = resolvePromoteTestSelection();
+      const manifest = {
+        scope: testSelectionResult.scope,
+        fallbackReason: testSelectionResult.fallbackReason,
+        selected: testSelectionResult.selected,
+        total: testSelectionResult.total,
+        selectorMs: testSelectionResult.selectorMs
+      };
+      const started = Date.now();
+      const proc = runPromoteGateCommand(sourceRoot, testSelectionResult.command);
+      const durationMs = Date.now() - started;
+      if (proc.status !== 0) {
+        facts.gates.test = { status: 'failed', exitCode: proc.status || 1, durationMs, error: String(proc.stderr || proc.stdout || '').trim(), ...manifest };
+        const detail = String(proc.stderr || proc.stdout || '').trim().split(/\r?\n/).slice(-3).join(' ');
+        throw promoteEvalError(`verification gate "test" failed on the merged feature branch (gate test): ${detail || 'command exited non-zero'}`, facts);
+      }
+      facts.gates.test = { status: 'passed', exitCode: 0, durationMs, ...manifest };
     }
   };
 
@@ -758,6 +858,13 @@ function evaluatePromotedResult(ctx) {
       diff: judgeDiff,
       criticity: judgeConfig.criticity,
       judge: judgeConfig,
+      config,
+      llmConfig: config && config.llmConfig,
+      model: judgeConfig.model,
+      effort: judgeConfig.effort,
+      requestedEffort: judgeConfig.requestedEffort,
+      effectiveEffort: judgeConfig.effectiveEffort,
+      provider: judgeConfig.provider,
       diffFileName: 'promote-judge.diff.txt',
       uncappedDiffFileName: 'promote-judge-uncapped.diff.txt',
       uncappedDiffBaseLabel: 'prePromoteTip',
@@ -910,7 +1017,14 @@ function evaluatePromotedResult(ctx) {
           diff: judgeDiff,
           touchedFiles: judgeDiff.files,
           acs,
-          iteration: attempt + 1
+          iteration: attempt + 1,
+          config,
+          llmConfig: config && config.llmConfig,
+          reviewConfig,
+          model: reviewConfig.model,
+          effort: reviewConfig.effort,
+          requestedEffort: reviewConfig.requestedEffort,
+          effectiveEffort: reviewConfig.effectiveEffort
         });
         fs.writeFileSync(reviewPromptFile, reviewPrompt, 'utf8');
       } catch (e) {}
@@ -1175,7 +1289,11 @@ function promoteSandbox(sourceRootInput, runIdInput, sandboxDir, options = {}) {
   // Mirror Step 4 gate resolution: requiredBuild/runAllTests fall back to the
   // default npm commands when no explicit command is configured.
   const reqBuild = Boolean((config && config.requiredBuild) || (typeof verification.buildCommand === 'string' && verification.buildCommand.trim()));
-  const reqTests = Boolean((config && config.runAllTests) || (typeof verification.testCommand === 'string' && verification.testCommand.trim()));
+  // Spec 00153 AC4: the dry-run plan must not plan a test gate while testing
+  // is disabled, mirroring the skipped promote gate above. Absence is not
+  // disabling (see isTestingExplicitlyDisabled): only explicit false skips.
+  const testingDisabled = isTestingExplicitlyDisabled(config);
+  const reqTests = !testingDisabled && Boolean((config && config.runAllTests) || (typeof verification.testCommand === 'string' && verification.testCommand.trim()));
   const plannedGates = [];
   if (reqBuild) plannedGates.push(`build: ${(typeof verification.buildCommand === 'string' && verification.buildCommand.trim()) || 'npm run build'}`);
   if (reqTests) plannedGates.push(`test: ${(typeof verification.testCommand === 'string' && verification.testCommand.trim()) || 'npm test'}`);
@@ -1319,7 +1437,7 @@ function promoteSandbox(sourceRootInput, runIdInput, sandboxDir, options = {}) {
     const resumeTip = tryGit(sourceRoot, ['rev-parse', 'HEAD']) || promotedCommitValue;
     const { evalFacts, finalTip } = finishEvaluation({
       sourceRoot, cloneRoot, runId, slug, config, threshold, featureBranch,
-      prePromoteTip: pendingPrePromoteTip, promotedCommit: resumeTip, sandboxTip
+      prePromoteTip: pendingPrePromoteTip, promotedCommit: resumeTip, sandboxTip, state
     });
     const resumeMessage = `[sandbox] Resumed pending promotion for run "${runId}": promotion ship-ready on feature branch "${featureBranch}" (pre-merge ${pendingPrePromoteTip}, post-merge ${finalTip}, sandbox ${sandboxTip}, score ${evalFacts.score}). No second merge was performed. Clone kept at ${normalizePath(cloneRoot)}. Proposed cleanup: node skills/sdw-run/scripts/sdw_run.cjs sandbox clean --run-id ${runId}`;
     return {
@@ -1402,7 +1520,7 @@ function promoteSandbox(sourceRootInput, runIdInput, sandboxDir, options = {}) {
 
     const { evalFacts, finalTip } = finishEvaluation({
       sourceRoot, cloneRoot, runId, slug, config, threshold, featureBranch,
-      prePromoteTip: prePromoteTipValue, promotedCommit: promotedCommitValue, sandboxTip
+      prePromoteTip: prePromoteTipValue, promotedCommit: promotedCommitValue, sandboxTip, state
     });
     const successMessage = `[sandbox] Promotion ship-ready for run "${runId}" on feature branch "${featureBranch}" (pre-merge ${prePromoteTipValue}, post-merge ${finalTip}, sandbox ${sandboxTip}, score ${evalFacts.score}). Clone kept at ${normalizePath(cloneRoot)}. Proposed cleanup: node skills/sdw-run/scripts/sdw_run.cjs sandbox clean --run-id ${runId}`;
     return {

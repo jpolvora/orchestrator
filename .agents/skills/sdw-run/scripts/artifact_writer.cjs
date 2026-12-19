@@ -129,11 +129,21 @@ function writeStep3Artifact(options) {
     const filePath = path.join(absDir, fileName);
 
     const now = new Date().toISOString();
+    const refused = Boolean(dagPlan && dagPlan.refused);
     let md = `# Step 3 Artifact: DAG Plan\n\n`;
     md += `- **Specification Slug:** ${specSlug}\n`;
     md += `- **Run ID:** ${runId}\n`;
     md += `- **Step:** 3 (DAG Generation)\n`;
-    md += `- **Status:** completed\n`;
+    md += `- **Status:** ${refused ? 'failed' : 'completed'}\n`;
+    if (refused) {
+      md += `- **Refusal:** ${dagPlan.reason || dagPlan.refused}${dagPlan.error ? ` (${dagPlan.error})` : ''}\n`;
+    }
+    if (dagPlan && dagPlan.execMode) {
+      md += `- **Exec Mode:** ${dagPlan.execMode}\n`;
+    }
+    if (!refused && dagPlan && dagPlan.fallbackReason) {
+      md += `- **Fallback Reason:** ${dagPlan.fallbackReason}\n`;
+    }
     md += `- **Generated At:** ${now}\n\n`;
 
     // Complexity Analysis
@@ -154,6 +164,40 @@ function writeStep3Artifact(options) {
         const acs = (t.coveredAcs && t.coveredAcs.length > 0) ? t.coveredAcs.join(', ') : 'all';
         const targets = (t.targetFiles && t.targetFiles.length > 0) ? t.targetFiles.map(f => `\`${f}\``).join('<br>') : 'inferred';
         md += `| ${t.id} | ${t.title} | ${deps} | ${acs} | ${targets} |\n`;
+      }
+      md += `\n`;
+    }
+
+    // Exact Files Coverage (spec 00169 AC2)
+    md += `## Exact Files Coverage\n\n`;
+    const exactCoverage = dagPlan && dagPlan.exactFileCoverage;
+    const exactEntries = exactCoverage && Array.isArray(exactCoverage.entries) ? exactCoverage.entries : [];
+    if (exactEntries.length > 0) {
+      md += `| Path | Assigning Tasks | Status | Waiver Reason |\n`;
+      md += `|---|---|---|---|\n`;
+      for (const entry of exactEntries) {
+        const assigned = (entry.tasks && entry.tasks.length > 0) ? entry.tasks.join(', ') : 'none';
+        const waiver = entry.waiverReason ? String(entry.waiverReason).replace(/\|/g, '\\|') : '-';
+        md += `| \`${entry.path}\` | ${assigned} | ${entry.status || 'uncovered'} | ${waiver} |\n`;
+      }
+      md += `\n`;
+    } else {
+      md += `${(exactCoverage && exactCoverage.note) || 'n/a: no Exact files declared'}\n\n`;
+    }
+
+    // Ordered-step Coverage (spec 00176 AC3)
+    const orderedCoverage = dagPlan && Array.isArray(dagPlan.orderedStepCoverage) ? dagPlan.orderedStepCoverage : [];
+    if (orderedCoverage.length > 0) {
+      md += `## Ordered-step Coverage\n\n`;
+      md += `| Step | Covering Task | Reason |\n`;
+      md += `|---|---|---|\n`;
+      for (const entry of orderedCoverage) {
+        const taskId = entry.taskId !== undefined ? entry.taskId
+          : (entry.task !== undefined ? entry.task
+            : (entry.coveredBy !== undefined ? entry.coveredBy
+              : (entry.coveringTask !== undefined ? entry.coveringTask : '-')));
+        const reason = entry.reason ? String(entry.reason).replace(/\|/g, '\\|') : '-';
+        md += `| ${entry.step !== undefined ? entry.step : (entry.stepNumber !== undefined ? entry.stepNumber : entry.number)} | ${taskId} | ${reason} |\n`;
       }
       md += `\n`;
     }

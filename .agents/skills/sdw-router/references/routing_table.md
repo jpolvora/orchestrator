@@ -77,6 +77,7 @@ When evaluating a user turn, the router applies four strict precedence tiers:
 - **Trigger Keywords**:
   - `orchestrate`, `orchestrator`, `implement spec`, `run spec`, `execute spec`, `workflow execution`
   - `resume run`, `sdw-run status`, `dag tasks`, `conformance score`, `delivery commit`
+  - `--turbo`, `turbo mode`, `turbo run`, `short path` (explicit turbo wording only; urgency wording never selects turbo)
   - `automated code review`, `review loop`, `remote push`, `pr preparation`
 - **Typical Prompts**:
   - "Start workflow to implement spec 00003-sdw-router-skill"
@@ -117,15 +118,18 @@ When evaluating a user turn, the router applies four strict precedence tiers:
   - "Consolidate duplicate memory entries"
 
 ### Skill: `sdw-project`
-- **Domain**: Optional Product Constitution: the auto-maintained current-state rollup of implemented specifications, its area subfiles, and ledger drift.
-- **Explicit Invocations**: `/sdw-project`, `@sdw-project`, `sdw-project`, `sdw-project update`, `sdw-project bootstrap`, `sdw-project check`
+- **Domain**: Optional Product Constitution: the auto-maintained current-state rollup of implemented specifications, its area subfiles, and ledger drift. Also the guided new-project entry point: project creation routes to the `sdw-project init` subcommand.
+- **Explicit Invocations**: `/sdw-project`, `@sdw-project`, `sdw-project`, `sdw-project init`, `sdw-project update`, `sdw-project bootstrap`, `sdw-project check`, `sdw-project reverse-specs`
 - **Trigger Keywords**:
   - `constitution`, `product constitution`, `current-state`, `current state`, `project rollup`
   - `update constitution`, `bootstrap constitution`, `constitution check`, `constitution document`
+  - `create a new project`, `new project`, `new sdw project`, `project creation`, `sdw-project init`
 - **Typical Prompts**:
   - "Update the product constitution document"
   - "Show the current-state project rollup"
   - "/sdw-project check"
+  - "I want to create a new project for a stock dashboard"
+  - "Create a new SDW project from the idea of a stock dashboard"
 
 ### Skill: `sdw-code-review`
 - **Domain**: Standalone deep working-tree code review, actionable fix planning, and orchestrator Step 7 delegation.
@@ -161,6 +165,16 @@ When a user prompt exhibits equal confidence across multiple candidate skills (e
 The router is designed to be completely unobtrusive:
 - When a prompt is unrelated to SDW workflows (e.g., "Fix CSS padding in navbar", "Refactor calculateTotal function", "Write a python script to process CSV"), the router returns `{ matched: false, passThrough: true }`.
 - Execution proceeds to the host agent's standard code editing and reasoning capabilities without interception.
+
+---
+
+## 4a. Active-Work SCM Issue Default (spec 00172, docs sync 00173)
+
+- When a spec/issue authoring prompt routes to `sdw-spec` for a caller that pins the workspace (`root` and/or pre-scanned `skills`), the router reads `{stateDir}` state files read-only via `isRunOrBatchActive(config)`: a non-terminal `*.state.json` run (terminal: `completed`/`failed`) or an in-flight `batch-*.json` manifest/item (`in_progress`/`paused`/`halted`, or an item in `in_progress`/`awaiting_implementation`/`awaiting_judgment`/`failed`) counts as active. A missing state directory, an unreadable file, or terminal records read as inactive.
+- Active sdw-run or sdw-batch + `scmProvider` configured (`github`/`ado`) + provider CLI authenticated (no interactive login): route options carry `target: "scm"` / `subcommand: "issue"`, the shared `sdw-spec issue create` path renders and validates the two-layer issue body in the canonical format (full title as H1, human prose, `## Implementation Plan`), the remote issue is created, and the route reports its normalized `id` and `url` (`issueUrl`). No local spec, registry row, or run state is written; git status and the current branch stay byte-identical.
+- Active sdw-run or sdw-batch but SCM unconfigured/disabled (`none`), unsupported, CLI-missing, or unauthenticated: stay on the local sdw-spec specification path and carry a one-line `notice` naming the reason (for example `SCM provider is disabled (none); falling back to local sdw-spec.`, or the capability reason such as missing CLI or not authenticated), with no interactive login flow and no remote call.
+- A remote create failure while SCM is configured and authenticated surfaces the provider error (`hasError`/`error`/`notice`) and writes no local specification; local fallback applies only to the unconfigured, unsupported, CLI-missing, or unauthenticated cases above.
+- Inactive work (no active sdw-run or sdw-batch): routing is unchanged (local sdw-spec specification path, no canonical remote issue default, no fallback notice).
 
 ---
 

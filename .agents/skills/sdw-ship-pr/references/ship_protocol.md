@@ -14,8 +14,8 @@ Before publishing branches or creating remote pull requests, `sdw-ship-pr` evalu
 | `prePrDiscovery` | string | `block` | Prepare-obligation discovery mode: `block`, `warn`, or `off` (absent resolves to `block`) | Unacknowledged rows in `block` halt ship (exit 1) |
 | `prePrCommand` | string | null | Shell command to execute (e.g. `npm run lint` or custom verify script) | Non-zero exit code halts ship |
 | `requiredBuild` | boolean | false | If true, runs `npm run build` or project build command | Build failure halts ship |
-| `runAllTests` | boolean | false | If true, runs `npm test` or full test suite (skipped when `enableTestingFeatures` is false) | Test failure halts ship |
-| `enableTestingFeatures` | boolean | false | Global master toggle for testing features. When false, test gate is skipped on the pre-PR board with status 'skipped' and post-PR review fix loops skip test execution | N/A |
+| `runAllTests` | boolean | false | If true, the Step 8 ship gate runs `npm test` or the full test suite regardless of `verification.testScope` (during-run gates instead select the affected tests for the changed delta; `sdw-run --full-tests` forces full at Step 4 and locks into run state). Skipped when `enableTestingFeatures` is false | Test failure halts ship |
+| `enableTestingFeatures` | boolean | false | Global master toggle for testing features. When false, test gate is skipped on the pre-PR board with status 'skipped', during-run test gates keep the same skipped reason without invoking the affected selector, and post-PR review fix loops skip test execution | N/A |
 | `securityChecksEnabled` | boolean | true | Delegates to `sdw-security-checks` over the worktree for credentials, private keys, or exposed tokens | Leak detection or scanner failure halts ship |
 | `reviewFixCommand` | string | null | Command that applies review-thread fixes before the convergence loop resolves threads | Unset: active threads are reported as `review_pending`, never auto-resolved without verified fix |
 
@@ -29,6 +29,10 @@ When `--run-id` is supplied, `sdw-ship-pr` loads `.sdw/state/{runId}.state.json`
 - `state.score` is present and `>= scoreMin` (default `9`).
 
 A missing, unreadable, or malformed run state fails closed with exit code `1` before any push or pull request call. Without `--run-id`, the gate is not applicable and the board records `runState: skipped`; standalone shipping stays allowed.
+
+### 1.1.1 Step 4 Test-Gate Record (spec 00178)
+
+When `--spec <slug>` is supplied and the test gate is otherwise due, `sdw-ship-pr` reads `.sdw/state/{specSlug}.gate-record.json` (honoring the configured `stateDir`) and compares its recorded `treeHash` with a fresh hash of HEAD plus tracked, staged, and untracked non-ignored files (excluding `.sdw/state`, worktrees, sandbox, and `.git`). With `status: "passed"`, a matching version, gate, slug, and hash, the local test command is skipped, the `tests` board row records `skipped` with evidence naming the identical tree hash, and the decision is reported as `testGateReuse` in JSON output. This applies both to delegated runs (`--run-id`, where `--skip-tests` retains its existing meaning) and standalone runs without `--run-id`. A missing, unreadable, malformed, wrong-version, wrong-slug, non-passing, or hash-mismatched record reruns `verification.testCommand` fail-closed. CI workflows and checks are untouched and remain the independent final gate.
 
 ### 1.2 Prepare-Obligation Discovery and `--ack-prepare`
 
@@ -96,6 +100,7 @@ When the specification selected by `--spec` declares a supported tracker `source
    - Reads `scmProvider` from `.sdw/config.json`.
    - If `none`: PR creation is skipped. Standalone delivery is marked complete locally.
    - If `github` or `ado`: SCM CLI capability (`gh` or `az`) is verified.
+   - **Already-Merged Observation (spec 00180):** Before the pre-PR gates run, the provider queries pull requests for the head into the base in all states (`gh pr list --state all` / `az repos pr list --status all`). When a MERGED PR exists for the exact head, ship-pr reports that PR's number and URL, records `mergedPrObserved: true`, and exits 0 without running gates or calling `createPullRequest`. With `--run-id`, the merged PR identity is persisted in Step 8 output on the normal delivery path. OPEN or CLOSED-unmerged PRs and branches with no PR keep the existing gates and create/reuse flow. A missing run state still fails closed through the run-state gate. Dry-run reports the merged PR without writing run state or mutating the remote.
 2. **Idempotent Reuse & Active PR Adaptation:**
    - Queries open pull requests matching head branch into base branch (`gh pr list --head ...` or `az repos pr list --source-branch ...`).
    - If an open PR already exists, reuses the existing PR number and URL without creating duplicates.
@@ -103,7 +108,7 @@ When the specification selected by `--spec` declares a supported tracker `source
    - **Non-blocking Adaptation:** While amending an active PR undergoing code review or awaiting approval is not a recommended practice, the system adapts as a non-blocking operation rather than halting or failing. If review convergence ends while checks or approvals are pending, it records `shipStatus: review_pending`, marks delivery completed in state, and exits 0 cleanly.
 3. **Creation Payload:**
    - `title`: Enriched by default from `git log {base}..{head}` and spec title (`feat({specSlug}): deliver {specTitle} ({n} commits)` or `feat({head}): {firstSubject} (+n more)`); explicit `--title` overrides.
-   - `body`: Markdown with `## Summary`, `## Commits` (sha/subject/author/date), `## Features` grouped (Features/Fixes/Other), `## Files changed` (`git diff --name-status`), and `## Verification` (gates from config). Explicit `--body` overrides; empty git context falls back to legacy one-liner.
+   - `body`: Markdown with `## Summary`, `## Delivery summary` (when derivable from the selected specification; see §3.1), `## Commits` (sha/subject/author/date), `## Features` grouped (Features/Fixes/Other), `## Files changed` (`git diff --name-status`), and `## Verification` (gates from config). Explicit `--body` overrides; empty git context falls back to legacy one-liner.
 4. **Issue Linkage (spec 00051, spec 00080):**
    - Looks up `.sdw/specs/<specSlug>.md` from `--spec`; `id`, `source`, and the optional coordinates `sourceIssue`, `sourceRepo`, `sourceOrg`, `sourceProject`, and `sourceUrl` come from the frontmatter and are parsed with a regex, with no YAML dependency.
    - Provider mapping lives in one table: `github` → `Closes <sourceRepo>#<sourceIssue>` when `sourceRepo` is present, otherwise `Closes #<sourceIssue|id>`; `azure-devops` → `Fixes AB#<sourceIssue|id>`; `local`, `null`, and any other `source` emit nothing. `sourceOrg`, `sourceProject`, and `sourceUrl` are provenance only and never interpolated into the keyword.
@@ -113,6 +118,18 @@ When the specification selected by `--spec` declares a supported tracker `source
    - A missing or unreadable specification, or an unsupported provider, omits the keyword, records `issueLink.present: false`, and never fails the ship.
    - `--dry-run` prints the assembled body, keyword included, and issues no pull-request create or edit command.
    - `--json` reports `issueLink: { id, provider, keyword, present }` plus any declared coordinates on success and failure.
+
+### 3.1 Delivery Summary Section (Spec 00175)
+
+When `sdw-ship-pr` generates a pull-request body from `--spec` without an explicit `--body`, it renders a `## Delivery summary` section between `## Summary` and `## Commits`. The section is derived deterministically from the selected specification text:
+
+- **Goal:** the `### Goal` prose from the human area beneath the title, limited to the first two sentences.
+- **User-visible change:** up to five bullets from `### User-visible change`.
+- **Acceptance criteria:** the acceptance-criteria count with a compact list or contiguous range from `### Acceptance Criteria` (for example `6 (AC1-AC6)`).
+- **Tracker item:** the resolved tracker item id when the specification declares a supported `source` and issue id.
+- **Split provenance:** when a split child names its parent specification and delivered range in the human area beneath the title, the parent specification and parent acceptance-criteria range (for example `00888-normal-spec (delivered parent AC3-AC7)`).
+
+The rendered delivery summary is bounded to at most 12 lines and 800 characters; overflow is trimmed while the commit list remains complete. Absent or unreadable specifications and missing human-area sections are omitted without leaving an empty `## Delivery summary` heading, so the remaining generated body stays unchanged. When a caller supplies an explicit pull-request body, it is preserved verbatim apart from the resolved closing keyword and the turbo disclosure, and never gains a generated delivery summary.
 
 ---
 

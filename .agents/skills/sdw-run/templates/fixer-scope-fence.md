@@ -1,5 +1,5 @@
 ## Scope Fence & Target Files
-Your modifications are strictly enclosed by the scope fence below:
+This fence governs writes only: you may read any project file (the specification's Exact files first as primary context); you may write only files in the task write set below.
 - **Permitted target files:**
 {{TARGET_FILES}}
 - **Permitted regression test files:** Adding regression tests for a finding fix is permitted even when omitted from the target files list, for files matching {{TEST_PATTERNS}}.

@@ -23,6 +23,96 @@
         "Names the recorded run id when reporting the resume",
         "Records the item status and prints the queue summary"
       ]
+    },
+    {
+      "id": 3,
+      "prompt": "Run the batch with turboBatch auto over one small spec and one spec with more than 15 acceptance criteria.",
+      "expected_output": "The small item runs on the turbo short path and the large item on the full path; the queue completes both.",
+      "assertions": [
+        "Records modeDecision turbo with basis config-auto for the small item inside the guardrail counts",
+        "Records modeDecision full with basis config-auto for the oversized item",
+        "Completes the queue without refusing or halting on size"
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "Run the batch with turboBatch auto over a spec that fits by named paths but resolves to more than 6 target files in its Step 2 blueprint.",
+      "expected_output": "The item falls back to the full path at the Step 3 slot inside the same run and the batch continues.",
+      "assertions": [
+        "Delegates the item as a tentative turbo batch-auto run",
+        "Finalizes modeDecision to full with basis auto-fallback and the resolved counts after the Step 3 slot",
+        "Continues the queue after the fallback"
+      ]
+    },
+    {
+      "id": 5,
+      "prompt": "Run the batch with turboBatch on over an oversized spec.",
+      "expected_output": "The item runs forced turbo with guardrail counts recorded as a bypassed warning and completes without refusal.",
+      "assertions": [
+        "Records modeDecision turbo with basis config-on and forced true",
+        "Records the guardrail counts as a bypassed warning instead of refusing",
+        "Runs Step 8 gates and the PR fix/converge loop unchanged"
+      ]
+    },
+    {
+      "id": 6,
+      "prompt": "Run sdw-batch with turboBatch off in config plus the batch --turbo switch.",
+      "expected_output": "Every item runs forced turbo because the CLI switch overrides the config.",
+      "assertions": [
+        "Records modeDecision turbo with basis cli-forced for every item",
+        "States that the CLI switch overrides turboBatch in the initialization policy line",
+        "Records the CLI switch in the manifest policy snapshot (turboCli true)"
+      ]
+    },
+    {
+      "id": 7,
+      "prompt": "Run sdw-batch with turboBatch auto in config plus the batch --turbo switch over an oversized spec.",
+      "expected_output": "Every item runs forced turbo, including the oversized one, with bypassed-warning counts.",
+      "assertions": [
+        "Records modeDecision turbo with basis cli-forced for the oversized item",
+        "Does not fall back to the full path at Step 3 because the item is forced",
+        "Records the oversized guardrail counts as bypassed warnings rather than a Step 3 fallback"
+      ]
+    },
+    {
+      "id": 8,
+      "prompt": "Run the batch with no turboBatch key in config and no --turbo switch.",
+      "expected_output": "Every item runs the full path because an absent key defaults to off.",
+      "assertions": [
+        "Records modeDecision full with basis config-absent for every item",
+        "Preserves today's all-full batches",
+        "Snapshots turboBatchPresent as false in the manifest policy"
+      ]
+    },
+    {
+      "id": 9,
+      "prompt": "Run the batch with turboBatch off in config and no switch.",
+      "expected_output": "Every item runs the full path.",
+      "assertions": [
+        "Records modeDecision full with basis config-off for every item",
+        "Snapshots turboBatch off in the manifest policy",
+        "Delegates the full eight-step pipeline for every item"
+      ]
+    },
+    {
+      "id": 10,
+      "prompt": "Run the batch with turboBatch set to an invalid value such as turbo.",
+      "expected_output": "Batch start fails naming the turboBatch key and the allowed values, and nothing is delegated.",
+      "assertions": [
+        "Fails before creating a manifest or delegating any item",
+        "Names turboBatch and the allowed values auto, on, off in the error",
+        "Creates no batch manifest and delegates no item"
+      ]
+    },
+    {
+      "id": 11,
+      "prompt": "Pause a batch, change turboBatch to on in config, then resume the batch.",
+      "expected_output": "Pending items keep the mode decisions snapshotted at batch creation; the next new batch picks up on.",
+      "assertions": [
+        "Resumes with the manifest snapshot instead of re-reading the edited config",
+        "Keeps the recorded per-item modeDecision basis after resume",
+        "Shows the snapshotted per-item modeDecision basis in the queue summary and status output after resume"
+      ]
     }
   ]
 }

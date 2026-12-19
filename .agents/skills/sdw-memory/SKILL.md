@@ -20,7 +20,7 @@ Central source of truth for product knowledge. Wraps every memory read and write
 
 ## Subcommands
 
-- `query "<text>" [--kind trap|gap|pattern|error] [--backend auto|ws-memo|traps] [--limit N] [--json]`: Search backends for related knowledge; merged hints, capped.
+- `query "<text>" [--kind trap|gap|pattern|error] [--backend auto|ws-memo|traps|constitution|history] [--limit N] [--json]`: Search backends for related knowledge; merged hints, capped. The read-only `constitution` backend returns area/provenance hints from the Product Constitution when `constitution.enabled` is true; the read-only `history` backend returns secret-redacted, deduplicated asked/decided hints from `.sdw/state` run and fix-round artifacts, queried by spec slug, task id, or touched file.
 - `record --kind <kind> --title "..." --avoid "..." --action "..." [--slug S] [--tags a,b] [--paths f] [--layer L] [--severity S] [--backend ...] [--json]`: Validate and persist one entry; deduplicated.
 - `consolidate [--backend traps] [--dry-run] [--json]`: Merge duplicate local rows; vault records are reported, never auto-deleted.
 - `classify "<text>" [--json]`: Deterministically suggest `kind`, slug, tags, layer for free text.
@@ -53,8 +53,8 @@ Central source of truth for product knowledge. Wraps every memory read and write
 Default backend is the `ws-memo` vault (requires the `ws-memo` skill plus a
 reachable `memo` CLI; `sdw-memory doctor` reports both). Fallback order is
 `traps` file, then memory files. Select per user in `.sdw/config.json` with
-`memory.backends: { wsMemo, traps, files }` (`true` unless explicitly
-`false`); `--backend` pins the target set per call, `SDW_MEMORY_NO_MEMO=1`
+`memory.backends: { wsMemo, traps, files, constitution, history }` (`true` unless explicitly
+`false`); the constitution source additionally requires `constitution.enabled` and a readable router, otherwise queries report `constitution:consult-skipped` and continue; the history source reports `history:consult-skipped` when `.sdw/state` is absent. `--backend` pins the target set per call, `SDW_MEMORY_NO_MEMO=1`
 disables the vault. When no backend is enabled or reachable, calls succeed
 as no-ops: queries return empty hints, records report `noop: true` — callers
 never block. See [`references/memory_protocol.md`](references/memory_protocol.md) §2.

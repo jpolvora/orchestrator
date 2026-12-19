@@ -19,6 +19,23 @@ interface ScmProvider {
   queryWorkItems(query: Record<string, any>): Promise<NormalizedWorkItem[]>;
 
   /**
+   * Creates a remote issue/work item for the shared two-layer issue body and
+   * returns the created item coordinates ({ id, title, url, state }); the
+   * caller normalizes the result. Supported only by github/ado providers;
+   * disabled (`none`) and unsupported providers are refused before any call.
+   */
+  createWorkItem(options: {
+    title: string;
+    body: string;
+    labels?: string[];
+    label?: string;
+    type?: string;
+    repo?: string;
+    organization?: string;
+    project?: string;
+  }): Promise<{ id: string; title: string; url: string; state: string }>;
+
+  /**
    * Reports whether the provider can block on native pull-request check watch
    * instead of caller-side timer polling. Defaults to false.
    */
@@ -66,6 +83,10 @@ All provider implementations must return items normalized to this canonical stru
 `repo` is set by the GitHub provider from the item URL; `org` and `project` are set by the Azure DevOps provider, which refuses a work item when neither coordinate is derivable. `sdw-spec import` persists only the truthy ones (see §2.1).
 
 `invariantsTouched` and `knownConsumers` are optional retro hints (spec 00105 AC5). Providers ordinarily omit them; when present on the fetched item, in the retro candidate JSON handed to `sdw-spec import --candidate <path>`, or passed as repeatable `--invariants-touched` / `--known-consumers` flags, import lifts them verbatim into the `## Invariants & Edge Cases` section.
+
+### 2.0 Create Operation (`createWorkItem` / `sdw-spec issue create`)
+
+`sdw-spec issue create` creates a remote SCM issue only, through the provider's `createWorkItem({ title, body, ... })`. The body reuses the shared two-layer specification format (the full title as the first H1, human prose directly below it, and `## Implementation Plan` for the implementing agent) and passes authoring validation before any provider call; `NormalizedWorkItem`-style coordinates (`id`, `title`, `url`, `state`) are returned to the router, which reports the issue URL. No local specification, registry row, or working-tree change is written. Provider resolution refuses `none` and unsupported providers; a provider failure surfaces the error instead of falling back. During an active sdw-run or sdw-batch the router defaults authoring here when SCM is configured and authenticated, and falls back to a local specification with a notice naming the reason when SCM is unconfigured (disabled `none`), unsupported, CLI-missing, or unauthenticated, without starting an interactive login.
 
 ### 2.1 Persisted Specification Coordinates (spec 00080)
 

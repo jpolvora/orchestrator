@@ -56,6 +56,23 @@ function getArtifactsRelDir(targetRoot, specSlug, runId) {
   return normalizePath(path.relative(root, absDir));
 }
 
+// Spec 00162 AC5: state.dag snapshots the resolved DAG thresholds at
+// creation (the state.mode / state.verification precedent). A partial or
+// absent dag object keeps the exact 5 / 5 / 3 sibling defaults instead of
+// erasing them, and the input object is never mutated.
+const DEFAULT_DAG_THRESHOLDS = { maxUnits: 5, maxAcsPerUnit: 5, maxFilesPerUnit: 3 };
+
+function resolveDagSnapshot(dag) {
+  const source = dag && typeof dag === 'object' && !Array.isArray(dag) ? dag : {};
+  const resolved = {};
+  for (const key of Object.keys(DEFAULT_DAG_THRESHOLDS)) {
+    resolved[key] = Number.isInteger(source[key]) && source[key] > 0
+      ? source[key]
+      : DEFAULT_DAG_THRESHOLDS[key];
+  }
+  return resolved;
+}
+
 function createRunState(options) {
   const targetRoot = options.root ? path.resolve(options.root) : process.cwd();
   const specPath = options.specPath ? normalizePath(path.resolve(targetRoot, options.specPath)) : null;
@@ -91,6 +108,18 @@ function createRunState(options) {
     updatedAt: new Date().toISOString(),
     baseCommit: options.baseCommit || null,
     refineMode: Boolean(options.refineMode),
+    mode: options.mode === 'turbo' ? 'turbo' : 'full',
+    turboForced: Boolean(options.turboForced),
+    turboAuto: Boolean(options.turboAuto),
+    turboFallback: null,
+    verification: {
+      testScope: options.verification && typeof options.verification.testScope === 'string' && options.verification.testScope.length > 0
+        ? options.verification.testScope
+        : 'affected',
+      affectedTestCommandPresent: Boolean(options.verification && options.verification.affectedTestCommandPresent),
+      fullTests: Boolean(options.verification && options.verification.fullTests)
+    },
+    dag: resolveDagSnapshot(options.dag),
     deliveryCommitCreated: null,
     branch: options.branch || null,
     baseBranch: options.baseBranch || null,
@@ -120,7 +149,7 @@ function createRunState(options) {
       1: { name: 'derivation', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null },
       2: { name: 'refinement', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null },
       3: { name: 'dag_generation', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null },
-      4: { name: 'implementation', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null, tasks: {}, gates: {}, dispatch: { activeTaskId: null, sequence: 0, dispatchedAt: null, abandonments: [] } },
+      4: { name: 'implementation', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null, tasks: {}, gates: {}, dispatch: { activeTaskId: null, activeTaskIds: [], sequence: 0, dispatchedAt: null, abandonments: [] } },
       5: { name: 'scoring', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null },
       6: { name: 'delivery_commit', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null },
       7: { name: 'code_review', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null },

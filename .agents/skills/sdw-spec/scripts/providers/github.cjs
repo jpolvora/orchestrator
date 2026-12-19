@@ -20,6 +20,27 @@ function repoFromIssueUrl(url) {
   return match ? `${match[1]}/${match[2]}` : null;
 }
 
+// Spec 00137 AC1: the real `gh pr checks --json` bucket values, mapped
+// explicitly. `pending` is the only non-terminal bucket; every other bucket
+// is terminal (pass/skipping do not fail, fail/cancel fail).
+const GH_CHECK_BUCKET_CLASS = new Map([
+  ['pass', 'passed'],
+  ['fail', 'failed'],
+  ['pending', 'pending'],
+  ['skipping', 'passed'],
+  ['cancel', 'failed']
+]);
+const GH_TERMINAL_BUCKETS = new Set(['pass', 'fail', 'skipping', 'cancel']);
+// Legacy values synthesized by the statusCheckRollup / plain-text fallbacks
+// (spec 00128) or carried as a state instead of a bucket.
+const GH_KNOWN_CHECK_VALUES = new Set([
+  ...GH_CHECK_BUCKET_CLASS.keys(),
+  'passed', 'success', 'successful', 'succeeded', 'neutral', 'skipped',
+  'approved', 'notapplicable', 'failure', 'failed', 'cancelled',
+  'timed_out', 'action_required', 'startup_failure', 'rejected', 'broken', 'stale',
+  'in_progress', 'queued', 'waiting', 'running', 'requested', 'expected', 'error'
+]);
+
 class GitHubProvider extends ScmProvider {
   async fetchWorkItem(itemId, options = {}) {
     if (!itemId || !/^\d+$/.test(String(itemId).trim())) {
@@ -58,12 +79,32 @@ class GitHubProvider extends ScmProvider {
     }
   }
 
+  // CR-001: this provider can run a complete title-scoped, all-states search
+  // server-side, so an empty result proves a title is absent (see
+  // recoverRemoteIssueByTitle in spec_creator.cjs).
+  supportsTitleScopedQuery() {
+    return true;
+  }
+
   async queryWorkItems(query = {}) {
     try {
-      const stateFlag = query.state ? `--state ${String(query.state).replace(/[^a-zA-Z]/g, '')}` : '';
+      const rawTitle = typeof query.title === 'string' ? query.title.trim() : '';
+      const explicitSearch = typeof query.search === 'string' && query.search.trim() ? query.search.trim() : '';
+      const titleScoped = Boolean(rawTitle || explicitSearch || query.titleScoped);
+      const stateMatch = query.state ? String(query.state).toLowerCase().match(/^(open|closed|all)$/) : null;
+      let stateValue = stateMatch ? stateMatch[1] : '';
+      if (titleScoped && !stateValue) stateValue = 'all';
+      const stateFlag = stateValue ? `--state ${stateValue}` : '';
       const limit = query.limit && /^\d+$/.test(String(query.limit)) ? query.limit : 20;
       const limitFlag = `--limit ${limit}`;
-      const cmd = `gh issue list ${stateFlag} ${limitFlag} --json number,title,body,url,state,labels`.trim().replace(/\s+/g, ' ');
+      const quote = (value) => `"${String(value).replace(/(["\\$`])/g, '\\$1')}"`;
+      let searchFlag = '';
+      if (explicitSearch) {
+        searchFlag = `--search ${quote(explicitSearch)}`;
+      } else if (rawTitle) {
+        searchFlag = `--search ${quote(`in:title "${rawTitle}"`)}`;
+      }
+      const cmd = `gh issue list ${searchFlag} ${stateFlag} ${limitFlag} --json number,title,body,url,state,labels`.trim().replace(/\s{2,}/g, ' ');
       const stdout = this.executor(cmd);
       const items = JSON.parse(stdout);
 
@@ -84,6 +125,53 @@ class GitHubProvider extends ScmProvider {
     } catch (err) {
       const errMsg = err.stderr ? err.stderr.toString().trim() : err.message;
       throw new Error(`GitHub SCM Provider failed to query issues: ${errMsg}`);
+    }
+  }
+
+  async createWorkItem(options = {}) {
+    const { title, body = '', label, labels, repo } = options;
+    if (!title) {
+      throw new Error('title is required for GitHub createWorkItem.');
+    }
+    if (repo && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(String(repo))) {
+      throw new Error(`repo must be in owner/repo form for GitHub createWorkItem: ${repo}`);
+    }
+    const labelValues = [
+      ...(label ? [label] : []),
+      ...(Array.isArray(labels) ? labels : [])
+    ].map((value) => String(value).trim()).filter(Boolean);
+    const quote = (value) => `"${String(value).replace(/(["\\$`])/g, '\\$1')}"`;
+
+    let tempBodyFile = null;
+    try {
+      const tmpDir = os.tmpdir();
+      tempBodyFile = path.join(tmpDir, `sdw-issue-body-${Date.now()}-${Math.random().toString(36).slice(2)}.md`);
+      fs.writeFileSync(tempBodyFile, body || '', 'utf8');
+      const parts = [
+        'gh issue create',
+        `--title ${quote(title)}`,
+        `--body-file "${tempBodyFile.replace(/\\/g, '/')}"`
+      ];
+      if (repo) parts.push(`--repo ${repo}`);
+      for (const labelValue of labelValues) {
+        parts.push(`--label ${quote(labelValue)}`);
+      }
+      const stdout = String(this.executor(parts.join(' ')) || '');
+      const urlMatch = stdout.match(/https?:\/\/\S+/);
+      const url = urlMatch ? urlMatch[0] : stdout.trim().split(/\s+/).filter(Boolean)[0] || '';
+      const idMatch = url.match(/\/issues\/(\d+)/) || stdout.match(/\/issues\/(\d+)/);
+      return {
+        id: idMatch ? idMatch[1] : '',
+        title,
+        url,
+        state: 'open'
+      };
+    } catch (err) {
+      throw cliFailure('GitHub createWorkItem', err);
+    } finally {
+      if (tempBodyFile && fs.existsSync(tempBodyFile)) {
+        try { fs.unlinkSync(tempBodyFile); } catch (e) {}
+      }
     }
   }
 
@@ -109,6 +197,52 @@ class GitHubProvider extends ScmProvider {
       };
     }
     return null;
+  }
+
+  // Spec 00180: all-states lookup so ship-pr can observe an already-MERGED PR
+  // before its pre-PR gates. findActivePullRequest stays open-only for reuse.
+  async findMergedPullRequest(options = {}) {
+    const { head, base } = options;
+    if (!head) throw new Error('head branch is required for GitHub findMergedPullRequest.');
+    assertSafeRef(head, 'head');
+    if (base) assertSafeRef(base, 'base');
+
+    const baseFlag = base ? `--base "${base}"` : '';
+    const checkCmd = `gh pr list --head "${head}" ${baseFlag} --state all --json number,url,title,headRefName,baseRefName,state,mergedAt,headRefOid`;
+    let existing;
+    try {
+      existing = JSON.parse(this.executor(checkCmd) || '[]');
+    } catch (e) {
+      return null;
+    }
+    if (!Array.isArray(existing)) return null;
+    const matches = existing.filter((row) => {
+      if (!row || typeof row !== 'object') return false;
+      if (row.headRefName && row.headRefName !== head) return false;
+      if (base && row.baseRefName && row.baseRefName !== base) return false;
+      return String(row.state || '').toUpperCase() === 'MERGED'
+        || Boolean(row.mergedAt) || row.merged === true || row.prMerged === true;
+    });
+    if (matches.length === 0) return null;
+    // Spec 00193 AC4: reused head/base pairs carry several historical merges
+    // (e.g. every develop -> master release). Select the newest by mergedAt,
+    // not the first array entry, so the observation describes the latest merge.
+    const mergeTime = (value) => {
+      const ms = Date.parse(value || '');
+      return Number.isFinite(ms) ? ms : 0;
+    };
+    const pr = matches.reduce((latest, row) =>
+      mergeTime(row.mergedAt) > mergeTime(latest.mergedAt) ? row : latest);
+    return {
+      number: String(pr.number),
+      url: pr.url || '',
+      head: pr.headRefName || head,
+      base: pr.baseRefName || (base || 'main'),
+      title: pr.title || '',
+      state: 'MERGED',
+      mergedAt: pr.mergedAt || null,
+      headRefOid: pr.headRefOid || null
+    };
   }
 
   async createPullRequest(options = {}) {
@@ -265,11 +399,16 @@ class GitHubProvider extends ScmProvider {
     if (!prIdentifier) {
       throw new Error('prIdentifier is required for GitHub checkPrStatus.');
     }
+    // Spec 00137 AC3: raw stdout/stderr are captured on every path and never
+    // suppressed; a malformed rollup carries both in its error.
+    let rawStdout = '';
+    let rawStderr = '';
     try {
       const cmd = `gh pr checks ${prIdentifier} --json name,state,bucket,link`;
       let stdout = '';
       try {
         stdout = this.executor(cmd);
+        rawStdout = stdout == null ? '' : String(stdout);
       } catch (execErr) {
         // gh pr checks exits with 1 (failing) or 8 (pending), but still emits valid JSON on stdout.
         const output = execErr && execErr.stdout
@@ -279,36 +418,101 @@ class GitHubProvider extends ScmProvider {
           ? (typeof execErr.stderr === 'string' ? execErr.stderr : execErr.stderr.toString('utf8'))
           : '';
         const message = execErr && execErr.message ? String(execErr.message) : '';
+        rawStdout = output;
+        rawStderr = stderr;
         if (output.trim()) {
           stdout = output;
         } else if (/unknown (shorthand )?flag/i.test(stderr) || /unknown (shorthand )?flag/i.test(message)) {
           // Older gh releases lack `pr checks --json`; statusCheckRollup carries the same data.
           const rollup = this.executor(`gh pr view ${prIdentifier} --json statusCheckRollup`);
           const parsed = JSON.parse(rollup || '{}');
-          const mapped = (Array.isArray(parsed.statusCheckRollup) ? parsed.statusCheckRollup : []).map(c => ({
-            name: c.name || c.context || 'check',
-            state: c.conclusion || c.state || 'unknown',
-            bucket: c.conclusion || c.state || 'unknown',
-            link: c.detailsUrl || c.targetUrl || ''
-          }));
+          // CheckRun rows carry `status` (IN_PROGRESS/QUEUED/COMPLETED) plus an
+          // empty `conclusion` while running; StatusContext rows carry `state`.
+          // Map all three onto the gh bucket values so a still-running check is
+          // `pending`, never the synthesized `unknown` the bounded wait rejects.
+          const bucketOf = (c) => {
+            if (!c || typeof c !== 'object') return 'unknown';
+            const conclusion = String(c.conclusion || '').trim().toUpperCase();
+            if (conclusion === 'SUCCESS') return 'pass';
+            if (conclusion === 'FAILURE' || conclusion === 'TIMED_OUT' || conclusion === 'STARTUP_FAILURE' || conclusion === 'ACTION_REQUIRED' || conclusion === 'STALE') return 'fail';
+            if (conclusion === 'CANCELLED') return 'cancel';
+            if (conclusion === 'SKIPPED' || conclusion === 'NEUTRAL') return 'skipping';
+            const running = String(c.status || c.state || '').trim().toUpperCase();
+            if (running === 'IN_PROGRESS' || running === 'QUEUED' || running === 'PENDING' || running === 'WAITING' || running === 'EXPECTED' || running === 'REQUESTED') return 'pending';
+            if (running === 'ACTION_REQUIRED' || running === 'TIMED_OUT' || running === 'STARTUP_FAILURE' || running === 'STALE') return 'fail';
+            if (running === 'CANCELLED') return 'cancel';
+            if (running === 'SKIPPED' || running === 'NEUTRAL') return 'skipping';
+            if (running === 'SUCCESS') return 'pass';
+            if (running === 'FAILURE' || running === 'ERROR') return 'fail';
+            // COMPLETED with no conclusion carries no terminal verdict: return
+            // 'unknown' so the bounded wait fails loud instead of pending forever.
+            return 'unknown';
+          };
+          const mapped = (Array.isArray(parsed.statusCheckRollup) ? parsed.statusCheckRollup : []).map(c => {
+            const row = c && typeof c === 'object' ? c : {};
+            return {
+              name: row.name || row.context || 'check',
+              state: String(row.conclusion || row.state || row.status || 'unknown').toLowerCase(),
+              bucket: bucketOf(row),
+              link: row.detailsUrl || row.targetUrl || ''
+            };
+          });
           stdout = JSON.stringify(mapped);
+          rawStdout = stdout;
         } else if (/no checks reported/i.test(stderr) || /no checks reported/i.test(message)) {
           // The branch has no check runs yet (for example between a push and workflow scheduling).
           stdout = '[]';
+          rawStdout = stdout;
         } else {
           throw execErr;
         }
       }
+      const rawOutput = stdout == null ? '' : String(stdout);
+      if (!rawStdout) rawStdout = rawOutput;
       let checks = [];
-      try {
-        checks = JSON.parse(stdout || '[]');
-      } catch (parseErr) {
-        const lines = (stdout || '').split('\n').filter(l => l.trim());
-        checks = lines.map(line => {
-          const parts = line.split(/\s+/);
-          return { name: parts[0] || 'check', state: parts[1] || 'unknown', bucket: parts[1] || 'unknown' };
-        });
+      const rollupProblems = [];
+      if (!rawOutput.trim()) {
+        rollupProblems.push('empty check rollup output');
+      } else {
+        try {
+          const parsed = JSON.parse(rawOutput);
+          if (!Array.isArray(parsed)) {
+            rollupProblems.push('check rollup is not a JSON array');
+          } else {
+            checks = parsed;
+          }
+        } catch (parseErr) {
+          // Legacy plain-text fallback (older gh without `--json`): lines of
+          // `<name> <state> ...` whose second token is a known check value.
+          // Anything else is malformed and flagged below with the raw output.
+          const lines = rawOutput.split('\n').filter(l => l.trim());
+          checks = lines.map(line => {
+            const parts = line.trim().split(/\s+/);
+            return { name: parts[0] || 'check', state: parts[1] || 'unknown', bucket: parts[1] || 'unknown' };
+          });
+          if (checks.length === 0 || checks.some(c => !GH_KNOWN_CHECK_VALUES.has(String(c.bucket || '').toLowerCase()))) {
+            rollupProblems.push(`malformed check rollup JSON: ${parseErr.message}`);
+          }
+        }
       }
+      // Spec 00137 AC2/AC5: a bucket-missing or unknown-bucket row (the #205
+      // projection that printed an empty bucket on every poll) is a malformed
+      // rollup, never a pending check to wait on forever. A valid empty array
+      // (`[]`, no checks associated yet) stays a plain empty snapshot; the
+      // caller's bounded checks-start wait owns its retry budget.
+      checks.forEach((c, index) => {
+        if (!c || typeof c !== 'object' || Array.isArray(c)) {
+          rollupProblems.push(`check ${index} is not an object`);
+          return;
+        }
+        const bucket = String(c.bucket || '').trim().toLowerCase();
+        if (!bucket) {
+          rollupProblems.push(`check "${c.name || index}" is missing a bucket value`);
+        } else if (!GH_KNOWN_CHECK_VALUES.has(bucket)) {
+          rollupProblems.push(`check "${c.name || index}" has unknown bucket "${bucket}"`);
+        }
+      });
+      const rollupMalformed = rollupProblems.length > 0;
       const failedStates = new Set([
         'fail',
         'failure',
@@ -316,7 +520,9 @@ class GitHubProvider extends ScmProvider {
         'cancel',
         'timed_out',
         'action_required',
-        'startup_failure'
+        'startup_failure',
+        'error',
+        'stale'
       ]);
       // Only known terminal pass states count as passed (spec 00099): an
       // unknown/non-terminal state is pending, never a pass. Skipped and
@@ -333,26 +539,58 @@ class GitHubProvider extends ScmProvider {
         'approved',
         'notapplicable'
       ]);
-      const checkState = c => String(c.state || '').toLowerCase();
-      const checkBucket = c => String(c.bucket || '').toLowerCase();
-      const isFailedCheck = c => failedStates.has(checkState(c)) || failedStates.has(checkBucket(c));
-      const isPassedCheck = c => !isFailedCheck(c) && (passedStates.has(checkState(c)) || passedStates.has(checkBucket(c)));
+      const checkState = c => String((c && typeof c === 'object' ? c.state : '') || '').trim().toLowerCase();
+      const checkBucket = c => String((c && typeof c === 'object' ? c.bucket : '') || '').trim().toLowerCase();
+      // AC1: a recognized gh bucket decides the class explicitly; legacy
+      // fallback rows without a gh bucket fall back to their state value.
+      const bucketClassOf = c => GH_CHECK_BUCKET_CLASS.get(checkBucket(c)) || null;
+      const isFailedCheck = c => (bucketClassOf(c)
+        ? bucketClassOf(c) === 'failed'
+        : failedStates.has(checkState(c)) || failedStates.has(checkBucket(c)));
+      const isPassedCheck = c => !isFailedCheck(c) && (bucketClassOf(c)
+        ? bucketClassOf(c) === 'passed'
+        : passedStates.has(checkState(c)) || passedStates.has(checkBucket(c)));
 
       // A cancelled check is not a passing check: count it as failed so allPassed cannot become true.
       const failedCount = checks.filter(isFailedCheck).length;
       const passedCount = checks.filter(isPassedCheck).length;
       const pendingCount = checks.length - failedCount - passedCount;
-      const allPassed = checks.length > 0 && pendingCount === 0 && failedCount === 0;
+      const allPassed = !rollupMalformed && checks.length > 0 && pendingCount === 0 && failedCount === 0;
+
+      const rollupError = rollupMalformed
+        ? `Malformed or empty GitHub check rollup: ${rollupProblems.join('; ')}; raw output: ${rawOutput.trim() || '<empty>'}; stderr: ${String(rawStderr || '').trim() || '<none>'}`
+        : null;
 
       return {
         checks,
         allPassed,
         pendingCount,
         failedCount,
-        completed: checks.length > 0 && pendingCount === 0
+        completed: !rollupMalformed && checks.length > 0 && pendingCount === 0,
+        rollupMalformed,
+        rollupError,
+        rawOutput,
+        stderr: rawStderr ? String(rawStderr) : null
       };
     } catch (err) {
-      throw cliFailure('GitHub checkPrStatus', err);
+      const failure = cliFailure('GitHub checkPrStatus', err);
+      const attachedRaw = err && err.stdout
+        ? (typeof err.stdout === 'string' ? err.stdout : err.stdout.toString('utf8'))
+        : rawStdout;
+      const attachedStderr = err && err.stderr
+        ? (typeof err.stderr === 'string' ? err.stderr : err.stderr.toString('utf8'))
+        : rawStderr;
+      failure.rawOutput = attachedRaw || '';
+      failure.stderr = attachedStderr || '';
+      const extras = [];
+      if (attachedRaw && String(attachedRaw).trim() && !failure.message.includes(String(attachedRaw).trim())) {
+        extras.push(`raw output: ${String(attachedRaw).trim()}`);
+      }
+      if (attachedStderr && String(attachedStderr).trim() && !failure.message.includes(String(attachedStderr).trim())) {
+        extras.push(`stderr: ${String(attachedStderr).trim()}`);
+      }
+      if (extras.length > 0) failure.message += `; ${extras.join('; ')}`;
+      throw failure;
     }
   }
 
@@ -388,8 +626,18 @@ class GitHubProvider extends ScmProvider {
     let checks = [];
     try {
       const status = await this.checkPrStatus(prIdentifier);
+      // Spec 00137 AC3: a malformed rollup fails the watch loudly with its
+      // raw output and stderr attached, never as a generic "no run yet".
+      if (status && (status.rollupMalformed || status.rollupError)) {
+        const malformed = new Error(String(status.rollupError || 'Malformed or empty GitHub check rollup'));
+        malformed.rollupMalformed = true;
+        malformed.rawOutput = status.rawOutput || '';
+        malformed.stderr = status.stderr || '';
+        throw malformed;
+      }
       checks = status && Array.isArray(status.checks) ? status.checks : [];
     } catch (e) {
+      if (e && (e.rollupMalformed || /malformed or empty/i.test(e.message || ''))) throw e;
       throw new Error('no Actions run is associated with the pull request checks yet');
     }
     const runIds = [];
@@ -690,4 +938,4 @@ class GitHubProvider extends ScmProvider {
 /**
  * Azure DevOps Provider Implementation
  */
-module.exports = { GitHubProvider };
+module.exports = { GitHubProvider, GH_CHECK_BUCKET_CLASS, GH_TERMINAL_BUCKETS, GH_KNOWN_CHECK_VALUES };

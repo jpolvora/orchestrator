@@ -564,27 +564,58 @@ source: local
 status: ready-to-implement
 specDate: 2026-10-21
 ---
-# Specification — Doctor Smoke
-## Description
-Minimal specification used by sdw-doctor to exercise the full sdw-run pipeline in a sandbox.
-### Design Intent
-Prove that the installed skills can plan, implement, score, deliver, review, and prepare a PR without external services.
-## Acceptance Criteria
+
+# Doctor Smoke
+
+Goal: Prove the installed skills can run the full sdw-run pipeline in a sandbox.
+Why: The doctor smoke test verifies planning, implementation, scoring, delivery, review, and PR preparation without external services.
+User-visible change: A passing smoke test reports that the pipeline completes every step.
+Scope: The sdw-doctor sandbox smoke pipeline.
+Out of scope: Real product behaviour; the smoke test only proves the pipeline runs.
+Human-owned decisions: The smoke fixture is generated automatically by sdw-doctor and is safe to delete.
+
+## Implementation Plan
+
+### Steps
+
+1. Run the smoke pipeline end to end.
+   Done when: \`node skills/sdw-spec/scripts/validate_spec.cjs --mode=authoring <spec>\` passes.
+
+### Acceptance Criteria
 - AC1: The system shall complete the doctor sandbox smoke pipeline.
+
+### Invariants & Edge Cases
+
+- Producers: sdw-doctor generates the smoke fixture.
+- Consumers: the sandboxed sdw-run pipeline consumes it.
+- Ordering keys: the single specification and run state are read in one order.
+- Legacy data: the generated fixture is disposable and safe to delete.
+- Multi-attempt and failure-after-success sequences: a failed smoke run leaves no delivered state and can be retried.
+
+### Negative scenarios
+- A missing skill or invalid config makes the smoke test exit 1.
+
+### Validation commands
+- \`node skills/sdw-spec/scripts/validate_spec.cjs --mode=authoring <spec>\`
+
 ## Notes
 Generated automatically by sdw-doctor test; safe to delete.
+
 ## Out of Scope
 | Feature | Reason |
 |---|---|
 | Real product behaviour | The smoke test only proves the pipeline runs. |
+
 ## Assumptions & Open Questions
 | Assumption | Chosen default | Rationale | Confirmed |
 |---|---|---|---|
 | Local git repository | Initialized by sdw-doctor | Sandbox mode clones committed HEAD. | Yes |
+
 ## Definition of Ready (DoR)
 | Readiness Item | Requirement | Verification Method |
 |---|---|---|
 | Spec valid | Authoring validation passes | validate_spec.cjs |
+
 ## Validation & Observation Notes
 ### Telemetry & Observable Signals
 - sdw-run exits 0 and the run state reaches completed.

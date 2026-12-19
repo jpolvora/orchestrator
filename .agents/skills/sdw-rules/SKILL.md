@@ -21,7 +21,7 @@ These rules override convenience. Apply them in every mode, on every harness and
 
 ## Subcommands
 
-- `doctor`: Audits installed skills for line budgets and `sdw-rules` cross-references.
+- `doctor`: Audits installed skills for line budgets, `sdw-rules` cross-references, and product-skill purity (no root harness document tokens in `skills/*/SKILL.md`).
 - `audit-spec <specFile>`: Scans a specification for scope creep or speculative abstractions.
 - `log-trap --slug <slug> --title <title> --avoid <avoid> --action <action>`: Records a verified trap via `sdw-memory` (vault first, local traps table as fallback).
 
@@ -38,10 +38,11 @@ These rules override convenience. Apply them in every mode, on every harness and
 9. **Zero Work Loss & Surgical Commits.** Never discard, clean, or reset unowned work (`git reset --hard`, `git clean -fd` forbidden). Stage and commit only task-owned files; never sweep unowned WIP or newly authored specs into commits. If operations require a clean tree, safely stash (`git stash push -u`) and restore after. Let humans decide.
 10. **Validate Model Configuration.** When a request changes `llmConfig` or any model key, validate canonical model names through `sdw-config check` before applying; `current` is the valid default that inherits the host agent's model.
 11. **Constitution Delivery Update.** When `constitution.enabled` is true, after delivering a specification (sdw-run Step 8, an sdw-batch item, or sdw-ship-pr), update the constitution through `sdw-project` before declaring delivery complete; when disabled, do nothing.
+12. **Turbo Is Explicit Only.** `sdw-run --turbo` waives only Steps 3, 5, and 7; it is never the default or auto-selected by urgency wording, and it never waives tests, security checks, or Step 8 gates.
 
 ## 🧠 MEMORY-FIRST — MANDATORY FOR EVERY SKILL
 
-Before implementing, fixing, reviewing, or orchestrating: query `sdw-memory` for related traps/gaps/patterns/errors and apply returned hints.
+Before implementing, fixing, reviewing, or orchestrating, and at spec/issue authoring and task/fix dispatch: query `sdw-memory` for related traps/gaps/patterns/errors plus constitution current-state and execution history, and apply returned hints.
 After any verified fix or newly discovered trap/gap/pattern/error: record it via `sdw-memory`. Never bypass with direct `traps.md` edits or raw `memo` calls; `sdw-memory` is the single wrapper over all store backends. Default backend is the `ws-memo` vault; select per user via `memory.backends` in `.sdw/config.json`.
 
 ## Mode Cheat Sheet

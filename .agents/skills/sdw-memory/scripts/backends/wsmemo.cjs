@@ -150,7 +150,11 @@ class WsMemoBackend extends MemoryBackend {
     try {
       const data = JSON.parse(raw);
       const list = Array.isArray(data) ? data : data.hits || data.records || data.results || [];
-      const hints = list.slice(0, limit).filter(h => h && typeof h === 'object').map(h => ({
+      // AC5: `memo forget` soft-archives (status `archived`, purged false)
+      // and `memo search` still returns archived records, so exclude them
+      // here before the limit slice so a forgotten trap never consumes a
+      // hint slot or reappears in later queryMemory/queryTraps results.
+      const hints = list.filter(h => h && typeof h === 'object' && String(h.status || '').toLowerCase() !== 'archived').slice(0, limit).map(h => ({
         source: 'ws-memo',
         id: String(h.id || h.slug || ''),
         title: String(h.title || '').slice(0, 120),
