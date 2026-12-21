@@ -568,13 +568,15 @@ function closureFindings(text) {
   return { errors, warnings };
 }
 
+const GENERIC_DOCUMENT_TOKENS = new Set(['file', 'spec', 'specification', 'name']);
+
 function conflictTokens(text) {
   const stop = new Set(['the', 'a', 'an', 'of', 'to', 'in', 'is', 'are', 'be', 'all', 'every', 'each', 'and', 'or', 'for', 'on', 'with', 'as', 'at', 'by', 'it', 'its', 'this', 'that']);
   const tokens = new Set();
   for (const raw of String(text || '').toLowerCase().match(/[a-z]+/g) || []) {
     let token = raw;
     if (token.length > 3 && token.endsWith('s') && !token.endsWith('ss')) token = token.slice(0, -1);
-    if (token.length >= 3 && !stop.has(token)) tokens.add(token);
+    if (token.length >= 3 && !stop.has(token) && !GENERIC_DOCUMENT_TOKENS.has(token)) tokens.add(token);
   }
   return tokens;
 }

@@ -609,6 +609,12 @@ function resolveStateDir(projectRoot, config = {}) {
   return path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(projectRoot, raw);
 }
 
+function resolveShipPrLogPath(projectRoot, config = {}, identity = null) {
+  const stateDir = resolveStateDir(projectRoot, config);
+  const id = identity == null ? '' : String(identity).trim();
+  return path.join(stateDir, `ship-pr-${id}.log`);
+}
+
 function listChangedPaths(executor, options = {}) {
   let out = '';
   try {
@@ -1561,8 +1567,53 @@ async function runShipPr(options = {}, customExecutor = null) {
     error: null
   };
 
-  const log = options.json ? console.error : console.log;
-  const warn = options.json ? console.error : console.warn;
+  const baseLog = options.json ? console.error : console.log;
+  const baseWarn = options.json ? console.error : console.warn;
+
+  const identity = options.runId ? String(options.runId).trim()
+    : (specSlug ? String(specSlug).trim() : null);
+  const logFilePath = (!dryRun && identity)
+    ? resolveShipPrLogPath(projectRoot, config, identity)
+    : null;
+
+  function appendToLogFile(line) {
+    if (!logFilePath) return;
+    try {
+      fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
+      fs.appendFileSync(logFilePath, String(line) + '\n', 'utf8');
+    } catch (e) {
+      // AC9: log write failures are swallowed; delivery continues.
+    }
+  }
+
+  function log(...args) {
+    const line = args.map((a) => (typeof a === 'string' ? a : (a == null ? '' : String(a)))).join(' ');
+    baseLog(...args);
+    appendToLogFile(line);
+  }
+  function warn(...args) {
+    const line = args.map((a) => (typeof a === 'string' ? a : (a == null ? '' : String(a)))).join(' ');
+    baseWarn(...args);
+    appendToLogFile(line);
+  }
+
+  // Opening line naming the active pollable log path.
+  if (logFilePath) {
+    log(`[sdw-ship-pr] progress log: ${logFilePath}`);
+  }
+
+  function runLoggedExecutor(label, cmd, opts) {
+    const startedAt = Date.now();
+    try {
+      const result = executor(cmd, opts);
+      log(`[sdw-ship-pr] ${label} finished after ${Date.now() - startedAt}ms.`);
+      return result;
+    } catch (err) {
+      const message = err && err.message ? err.message : String(err);
+      log(`[sdw-ship-pr] ${label} failed after ${Date.now() - startedAt}ms: ${message}`);
+      throw err;
+    }
+  }
 
   // Step 5 state persistence is shared by the normal delivery tail and the
   // spec 00180 already-merged early exit, so both write the same Step 8 shape.
@@ -1893,7 +1944,7 @@ async function runShipPr(options = {}, customExecutor = null) {
         const testCmd = (config.verification && config.verification.testCommand) || 'npm test';
         log(`[sdw-ship-pr] Running runAllTests test gate (${testCmd}); expected duration up to ${verificationTimeoutMs}ms (timeout budget); gate record: ${reuse.reason}.`);
         try {
-          executor(testCmd, { timeout: verificationTimeoutMs, maxBuffer: 64 * 1024 * 1024 });
+          runLoggedExecutor('runAllTests test gate', testCmd, { timeout: verificationTimeoutMs, maxBuffer: 64 * 1024 * 1024 });
           boardRow('tests', 'pass', `${testCmd} exited 0`);
         } catch (testErr) {
           failGate('tests', `runAllTests failed: ${testErr.message}`);
@@ -2799,11 +2850,11 @@ async function runShipPr(options = {}, customExecutor = null) {
               } catch (e) {
                 log('[sdw-ship-pr] Review-fix baseline capture failed; failing closed to the full test command (selector-error).');
               }
-              executor(reviewFixCommand);
+              runLoggedExecutor('reviewFixCommand', reviewFixCommand);
               if (config.runAllTests && config.enableTestingFeatures !== false) {
                 const checkFixSelection = resolveReviewFixTestCommand(beforeCheckFix);
                 const checkFixStarted = Date.now();
-                executor(reviewTestCommandOf(checkFixSelection), { maxBuffer: 64 * 1024 * 1024 });
+                runLoggedExecutor('review-fix test command', reviewTestCommandOf(checkFixSelection), { maxBuffer: 64 * 1024 * 1024 });
                 recordReviewTestSelection(checkFixSelection, Date.now() - checkFixStarted);
               }
               runReviewSecurityGate();
@@ -2886,13 +2937,13 @@ async function runShipPr(options = {}, customExecutor = null) {
               } catch (e) {
                 log('[sdw-ship-pr] Review-fix baseline capture failed; failing closed to the full test command (selector-error).');
               }
-              executor(effectiveFixCommand);
+              runLoggedExecutor('review fix command', effectiveFixCommand);
 
               if (config.runAllTests && config.enableTestingFeatures !== false) {
                 const reviewTestSelection = resolveReviewFixTestCommand(beforeReviewFix);
                 log(`[sdw-ship-pr] Verifying review fixes with test command: ${reviewTestCommandOf(reviewTestSelection)}`);
                 const reviewTestStarted = Date.now();
-                executor(reviewTestCommandOf(reviewTestSelection), { maxBuffer: 64 * 1024 * 1024 });
+                runLoggedExecutor('review-fix test command', reviewTestCommandOf(reviewTestSelection), { maxBuffer: 64 * 1024 * 1024 });
                 recordReviewTestSelection(reviewTestSelection, Date.now() - reviewTestStarted);
               }
 
@@ -3644,6 +3695,7 @@ module.exports = {
   resolveResolutionModel,
   loadConfig,
   locateStateFile,
+  resolveShipPrLogPath,
   resolvePrePrDiscovery,
   discoverPrepareObligations,
   evaluateRunStateGate,
