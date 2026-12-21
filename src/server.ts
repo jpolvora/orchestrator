@@ -2717,9 +2717,10 @@ async function createSpecDraft(
     options.createSpecDrafterRunner ??
     ((agentType: string, model: string | null) =>
       createSpecDrafterRunner({ agentType, model, maxRounds: config.maxRounds }));
-  const runner = factory(config.agentType, config.model);
   // Preflight availability before creating row (AC5).
+  let runner: AgentRunner;
   try {
+    runner = factory(config.agentType, config.model);
     await runner.checkAvailable();
   } catch (error) {
     throw new HttpError(503, 'agent_unavailable', `Generation runner unavailable: ${messageOf(error)}`);
@@ -2782,8 +2783,14 @@ function safeUpdateSpecDraft(db: Database.Database, id: string, status: string, 
       now(),
       id,
     );
-  } catch {
-    // ignore
+  } catch (err) {
+    console.log(
+      JSON.stringify({
+        level: 'warn',
+        event: 'spec_draft_update_failed',
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
   }
 }
 
@@ -2846,7 +2853,6 @@ async function answerSpecDraft(
   const config = options.specDrafter ?? resolveSpecDrafterConfig();
   // maxRounds from config
   const newRound = draft.rounds + 1;
-  const isFinal = newRound >= config.maxRounds;
 
   // Persist answers and transition to generating.
   const mergedAnswers = [...draft.answers, ...answers.map((a) => ({ ...a, round: newRound }))];
@@ -2955,11 +2961,7 @@ async function acceptSpecDraft(
       throw new HttpError(409, 'spec_draft_not_acceptable', `Draft ${id} is not acceptable`);
     }
   });
-  try {
-    acceptTx();
-  } catch (error) {
-    throw error;
-  }
+  acceptTx();
   const task = getTask(db, taskId)!;
 
   console.log(

@@ -786,7 +786,8 @@
             html2 += '<label>' + escapeHtml(q.text) +
               '<textarea data-question-id="' + escapeHtml(q.id) + '" aria-label="Answer ' + escapeHtml(q.id) + '"></textarea></label>';
           });
-          html2 += '<p><button type="submit">Submit answers</button></p></form></section>';
+          html2 += '<p><button type="submit">Submit answers</button></p></form>' +
+            '<p id="spec-draft-answers-error" class="error" role="alert"></p></section>';
         }
         // accept
         if (status === 'needs_answers' || status === 'ready') {
@@ -826,7 +827,7 @@
                   viewState.draftId = currentDraftId;
                   renderDraftPanel(pid, result.body);
                 } else {
-                  var err = document.getElementById('spec-draft-error');
+                  var err = document.getElementById('spec-draft-answers-error');
                   if (err) err.textContent = (result.body && result.body.message) || 'Answer failed.';
                 }
               });

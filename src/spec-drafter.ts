@@ -381,10 +381,21 @@ export async function runSpecDrafter(
       let specMarkdown = envelope.specMarkdown;
       if (isFinal && envelope.questions.length > 0) {
         const bullets = envelope.questions.map((q) => `- ${q.text}`).join('\n');
-        const section = `\n\n## Assumptions & Open Questions\n\n${bullets}`;
-        specMarkdown = envelope.specMarkdown.includes('## Assumptions & Open Questions')
-          ? envelope.specMarkdown
-          : `${envelope.specMarkdown.trim()}${section}`;
+        const heading = '## Assumptions & Open Questions';
+        if (specMarkdown.includes(heading)) {
+          const idx = specMarkdown.indexOf(heading);
+          const afterHeading = idx + heading.length;
+          const rest = specMarkdown.slice(afterHeading);
+          const nextHeadingMatch = rest.match(/\n## /);
+          if (nextHeadingMatch && nextHeadingMatch.index !== undefined) {
+            const insertAt = afterHeading + nextHeadingMatch.index;
+            specMarkdown = `${specMarkdown.slice(0, insertAt).trimEnd()}\n${bullets}\n${specMarkdown.slice(insertAt)}`;
+          } else {
+            specMarkdown = `${specMarkdown.trimEnd()}\n${bullets}`;
+          }
+        } else {
+          specMarkdown = `${specMarkdown.trim()}\n\n${heading}\n\n${bullets}`;
+        }
       }
       safeUpdate(
         database,

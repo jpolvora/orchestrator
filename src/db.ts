@@ -138,7 +138,7 @@ CREATE TABLE IF NOT EXISTS spec_drafts (
   model TEXT,
   rounds INTEGER NOT NULL DEFAULT 0,
   error TEXT,
-  acceptedTaskId TEXT REFERENCES tasks(id),
+  acceptedTaskId TEXT REFERENCES tasks(id) ON DELETE SET NULL,
   createdAt TEXT NOT NULL,
   updatedAt TEXT NOT NULL
 );
