@@ -306,6 +306,10 @@ function checkWorkspace(root, findings) {
     return;
   }
   for (const file of specFiles) {
+    const rawSpec = fs.readFileSync(path.join(specsDir, file), 'utf8');
+    if (!/^## Implementation Plan$/m.test(rawSpec)) {
+      continue;
+    }
     try {
       const result = validateFile(path.join(specsDir, file), { mode: 'authoring' });
       if (!result.ok) {
