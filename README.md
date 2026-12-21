@@ -202,6 +202,29 @@ optional `COORDINATOR_AGENT_TYPE` (default `opencode`) and
 follow-ups — it never executes project tasks. Restart the service after
 changing it.
 
+### AI-assisted task authoring (spec drafts)
+
+On the project page a maintainer can submit a raw human idea instead of
+hand-writing spec markdown. An orchestrator-side agent (same adapter
+registry as the coordinator) rewrites it into SDW-shaped spec markdown with
+EARS acceptance criteria and recorded assumptions, or asks grilling
+questions that the maintainer answers iteratively (cap `SPEC_DRAFT_MAX_ROUNDS`,
+default 5). Generation is a persisted async draft (`spec_drafts`) with live
+status; nothing becomes a task until the maintainer accepts, which creates a
+task with the accepted markdown as `specMarkdown`.
+
+Configuration (orchestrator host, in `orchestrator.env`):
+
+| Variable | Default | What it means |
+|---|---|---|
+| `SPEC_DRAFT_AGENT_TYPE` | `opencode` | Adapter used for drafting |
+| `SPEC_DRAFT_MODEL` | unset | Optional model override (same per-adapter overlay as coordinator) |
+| `SPEC_DRAFT_MAX_ROUNDS` | `5` | Grilling round cap; final pass records unanswered gaps as open questions |
+
+If the configured runner is unavailable at submit time, the endpoint returns
+`503` and no draft is created; manual task creation stays available. No enable
+flag is required. Restart the service after changing these.
+
 ## 2. Worker
 
 One worker daemon per agent host. It subscribes once, waits for approval,
