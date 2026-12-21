@@ -58,7 +58,8 @@ invocation (`sdw-spec`, `sdw-run`, …), which keeps the routing above. Route:
 
 Local installs (`.agents/skills/`) take priority over global (`~/.agents/skills`).
 Verify with `sdw-router scan`. Never hand-edit shipped skill files — raise fixes
-upstream in `jpolvora/spec-driven-workflow` and re-run the update.
+upstream in `jpolvora/spec-driven-workflow` (file an issue there) and re-run the
+update; the installed copy is read-only.
 
 ## 3. Core commands
 
@@ -257,6 +258,13 @@ starts. See §6.7.
   in the same delivery, and recreate early databases/worker state from scratch
   when needed. If a design choice exists only to preserve an old behavior,
   delete the old behavior instead.
+- **Installed SDW skills are read-only:** never hand-edit files under
+  `.agents/skills/`. They are vendored from the upstream
+  `jpolvora/spec-driven-workflow` repository and must always be updated from
+  there (`npx skills update -p -y`, or `npx skills add`/`install`). If a skill
+  misbehaves or a fix is needed, file an issue against the upstream repo and
+  re-run the update after it lands — do not patch the local copy. Verify with
+  `sdw-router scan` and `sdw-doctor check` after any update.
 
 ## 6. Runtime configuration reference (authoritative for values)
 
