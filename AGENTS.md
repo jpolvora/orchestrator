@@ -141,6 +141,16 @@ starts. See §6.7.
   Task (`originHandoffId`), and follow-up dispatches carry the prior handoff + evidence.
 - Coordinator agent: optional orchestrator-side agent using the same adapters to
   summarize handoffs + author follow-ups; never executes project tasks.
+- AI-assisted task authoring (00009): maintainer submits a raw idea on the
+  project page; an orchestrator-side agent (same adapter registry, not a worker
+  dispatch) rewrites it into SDW-shaped spec markdown or grilling questions;
+  persisted as `spec_drafts` (status
+  `generating|needs_answers|ready|failed|accepted`). Endpoints:
+  `POST /api/v1/projects/:id/spec-drafts`,
+  `GET /api/v1/projects/:id/spec-drafts`,
+  `GET /api/v1/spec-drafts/:id`,
+  `POST /api/v1/spec-drafts/:id/answers`,
+  `POST /api/v1/spec-drafts/:id/accept`. WS event `spec_draft:updated`.
 - Pairing: worker subscribes → pending → maintainer approves/denies → issued key
   (hash-only server-side). Denied workers get 401 on poll until approved. The
   dashboard lists pending workers with Approve/Deny and shows the one-time key
@@ -177,7 +187,14 @@ starts. See §6.7.
   `GET /api/v1/projects/:id/workspace`,
   `POST /api/v1/projects/:id/workspace/pull`.
 - SQLite (`better-sqlite3`, WAL), REST `/api/v1/*` + WS `/ws`
-  (`dispatch:cancel`, `project:configure`), systemd units.
+  (`dispatch:cancel`, `project:configure`, `spec_draft:updated`), systemd units.
+- `spec_drafts` schema: `id`, `projectId` (FK projects), `rawIdea`,
+  `title` (nullable), `generatedSpec` (nullable), `questions` JSON
+  `[{id,text}]` default `[]`, `answers` JSON `[{questionId,text,round}]`
+  default `[]`, `status` CHECK `generating|needs_answers|ready|failed|accepted`,
+  `agentType`, `model` (nullable), `rounds` INTEGER default 0, `error`
+  (nullable), `acceptedTaskId` (nullable FK tasks), `createdAt`,
+  `updatedAt`.
 - `web/`: dependency-free static SPA served by the orchestrator (`GET /` shell,
   hash routes `#/` + `#/projects/:id` + `#/runs/:dispatchId`); session cookie
   auth, API-gated reads, `run:log` WS tail with 5s polling fallback. The
@@ -268,6 +285,9 @@ the same `dist/index.js`.
 | `ORCH_DB_PATH` | no | `data/orchestrator.db` (rel. to `WorkingDirectory`) | Parent dir auto-created (`db.ts`); WAL SQLite, all durable state. |
 | `ORCH_WORKSPACE_DIR` | no | `<dirname(ORCH_DB_PATH)>/workspaces` (`:memory:` DB → `$TMPDIR/orchestrator-workspaces`; `workspace.ts: resolveWorkspaceDir`) | Tracking clones at `{dir}/{projectId}/clone`. |
 | `COORDINATOR_ENABLED` | no (off) | off unless `1\|true\|yes\|on` (trimmed, lower-cased) | §6.5. |
+| `SPEC_DRAFT_AGENT_TYPE` | no | `opencode` | §6.5b. |
+| `SPEC_DRAFT_MODEL` | no | unset | §6.5b. |
+| `SPEC_DRAFT_MAX_ROUNDS` | no | `5` | §6.5b. |
 
 ### 6.3 Worker env (`src/worker/config.ts: resolveWorkerConfig`)
 
@@ -324,6 +344,17 @@ Orchestrator-side only, disabled by default. `COORDINATOR_ENABLED` ∈
 model onto the per-adapter var (`*_MODEL` / `CUSTOM_AGENT_MODEL`) and reuses
 `createRunner` — so the same `*_BIN` vars and §6.4 rules apply **on the
 orchestrator host**. Failure never blocks worker finish/follow-up creation.
+
+### 6.5b Spec drafter env (`src/spec-drafter.ts: resolveSpecDrafterConfig`)
+
+Orchestrator-side only; no enable flag (submit-time preflight surfaces `503`
+when the runner is unavailable). `SPEC_DRAFT_AGENT_TYPE` default `opencode`;
+`SPEC_DRAFT_MODEL` optional (same per-adapter overlay as coordinator);
+`SPEC_DRAFT_MAX_ROUNDS` default `5` (positive-integer parsing with fallback).
+`createSpecDrafterRunner` overlays the model onto the per-adapter var and
+reuses `createRunner` — same `*_BIN` vars and §6.4 rules apply **on the
+orchestrator host**. Failure transitions the draft to `failed` with the error
+stored.
 
 ### 6.6 systemd constraints (`systemd/*.service`, README install steps)
 
