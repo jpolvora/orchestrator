@@ -21,6 +21,15 @@ import {
   runCoordinator,
   type CoordinatorConfig,
 } from './coordinator.js';
+import {
+  buildSpecDrafterPrompt,
+  createSpecDrafterRunner,
+  ensureOriginalIdea,
+  parseSpecDraftEnvelope,
+  resolveSpecDrafterConfig,
+  runSpecDrafter,
+  type SpecDrafterConfig,
+} from './spec-drafter.js';
 import { createEventHub, type EventHub } from './events.js';
 import { isValidBranch } from './git.js';
 import type { AgentRunner } from './worker/agent-runner.js';
@@ -36,6 +45,9 @@ import type {
   Project,
   ProjectSummary,
   ProjectWorkspace,
+  SpecDraft,
+  SpecDraftQuestion,
+  SpecDraftAnswer,
   Run,
   RunLog,
   Task,
@@ -92,6 +104,15 @@ export interface OrchestratorOptions {
    * Defaults beside the SQLite DB (tmpdir for `:memory:` databases).
    */
   workspaceDir?: string;
+  /**
+   * Spec drafter config (00009). When omitted, `SPEC_DRAFT_*` env applies.
+   */
+  specDrafter?: SpecDrafterConfig | null;
+  /** Override the spec drafter runner (tests/stubs). */
+  createSpecDrafterRunner?: (
+    agentType: string,
+    model: string | null,
+  ) => AgentRunner;
 }
 
 export function createOrchestratorServer(
@@ -282,6 +303,12 @@ async function route(
     await createTask(db, req, res, decodeURIComponent(projectTasks[1]!));
     return;
   }
+  const projectSpecDrafts = /^\/api\/v1\/projects\/([^/]+)\/spec-drafts$/.exec(path);
+  if (method === 'POST' && projectSpecDrafts) {
+    requireMaintainer(auth, req);
+    await createSpecDraft(db, hub, req, res, decodeURIComponent(projectSpecDrafts[1]!), options);
+    return;
+  }
   const taskDispatch = /^\/api\/v1\/tasks\/([^/]+)\/dispatch$/.exec(path);
   if (method === 'POST' && taskDispatch) {
     requireMaintainer(auth, req);
@@ -393,6 +420,11 @@ async function route(
     listProjectTasks(db, res, decodeURIComponent(projectTasksList[1]!));
     return;
   }
+  if (method === 'GET' && projectSpecDrafts) {
+    requireMaintainer(auth, req);
+    listProjectSpecDrafts(db, res, decodeURIComponent(projectSpecDrafts[1]!));
+    return;
+  }
   const taskById = /^\/api\/v1\/tasks\/([^/]+)$/.exec(path);
   if (method === 'GET' && taskById) {
     requireMaintainer(auth, req);
@@ -409,6 +441,25 @@ async function route(
     deleteTask(db, res, decodeURIComponent(taskById[1]!));
     return;
   }
+  const specDraftById = /^\/api\/v1\/spec-drafts\/([^/]+)$/.exec(path);
+  if (method === 'GET' && specDraftById) {
+    requireMaintainer(auth, req);
+    getSpecDraft(db, res, decodeURIComponent(specDraftById[1]!));
+    return;
+  }
+  const specDraftAnswers = /^\/api\/v1\/spec-drafts\/([^/]+)\/answers$/.exec(path);
+  if (method === 'POST' && specDraftAnswers) {
+    requireMaintainer(auth, req);
+    await answerSpecDraft(db, hub, req, res, decodeURIComponent(specDraftAnswers[1]!), options);
+    return;
+  }
+  const specDraftAccept = /^\/api\/v1\/spec-drafts\/([^/]+)\/accept$/.exec(path);
+  if (method === 'POST' && specDraftAccept) {
+    requireMaintainer(auth, req);
+    await acceptSpecDraft(db, hub, req, res, decodeURIComponent(specDraftAccept[1]!), options);
+    return;
+  }
+
   const dispatchById = /^\/api\/v1\/dispatches\/([^/]+)$/.exec(path);
   if (method === 'GET' && dispatchById) {
     requireMaintainer(auth, req);
@@ -2600,6 +2651,312 @@ function triggerCoordinatorBestEffort(
       );
     },
   );
+}
+
+
+function specDraftView(row: any): SpecDraft {
+  let questions: SpecDraftQuestion[] = [];
+  let answers: SpecDraftAnswer[] = [];
+  try {
+    questions = row.questions ? JSON.parse(row.questions) : [];
+  } catch {
+    questions = [];
+  }
+  try {
+    answers = row.answers ? JSON.parse(row.answers) : [];
+  } catch {
+    answers = [];
+  }
+  return {
+    id: row.id,
+    projectId: row.projectId,
+    rawIdea: row.rawIdea,
+    title: row.title ?? null,
+    generatedSpec: row.generatedSpec ?? null,
+    questions,
+    answers,
+    status: row.status,
+    agentType: row.agentType,
+    model: row.model ?? null,
+    rounds: row.rounds ?? 0,
+    error: row.error ?? null,
+    acceptedTaskId: row.acceptedTaskId ?? null,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function getSpecDraftRow(db: Database.Database, id: string): SpecDraft | undefined {
+  const row = db.prepare('SELECT * FROM spec_drafts WHERE id = ?').get(id);
+  return row ? specDraftView(row) : undefined;
+}
+
+async function createSpecDraft(
+  db: Database.Database,
+  hub: EventHub,
+  req: IncomingMessage,
+  res: ServerResponse,
+  projectId: string,
+  options: OrchestratorOptions,
+): Promise<void> {
+  const project = getProject(db, projectId);
+  if (!project) {
+    throw new HttpError(404, 'project_not_found', `Project ${projectId} not found`);
+  }
+  const body = await readJsonBody(req);
+  const rawIdeaValue = body.rawIdea;
+  if (typeof rawIdeaValue !== 'string' || rawIdeaValue.trim() === '') {
+    throw new HttpError(400, 'validation_failed', '"rawIdea" must be a non-empty string');
+  }
+  const rawIdea = rawIdeaValue;
+  const titleRaw = optionalString(body, 'title');
+  const title = titleRaw === null ? null : titleRaw.trim() || null;
+
+  const config = options.specDrafter ?? resolveSpecDrafterConfig();
+  const factory =
+    options.createSpecDrafterRunner ??
+    ((agentType: string, model: string | null) =>
+      createSpecDrafterRunner({ agentType, model, maxRounds: config.maxRounds }));
+  const runner = factory(config.agentType, config.model);
+  // Preflight availability before creating row (AC5).
+  try {
+    await runner.checkAvailable();
+  } catch (error) {
+    throw new HttpError(503, 'agent_unavailable', `Generation runner unavailable: ${messageOf(error)}`);
+  }
+
+  const id = randomUUID();
+  const ts = now();
+  db.prepare(
+    `INSERT INTO spec_drafts (id, projectId, rawIdea, title, status, agentType, model, rounds, createdAt, updatedAt)
+     VALUES (?, ?, ?, ?, 'generating', ?, ?, 0, ?, ?)`,
+  ).run(id, projectId, rawIdea, title, config.agentType, config.model, ts, ts);
+  const draft = getSpecDraftRow(db, id)!;
+
+  // Detached run (AC1).
+  void runSpecDrafter(
+    { rawIdea, title, draftId: id },
+    db,
+    config,
+    (agentType: string, model: string | null) =>
+      factory(agentType, model),
+  )
+    .then((envelope) => {
+      const updated = getSpecDraftRow(db, id);
+      const status = updated ? updated.status : (envelope.questions.length > 0 ? 'needs_answers' : 'ready');
+      console.log(
+        JSON.stringify({
+          level: 'info',
+          event: status === 'needs_answers' ? 'spec_draft_needs_answers' : 'spec_draft_ready',
+          draftId: id,
+          round: 0,
+          questions: envelope.questions.length,
+        }),
+      );
+      hub.broadcast('spec_draft:updated', { draftId: id, projectId, status });
+    })
+    .catch((error: unknown) => {
+      console.log(
+        JSON.stringify({
+          level: 'warn',
+          event: 'spec_draft_failed',
+          draftId: id,
+          error: messageOf(error),
+        }),
+      );
+      safeUpdateSpecDraft(db, id, 'failed', messageOf(error));
+      hub.broadcast('spec_draft:updated', { draftId: id, projectId, status: 'failed' });
+    });
+
+  hub.broadcast('spec_draft:updated', { draftId: id, projectId, status: 'generating' });
+  json(res, 201, draft);
+}
+
+function safeUpdateSpecDraft(db: Database.Database, id: string, status: string, error: string | null): void {
+  try {
+    db.prepare('UPDATE spec_drafts SET status = ?, error = ?, updatedAt = ? WHERE id = ?').run(
+      status,
+      error,
+      now(),
+      id,
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function listProjectSpecDrafts(
+  db: Database.Database,
+  res: ServerResponse,
+  projectId: string,
+): void {
+  if (!getProject(db, projectId)) {
+    throw new HttpError(404, 'project_not_found', `Project ${projectId} not found`);
+  }
+  const rows = db
+    .prepare('SELECT * FROM spec_drafts WHERE projectId = ? ORDER BY createdAt DESC, rowid DESC')
+    .all(projectId) as any[];
+  json(res, 200, rows.map(specDraftView));
+}
+
+function getSpecDraft(db: Database.Database, res: ServerResponse, id: string): void {
+  const draft = getSpecDraftRow(db, id);
+  if (!draft) {
+    throw new HttpError(404, 'spec_draft_not_found', `Spec draft ${id} not found`);
+  }
+  json(res, 200, draft);
+}
+
+
+
+async function answerSpecDraft(
+  db: Database.Database,
+  hub: EventHub,
+  req: IncomingMessage,
+  res: ServerResponse,
+  id: string,
+  options: OrchestratorOptions,
+): Promise<void> {
+  const draft = getSpecDraftRow(db, id);
+  if (!draft) {
+    throw new HttpError(404, 'spec_draft_not_found', `Spec draft ${id} not found`);
+  }
+  if (draft.status !== 'needs_answers') {
+    throw new HttpError(409, 'spec_draft_not_answerable', `Draft ${id} is not awaiting answers`);
+  }
+  const body = await readJsonBody(req);
+  const answersRaw = body.answers;
+  if (!Array.isArray(answersRaw)) {
+    throw new HttpError(400, 'validation_failed', '"answers" must be an array');
+  }
+  const answers: SpecDraftAnswer[] = answersRaw.map((a: any, idx: number) => {
+    if (!a || typeof a !== 'object') {
+      throw new HttpError(400, 'validation_failed', `answers[${idx}] must be an object`);
+    }
+    const questionId = typeof a.questionId === 'string' ? a.questionId.trim() : '';
+    const text = typeof a.text === 'string' ? a.text.trim() : '';
+    if (!questionId || !text) {
+      throw new HttpError(400, 'validation_failed', `answers[${idx}] requires questionId and text`);
+    }
+    return { questionId, text };
+  });
+
+  const config = options.specDrafter ?? resolveSpecDrafterConfig();
+  // maxRounds from config
+  const newRound = draft.rounds + 1;
+  const isFinal = newRound >= config.maxRounds;
+
+  // Persist answers and transition to generating.
+  const mergedAnswers = [...draft.answers, ...answers.map((a) => ({ ...a, round: newRound }))];
+  const ts = now();
+  db.prepare(
+    `UPDATE spec_drafts SET answers = ?, rounds = ?, status = 'generating', error = NULL, updatedAt = ? WHERE id = ?`,
+  ).run(JSON.stringify(mergedAnswers), newRound, ts, id);
+
+  const factory =
+    options.createSpecDrafterRunner ??
+    ((agentType: string, model: string | null) =>
+      createSpecDrafterRunner({ agentType, model, maxRounds: config.maxRounds }));
+
+  // Determine prior draft: prefer generatedSpec if present, else null.
+  const priorDraft = draft.generatedSpec ?? null;
+
+  void runSpecDrafter(
+    {
+      rawIdea: draft.rawIdea,
+      title: draft.title,
+      priorDraft,
+      questions: draft.questions,
+      answers: mergedAnswers,
+      round: newRound,
+      maxRounds: config.maxRounds,
+      draftId: id,
+    },
+    db,
+    config,
+    (agentType: string, model: string | null) => factory(agentType, model),
+  )
+    .then((envelope) => {
+      const updated = getSpecDraftRow(db, id);
+      const status = updated ? updated.status : (envelope.questions.length > 0 ? 'needs_answers' : 'ready');
+      console.log(
+        JSON.stringify({
+          level: 'info',
+          event: status === 'needs_answers' ? 'spec_draft_needs_answers' : 'spec_draft_ready',
+          draftId: id,
+          round: newRound,
+          questions: envelope.questions.length,
+        }),
+      );
+      hub.broadcast('spec_draft:updated', { draftId: id, projectId: draft.projectId, status });
+    })
+    .catch((error: unknown) => {
+      console.log(
+        JSON.stringify({
+          level: 'warn',
+          event: 'spec_draft_failed',
+          draftId: id,
+          error: messageOf(error),
+        }),
+      );
+      safeUpdateSpecDraft(db, id, 'failed', messageOf(error));
+      hub.broadcast('spec_draft:updated', { draftId: id, projectId: draft.projectId, status: 'failed' });
+    });
+
+  hub.broadcast('spec_draft:updated', { draftId: id, projectId: draft.projectId, status: 'generating' });
+  const updated = getSpecDraftRow(db, id)!;
+  json(res, 202, updated);
+}
+
+async function acceptSpecDraft(
+  db: Database.Database,
+  hub: EventHub,
+  req: IncomingMessage,
+  res: ServerResponse,
+  id: string,
+  options: OrchestratorOptions,
+): Promise<void> {
+  const draft = getSpecDraftRow(db, id);
+  if (!draft) {
+    throw new HttpError(404, 'spec_draft_not_found', `Spec draft ${id} not found`);
+  }
+  if (draft.status === 'accepted') {
+    throw new HttpError(409, 'spec_draft_already_accepted', `Draft ${id} already accepted`);
+  }
+  if (draft.status === 'generating' || draft.status === 'failed') {
+    throw new HttpError(409, 'spec_draft_not_acceptable', `Draft ${id} is not ready to accept`);
+  }
+  const body = await readJsonBody(req);
+  const title = requireString(body, 'title');
+  const specMarkdownRaw = requireString(body, 'specMarkdown');
+
+  // Ensure original idea guarantee (AC12).
+  const specMarkdown = ensureOriginalIdea(specMarkdownRaw, draft.rawIdea);
+
+  // Create task (reuse existing task creation path).
+  const taskId = randomUUID();
+  const ts = now();
+  db.prepare(
+    `INSERT INTO tasks (id, projectId, title, specMarkdown, status, createdAt, updatedAt)
+     VALUES (?, ?, ?, ?, 'backlog', ?, ?)`,
+  ).run(taskId, draft.projectId, title, specMarkdown, ts, ts);
+  const task = getTask(db, taskId)!;
+
+  // Transition draft to accepted.
+  db.prepare(
+    `UPDATE spec_drafts SET status = 'accepted', acceptedTaskId = ?, title = ?, generatedSpec = COALESCE(generatedSpec, ?), updatedAt = ? WHERE id = ?`,
+  ).run(taskId, title, specMarkdown, ts, id);
+
+  console.log(
+    JSON.stringify({
+      level: 'info',
+      event: 'spec_draft_accepted',
+      draftId: id,
+      taskId,
+    }),
+  );
+  hub.broadcast('spec_draft:updated', { draftId: id, projectId: draft.projectId, status: 'accepted' });
+  json(res, 201, task);
 }
 
 function messageOf(error: unknown): string {

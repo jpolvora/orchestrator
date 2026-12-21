@@ -181,3 +181,40 @@ export interface AgentDescriptor {
   /** Model configured for this agentType (per-adapter env), when set. */
   model: string | null;
 }
+
+
+export type SpecDraftStatus =
+  | 'generating'
+  | 'needs_answers'
+  | 'ready'
+  | 'failed'
+  | 'accepted';
+
+export interface SpecDraftQuestion {
+  id: string;
+  text: string;
+}
+
+export interface SpecDraftAnswer {
+  questionId: string;
+  text: string;
+  round?: number;
+}
+
+export interface SpecDraft {
+  id: string;
+  projectId: string;
+  rawIdea: string;
+  title: string | null;
+  generatedSpec: string | null;
+  questions: SpecDraftQuestion[];
+  answers: SpecDraftAnswer[];
+  status: SpecDraftStatus;
+  agentType: string;
+  model: string | null;
+  rounds: number;
+  error: string | null;
+  acceptedTaskId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}

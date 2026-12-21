@@ -7,19 +7,45 @@ type: feature
 status: awaiting-approval
 specDate: 2026-12-13
 ---
-# Specification — AI-Assisted Task Authoring from Raw Ideas
+# AI-assisted task authoring v0.0.1: raw idea in, well-formed spec out
 
 ## Description
 
-Today a maintainer creates a task by hand-writing full spec markdown in the dashboard task form (`title` + `specMarkdown` textarea, `POST /api/v1/projects/:id/tasks`); dispatch refuses an empty spec, and the worker agent receives exactly what was typed. A raw human idea ("add dark mode", "fix the flaky login") therefore either never becomes a task or becomes an underspecified task whose vague prompt produces poor agent work and follow-up churn. There is no guided step that turns an idea into a well-formed spec before dispatch.
+Today a maintainer creates a task by hand-writing full spec markdown in the dashboard task form (`title` + `specMarkdown` textarea, `POST /api/v1/projects/:id/tasks`); dispatch refuses an empty spec, and the worker agent receives exactly what was typed. A raw human idea ("add dark mode", "fix the flaky login") therefore either does not become a task or becomes an underspecified task whose vague prompt produces poor agent work and follow-up churn. There is no guided step that turns an idea into a well-formed spec before dispatch.
 
-This spec adds that step to the project page: the maintainer submits a **raw human idea** (plus an optional working title) and an **orchestrator-side agent** — run through the existing adapter registry (`createRunner`, the same pattern as the coordinator in `src/coordinator.ts`), never as a worker dispatch — rewrites it into SDW-shaped spec markdown suitable as the task's `specMarkdown`: description/context, EARS acceptance criteria (at most 15, atomic), and recorded assumptions. When the idea has gaps, the agent must not invent facts; it returns **grilling questions** instead, the dashboard renders them as an answer form, the maintainer answers, and the agent regenerates — iteratively, until it reports no further questions or the round cap is reached. Generation is a **persisted async draft** (`spec_drafts` row: `generating → needs_answers → ready`, or `failed`), so it survives page reloads, shows live status, and never holds an HTTP request open for the duration of a CLI run. The UI shows the **original idea beside the resulting spec**. Nothing becomes a task until the maintainer explicitly accepts: accept creates the task with the (possibly hand-edited) generated markdown as `specMarkdown`, marks the draft `accepted`, and from there the existing dispatch flow is unchanged. The generated spec is task markdown for the dispatch prompt — it is **not** a `.sdw/specs/NNNNN-*.md` registry file and never touches the project repo, a worktree, or the dispatch tables. The existing manual title+markdown flow stays fully available as the fallback and as the post-creation edit path, so task creation is never blocked by agent availability.
+This spec adds that step to the project page: the maintainer submits a **raw human idea** (plus an optional working title) and an **orchestrator-side agent** — run through the existing adapter registry (`createRunner`, the same pattern as the coordinator in `src/coordinator.ts`), not as a worker dispatch — rewrites it into SDW-shaped spec markdown suitable as the task's `specMarkdown`: description/context, EARS acceptance criteria (at most 15, atomic), and recorded assumptions. When the idea has gaps, the agent does not invent facts; it returns **grilling questions** instead, the dashboard renders them as an answer form, the maintainer answers, and the agent regenerates — iteratively, until it reports no further questions or the round cap is reached. Generation is a **persisted async draft** (`spec_drafts` row: `generating → needs_answers → ready`, or `failed`), so it survives page reloads, shows live status, and does not hold an HTTP request open for the duration of a CLI run. The UI shows the **original idea beside the resulting spec**. Nothing becomes a task until the maintainer explicitly accepts: accept creates the task with the (possibly hand-edited) generated markdown as `specMarkdown`, marks the draft `accepted`, and from there the existing dispatch flow is unchanged. The generated spec is task markdown for the dispatch prompt — it is **not** a `.sdw/specs/NNNNN-*.md` registry file and does not touch the project repo, a worktree, or the dispatch tables. The existing manual title+markdown flow stays fully available as the fallback and as the post-creation edit path, so task creation is not blocked by agent availability.
 
 ### Design Intent
 
 Mirror the SDW authoring lifecycle the maintainers already use for repo specs (`draft → questions/grilling → ready → explicit approval`) at task scale, reusing proven machinery instead of inventing a parallel one: the coordinator proves orchestrator-side agents through `createRunner` in a temp directory; the run view proves live status over WS with a polling fallback; persistence fits agent latency (CLI runs take seconds-to-minutes, drafts must outlive the tab that started them). Explicit accept keeps a human accountable for the exact prompt a worker will execute — the same reason a spec needs maintainer sign-off before `ready-to-implement` — and stores the raw idea verbatim inside the accepted spec so provenance travels with the task into every dispatch prompt. Generation is text-only and repo-blind by construction: no checkout, no slot consumption, no delivery branch, so drafting can happen before a project is even prepared on a worker.
 
-## Acceptance Criteria
+### Scope & decisions
+
+Goal: turn a raw human idea into a well-formed SDW spec draft.
+Why: vague prompts produce poor agent work and follow-up churn.
+User-visible change: a draft panel on the project page with grilling Q&A and accept.
+Scope: orchestrator-side drafting only, persisted async drafts.
+Out of scope: worker-side drafting, registry files, auto-dispatch.
+Human-owned decisions: maintainer accepts the final spec text.
+
+## Implementation Plan
+
+### Ordered steps
+
+1. Add `spec_drafts` schema and maintainer endpoints.
+   Done when: table and routes exist with auth.
+2. Implement `src/spec-drafter.ts` mirroring coordinator.
+   Done when: runner returns parsed envelope or failed.
+3. Wire dashboard draft panel and polling.
+   Done when: UI shows status, questions, and accept.
+
+### Invariants & Edge Cases
+
+- Draft regeneration is single-flight per draft.
+- Raw idea is stored verbatim and prepended on accept.
+- Parse failures leave no partial spec.
+
+### Acceptance Criteria
 
 - AC1: When a maintainer submits a raw idea for a project, the system shall create a persisted spec draft with status `generating` and start an orchestrator-side agent run for that draft without holding the submit request open.
 - AC2: The generation agent shall be instructed with the raw idea (and, on later rounds, the prior draft plus the maintainer's answers) to return a JSON envelope containing a proposed `title`, SDW-shaped `specMarkdown` with EARS acceptance criteria and recorded assumptions, and structured grilling `questions`, and shall be instructed to ask questions instead of inventing facts for any gap.

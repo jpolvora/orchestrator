@@ -123,6 +123,26 @@ CREATE INDEX IF NOT EXISTS idx_runs_dispatchId ON runs(dispatchId);
 CREATE INDEX IF NOT EXISTS idx_run_logs_runId_createdAt ON run_logs(runId, createdAt);
 CREATE INDEX IF NOT EXISTS idx_handoffs_taskId_createdAt ON handoffs(taskId, createdAt);
 CREATE INDEX IF NOT EXISTS idx_handoffs_dispatchId ON handoffs(dispatchId);
+
+CREATE TABLE IF NOT EXISTS spec_drafts (
+  id TEXT PRIMARY KEY,
+  projectId TEXT NOT NULL REFERENCES projects(id),
+  rawIdea TEXT NOT NULL,
+  title TEXT,
+  generatedSpec TEXT,
+  questions TEXT NOT NULL DEFAULT '[]',
+  answers TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'generating'
+    CHECK (status IN ('generating', 'needs_answers', 'ready', 'failed', 'accepted')),
+  agentType TEXT NOT NULL DEFAULT 'opencode',
+  model TEXT,
+  rounds INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  acceptedTaskId TEXT REFERENCES tasks(id),
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_spec_drafts_projectId_createdAt ON spec_drafts(projectId, createdAt);
 `;
 
 /**
