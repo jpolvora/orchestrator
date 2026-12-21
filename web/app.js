@@ -710,6 +710,8 @@
       app.innerHTML = html;
 
       var currentDraftId = openDraft ? openDraft.id : null;
+      var lastRenderedUpdatedAt = openDraft ? openDraft.updatedAt : null;
+      var draftStatus = openDraft ? openDraft.status : null;
       viewState.draftId = currentDraftId;
 
       function refreshDraft() {
@@ -718,7 +720,10 @@
           .then(function (result) {
             if (viewState.name !== 'project' || viewState.draftId !== currentDraftId) return;
             if (result.status === 200 && result.body) {
-              renderDraftPanel(projectId, result.body);
+              if (result.body.updatedAt !== lastRenderedUpdatedAt) {
+                lastRenderedUpdatedAt = result.body.updatedAt;
+                renderDraftPanel(projectId, result.body);
+              }
             }
             return null;
           });
@@ -727,6 +732,10 @@
       function renderDraftPanel(pid, draft) {
         var body = document.getElementById('spec-draft-body');
         if (!body) return;
+        if (draft) {
+          lastRenderedUpdatedAt = draft.updatedAt;
+          draftStatus = draft.status;
+        }
         if (!draft) {
           body.innerHTML =
             '<form id="spec-draft-form"><label>Raw idea <textarea id="spec-draft-idea" aria-label="Raw idea" required></textarea></label>' +
@@ -856,7 +865,7 @@
 
       // polling while generating
       timers.push(setInterval(function () {
-        if (viewState.name === 'project' && currentDraftId) {
+        if (viewState.name === 'project' && currentDraftId && draftStatus === 'generating') {
           refreshDraft().catch(function () {});
         }
       }, 5000));

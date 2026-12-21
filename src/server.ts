@@ -2736,10 +2736,12 @@ async function createSpecDraft(
   // Detached run (AC1).
   void runSpecDrafter(
     { rawIdea, title, draftId: id },
-    db,
-    config,
-    (agentType: string, model: string | null) =>
-      factory(agentType, model),
+    {
+      db,
+      config,
+      runnerFactory: (agentType: string, model: string | null) =>
+        factory(agentType, model),
+    },
   )
     .then((envelope) => {
       const updated = getSpecDraftRow(db, id);
@@ -2849,9 +2851,12 @@ async function answerSpecDraft(
   // Persist answers and transition to generating.
   const mergedAnswers = [...draft.answers, ...answers.map((a) => ({ ...a, round: newRound }))];
   const ts = now();
-  db.prepare(
-    `UPDATE spec_drafts SET answers = ?, rounds = ?, status = 'generating', error = NULL, updatedAt = ? WHERE id = ?`,
+  const claim = db.prepare(
+    `UPDATE spec_drafts SET answers = ?, rounds = ?, status = 'generating', error = NULL, updatedAt = ? WHERE id = ? AND status = 'needs_answers'`,
   ).run(JSON.stringify(mergedAnswers), newRound, ts, id);
+  if (claim.changes !== 1) {
+    throw new HttpError(409, 'spec_draft_not_answerable', `Draft ${id} is not awaiting answers`);
+  }
 
   const factory =
     options.createSpecDrafterRunner ??
@@ -2872,9 +2877,11 @@ async function answerSpecDraft(
       maxRounds: config.maxRounds,
       draftId: id,
     },
-    db,
-    config,
-    (agentType: string, model: string | null) => factory(agentType, model),
+    {
+      db,
+      config,
+      runnerFactory: (agentType: string, model: string | null) => factory(agentType, model),
+    },
   )
     .then((envelope) => {
       const updated = getSpecDraftRow(db, id);
@@ -2933,19 +2940,27 @@ async function acceptSpecDraft(
   // Ensure original idea guarantee (AC12).
   const specMarkdown = ensureOriginalIdea(specMarkdownRaw, draft.rawIdea);
 
-  // Create task (reuse existing task creation path).
+  // Create task (reuse existing task creation path) and transition draft atomically.
   const taskId = randomUUID();
   const ts = now();
-  db.prepare(
-    `INSERT INTO tasks (id, projectId, title, specMarkdown, status, createdAt, updatedAt)
-     VALUES (?, ?, ?, ?, 'backlog', ?, ?)`,
-  ).run(taskId, draft.projectId, title, specMarkdown, ts, ts);
+  const acceptTx = db.transaction(() => {
+    db.prepare(
+      `INSERT INTO tasks (id, projectId, title, specMarkdown, status, createdAt, updatedAt)
+       VALUES (?, ?, ?, ?, 'backlog', ?, ?)`,
+    ).run(taskId, draft.projectId, title, specMarkdown, ts, ts);
+    const guard = db.prepare(
+      `UPDATE spec_drafts SET status = 'accepted', acceptedTaskId = ?, title = ?, generatedSpec = COALESCE(generatedSpec, ?), updatedAt = ? WHERE id = ? AND status IN ('needs_answers', 'ready')`,
+    ).run(taskId, title, specMarkdown, ts, id);
+    if (guard.changes !== 1) {
+      throw new HttpError(409, 'spec_draft_not_acceptable', `Draft ${id} is not acceptable`);
+    }
+  });
+  try {
+    acceptTx();
+  } catch (error) {
+    throw error;
+  }
   const task = getTask(db, taskId)!;
-
-  // Transition draft to accepted.
-  db.prepare(
-    `UPDATE spec_drafts SET status = 'accepted', acceptedTaskId = ?, title = ?, generatedSpec = COALESCE(generatedSpec, ?), updatedAt = ? WHERE id = ?`,
-  ).run(taskId, title, specMarkdown, ts, id);
 
   console.log(
     JSON.stringify({

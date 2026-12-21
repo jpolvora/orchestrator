@@ -440,3 +440,8 @@ test('AC14 regression: prepare assignment and pull tracking', async () => {
     await harness.stop();
   }
 });
+
+test('spec draft polling gated on generating status (CR-001)', () => {
+  assert.match(appJs, /currentDraftId && draftStatus === 'generating'/);
+  assert.match(appJs, /result\.body\.updatedAt !== lastRenderedUpdatedAt/);
+});

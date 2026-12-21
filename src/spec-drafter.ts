@@ -31,11 +31,9 @@ export interface SpecDrafterPromptInput {
   rawIdea: string;
   title?: string | null;
   priorDraft?: string | null;
-  priorSpec?: string | null;
   questions?: SpecDrafterQuestion[] | null;
   answers?: SpecDrafterAnswer[] | null;
   round?: number;
-  currentRound?: number;
   maxRounds?: number;
 }
 
@@ -88,18 +86,8 @@ function normalizeAnswers(input: SpecDrafterPromptInput): SpecDrafterAnswer[] {
   return raw
     .map((a: any) => {
       if (!a || typeof a !== 'object') return null;
-      const questionId =
-        typeof a.questionId === 'string'
-          ? a.questionId
-          : typeof a.id === 'string'
-            ? a.id
-            : '';
-      const text =
-        typeof a.text === 'string'
-          ? a.text
-          : typeof a.answer === 'string'
-            ? a.answer
-            : '';
+      const questionId = typeof a.questionId === 'string' ? a.questionId : '';
+      const text = typeof a.text === 'string' ? a.text : '';
       if (!questionId.trim() || !text.trim()) return null;
       const out: SpecDrafterAnswer = { questionId: questionId.trim(), text: text.trim() };
       if (typeof a.round === 'number') out.round = a.round;
@@ -111,17 +99,10 @@ function normalizeAnswers(input: SpecDrafterPromptInput): SpecDrafterAnswer[] {
 export function buildSpecDrafterPrompt(input: SpecDrafterPromptInput): string {
   const rawIdea = String(input.rawIdea ?? '');
   const title = (input.title ?? '').toString().trim() || null;
-  const priorDraft = String(
-    input.priorDraft ?? input.priorSpec ?? '',
-  ).trim() || null;
+  const priorDraft = String(input.priorDraft ?? '').trim() || null;
   const questions = Array.isArray(input.questions) ? input.questions : [];
   const answers = normalizeAnswers(input);
-  const round =
-    typeof input.round === 'number'
-      ? input.round
-      : typeof input.currentRound === 'number'
-        ? input.currentRound
-        : 0;
+  const round = typeof input.round === 'number' ? input.round : 0;
   const maxRounds =
     typeof input.maxRounds === 'number' && input.maxRounds > 0
       ? input.maxRounds
@@ -307,90 +288,28 @@ export function ensureOriginalIdea(specMarkdown: string, rawIdea: string): strin
   return `## Original idea\n\n${rawIdea}${body}`.trim();
 }
 
-function normalizeRunArgs(
-  input: SpecDrafterRunInput,
-  db?: any,
-  config?: any,
-  runnerFactory?: any,
-): {
-  db: Database.Database | null;
-  config: SpecDrafterConfig;
-  runnerFactory: ((agentType: string, model: string | null) => AgentRunner) | null;
-} {
-  let database: Database.Database | null = null;
-  let cfg: SpecDrafterConfig | null = null;
-  let factory: ((agentType: string, model: string | null) => AgentRunner) | null = null;
-  let opts: any = {};
-
-  const consider = (value: any) => {
-    if (value === undefined || value === null) return;
-    if (typeof value === 'function') {
-      factory = value as any;
-      return;
-    }
-    if (typeof value === 'object') {
-      if (typeof value.prepare === 'function') {
-        database = value as Database.Database;
-        return;
-      }
-      if (value.agentType !== undefined || value.maxRounds !== undefined || value.model !== undefined) {
-        cfg = value as SpecDrafterConfig;
-        return;
-      }
-      opts = { ...opts, ...value };
-    }
-  };
-
-  consider(db);
-  consider(config);
-  consider(runnerFactory);
-
-  if (opts.db) consider(opts.db);
-  if (opts.config) consider(opts.config);
-  if (opts.runnerFactory || opts.createRunner || opts.createSpecDrafterRunner) {
-    const f = opts.runnerFactory || opts.createRunner || opts.createSpecDrafterRunner;
-    if (typeof f === 'function') factory = f;
-  }
-
-  const resolvedConfig =
-    cfg ??
-    (opts.agentType !== undefined
-      ? {
-          agentType: opts.agentType,
-          model: opts.model ?? null,
-          maxRounds: parsePositiveInt(opts.maxRounds, 5),
-        }
-      : resolveSpecDrafterConfig(process.env));
-
-  if (resolvedConfig && (typeof resolvedConfig.maxRounds !== 'number' || !Number.isInteger(resolvedConfig.maxRounds) || resolvedConfig.maxRounds <= 0)) {
-    resolvedConfig.maxRounds = parsePositiveInt(resolvedConfig.maxRounds, 5);
-    if (resolvedConfig.maxRounds <= 0) resolvedConfig.maxRounds = 5;
-  }
-
-  return { db: database, config: resolvedConfig, runnerFactory: factory };
-}
-
 function safeUpdate(db: Database.Database | null, sql: string, params: any[]): void {
   if (!db) return;
   try {
     db.prepare(sql).run(...params);
-  } catch {
-    // Table may not exist in older schemas; ignore.
+  } catch (error) {
+    console.log(
+      JSON.stringify({
+        level: 'warn',
+        event: 'spec_draft_update_failed',
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
   }
 }
 
 export async function runSpecDrafter(
   input: SpecDrafterRunInput,
-  db?: any,
-  config?: any,
-  runnerFactory?: any,
+  deps: { db?: Database.Database | null; config?: SpecDrafterConfig; runnerFactory?: (agentType: string, model: string | null) => AgentRunner } = {},
 ): Promise<SpecDraftEnvelope> {
-  const { db: database, config: resolvedConfig, runnerFactory: factory } = normalizeRunArgs(
-    input,
-    db,
-    config,
-    runnerFactory,
-  );
+  const database = deps.db ?? null;
+  const resolvedConfig = deps.config ?? resolveSpecDrafterConfig(process.env);
+  const factory = deps.runnerFactory ?? null;
 
   const resolvedFactory =
     factory ??
@@ -447,12 +366,7 @@ export async function runSpecDrafter(
 
     if (database && input.draftId) {
       const ts = new Date().toISOString();
-      const round =
-        typeof input.round === 'number'
-          ? input.round
-          : typeof input.currentRound === 'number'
-            ? input.currentRound
-            : 0;
+      const round = typeof input.round === 'number' ? input.round : 0;
       const maxRounds =
         typeof input.maxRounds === 'number' && input.maxRounds > 0
           ? input.maxRounds
@@ -464,12 +378,20 @@ export async function runSpecDrafter(
           ? 'needs_answers'
           : 'ready';
       const questionsToStore = status === 'ready' ? [] : envelope.questions;
+      let specMarkdown = envelope.specMarkdown;
+      if (isFinal && envelope.questions.length > 0) {
+        const bullets = envelope.questions.map((q) => `- ${q.text}`).join('\n');
+        const section = `\n\n## Assumptions & Open Questions\n\n${bullets}`;
+        specMarkdown = envelope.specMarkdown.includes('## Assumptions & Open Questions')
+          ? envelope.specMarkdown
+          : `${envelope.specMarkdown.trim()}${section}`;
+      }
       safeUpdate(
         database,
         `UPDATE spec_drafts SET title = ?, generatedSpec = ?, questions = ?, status = ?, error = NULL, updatedAt = ? WHERE id = ?`,
         [
           envelope.title,
-          envelope.specMarkdown,
+          specMarkdown,
           JSON.stringify(questionsToStore),
           status,
           ts,

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { openDatabase } from '../dist/db.js';
 import { createOrchestratorServer } from '../dist/server.js';
-import { ensureOriginalIdea, stripOriginalIdeaSection } from '../dist/spec-drafter.js';
+import { ensureOriginalIdea, runSpecDrafter, stripOriginalIdeaSection } from '../dist/spec-drafter.js';
 
 const ADMIN_PASSWORD = 'test-spec-draft-password';
 
@@ -58,13 +58,6 @@ async function waitFor(fn, timeoutMs = 10000, intervalMs = 25) {
     if (Date.now() - started > timeoutMs) throw new Error('Timed out waiting');
     await sleep(intervalMs);
   }
-}
-
-async function login(base) {
-  const r = await api(base, 'POST', '/api/v1/auth/login', { password: ADMIN_PASSWORD });
-  assert.equal(r.status, 200);
-  const cookie = r.headers.getSetCookie()[0].split(';')[0];
-  return cookie;
 }
 
 // stub runner factory helpers
@@ -156,6 +149,8 @@ test('AC round cap: final pass ready after cap', async () => {
     const d = (await api(harness.base, 'GET', `/api/v1/spec-drafts/${draft.id}`)).body;
     assert.equal(d.status, 'ready');
     assert.equal(d.rounds, 2);
+    assert.match(d.generatedSpec, /Assumptions & Open Questions/);
+    assert.match(d.generatedSpec, /gap\?/);
   } finally {
     await harness.stop();
   }
@@ -232,12 +227,34 @@ test('AC acceptance original-idea guarantee + double-accept rejection', async ()
   }
 });
 
+test('AC concurrent accept creates no second task', async () => {
+  const stub = makeStubRunner({ title: 'T', specMarkdown: '## Description\nfoo', questions: [] });
+  const harness = await startHarness({ serverOptions: { specDrafter: { agentType: 'opencode', model: null, maxRounds: 5 }, createSpecDrafterRunner: () => stub } });
+  try {
+    const project = (await api(harness.base, 'POST', '/api/v1/projects', { name: 'p' })).body;
+    const draft = (await api(harness.base, 'POST', `/api/v1/projects/${project.id}/spec-drafts`, { rawIdea: 'raw idea text' })).body;
+    await waitFor(async () => {
+      const d = (await api(harness.base, 'GET', `/api/v1/spec-drafts/${draft.id}`)).body;
+      return d.status === 'ready' ? d : null;
+    });
+    const [a, b] = await Promise.all([
+      api(harness.base, 'POST', `/api/v1/spec-drafts/${draft.id}/accept`, { title: 'T1', specMarkdown: '## Description\nfoo' }),
+      api(harness.base, 'POST', `/api/v1/spec-drafts/${draft.id}/accept`, { title: 'T2', specMarkdown: '## Description\nbar' }),
+    ]);
+    const statuses = [a.status, b.status].sort();
+    assert.deepEqual(statuses, [201, 409]);
+    const tasks = await api(harness.base, 'GET', `/api/v1/projects/${project.id}/tasks`);
+    assert.equal(tasks.body.length, 1);
+  } finally {
+    await harness.stop();
+  }
+});
+
 test('AC authentication: endpoints 401 without session', async () => {
   const harness = await startHarness({ auth: true, serverOptions: { specDrafter: { agentType: 'opencode', model: null, maxRounds: 5 }, createSpecDrafterRunner: () => makeStubRunner({ title: 'T', specMarkdown: 'x', questions: [] }) } });
   try {
-    const project = (await api(harness.base, 'POST', '/api/v1/projects', { name: 'p' })).body;
     // project creation itself requires auth -> 401 without cookie
-    // Use a project created via DB? Instead test endpoints with a known nonexistent draft -> 401 not 404
+    assert.equal((await api(harness.base, 'POST', '/api/v1/projects', { name: 'p' })).status, 401);
     let r = await api(harness.base, 'POST', '/api/v1/projects/p1/spec-drafts', { rawIdea: 'idea' });
     assert.equal(r.status, 401);
     r = await api(harness.base, 'GET', '/api/v1/spec-drafts/abc');
@@ -251,6 +268,37 @@ test('AC authentication: endpoints 401 without session', async () => {
   } finally {
     await harness.stop();
   }
+});
+
+test('runSpecDrafter accepts deps object (no normalizeRunArgs aliases)', async () => {
+  const runner = makeStubRunner({ title: 'T', specMarkdown: '## Description\nx', questions: [] });
+  const envelope = await runSpecDrafter(
+    { rawIdea: 'idea' },
+    { config: { agentType: 'opencode', model: null, maxRounds: 5 }, runnerFactory: () => runner },
+  );
+  assert.equal(envelope.title, 'T');
+  assert.match(envelope.specMarkdown, /## Description/);
+});
+
+test('safeUpdate logs on db error (CR-005)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestrator-specdrafts-'));
+  const db = openDatabase(join(dir, 'test.db'));
+  db.exec('DROP TABLE spec_drafts');
+  const runner = makeStubRunner({ title: 'T', specMarkdown: '## Description\nx', questions: [] });
+  const logs = [];
+  const orig = console.log;
+  console.log = (x) => { logs.push(String(x)); };
+  try {
+    await runSpecDrafter(
+      { rawIdea: 'idea', draftId: 'draft-1' },
+      { db, config: { agentType: 'opencode', model: null, maxRounds: 5 }, runnerFactory: () => runner },
+    );
+  } finally {
+    console.log = orig;
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+  assert.ok(logs.some((l) => l.includes('spec_draft_update_failed')));
 });
 
 test('helpers: ensureOriginalIdea / stripOriginalIdeaSection', () => {
