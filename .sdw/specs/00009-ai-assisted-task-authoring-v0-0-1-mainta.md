@@ -4,7 +4,7 @@ slug: 00009-ai-assisted-task-authoring-v0-0-1-mainta
 title: "AI-assisted task authoring v0.0.1: raw idea in, well-formed spec out"
 source: local
 type: feature
-status: awaiting-approval
+status: implemented
 specDate: 2026-12-13
 ---
 # AI-assisted task authoring v0.0.1: raw idea in, well-formed spec out
