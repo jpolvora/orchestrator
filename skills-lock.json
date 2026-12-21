@@ -78,8 +78,8 @@
       "sourceType": "github"
     },
     "sdw-run": {
-      "commit": "93ad0e58ebe6a49bafd04b8e65c1b92b15988aef",
-      "computedHash": "34aaf6ffda261f48075929d145104c4b540b39686d60c4fe3ff0216c18ce35b5",
+      "commit": "176a283808fd40ad9618279f4e687dc5b040cb8e",
+      "computedHash": "07caa77eb9f2a2c74ce9faa36fba89cd84a3370d600937d86e2db65a4e468e7a",
       "skillPath": "skills/sdw-run/SKILL.md",
       "source": "jpolvora/spec-driven-workflow",
       "sourceType": "github"
@@ -92,15 +92,15 @@
       "sourceType": "github"
     },
     "sdw-ship-pr": {
-      "commit": "93ad0e58ebe6a49bafd04b8e65c1b92b15988aef",
-      "computedHash": "bec45ee78d531e16c87aa4096b704d561a19fd1bcded9185012a555ca1be743d",
+      "commit": "176a283808fd40ad9618279f4e687dc5b040cb8e",
+      "computedHash": "ed8ffff7594b8dfcad626662d2b760dfb0deba1b473d5ee8c4364bea4f2cb643",
       "skillPath": "skills/sdw-ship-pr/SKILL.md",
       "source": "jpolvora/spec-driven-workflow",
       "sourceType": "github"
     },
     "sdw-spec": {
-      "commit": "93ad0e58ebe6a49bafd04b8e65c1b92b15988aef",
-      "computedHash": "26fbef2dcbb551c8f881ae3c0e92bf2da4b47ef63eb95dc69dfc1bb43e62261f",
+      "commit": "176a283808fd40ad9618279f4e687dc5b040cb8e",
+      "computedHash": "98d2b1f958bdcf1eeb5d117b99ad1fdc6f5191fd91a880cab84b06f0ba9accff",
       "skillPath": "skills/sdw-spec/SKILL.md",
       "source": "jpolvora/spec-driven-workflow",
       "sourceType": "github"

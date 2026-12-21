@@ -152,6 +152,11 @@ function renderTaskPrompt(options) {
       ? task.testPatterns
       : ['tests/**', '**/*.test.*', '**/*.spec.*']);
   const patternsDisplay = testPatterns.join(', ');
+  const declaredTestFiles = (Array.isArray(task && task.declaredTestFiles) ? task.declaredTestFiles : [])
+    .map(f => normalizePath(String(f || '').trim()))
+    .filter(Boolean);
+  const declaredTestsDisplay = declaredTestFiles.join(', ');
+  const declaredTestsBackticked = declaredTestFiles.map(f => `\`${f}\``).join(', ');
 
   if (!fs.existsSync(taskPromptDir)) {
     fs.mkdirSync(taskPromptDir, { recursive: true });
@@ -245,8 +250,13 @@ function renderTaskPrompt(options) {
     prompt += `- **Permitted:** only test files matching configured test file patterns (${patternsDisplay}).\n`;
     prompt += `- **Forbidden:** modifying production code files. All non-test files are strictly prohibited.\n`;
   } else if (role === 'implementation' && enableTestingFeatures) {
-    prompt += `- **Permitted:** only production code files (the target files above, plus new production files required by the assigned criteria). All test files are explicitly excluded.\n`;
-    prompt += `- **Forbidden:** modifying test files matching configured test file patterns (${patternsDisplay}). Test file modifications are strictly prohibited.\n`;
+    if (declaredTestFiles.length > 0) {
+      prompt += `- **Permitted:** production code files (the target files above, plus new production files required by the assigned criteria), plus the spec-declared regression test files: ${declaredTestsBackticked}.\n`;
+      prompt += `- **Forbidden:** modifying any other test file matching configured test file patterns (${patternsDisplay}). The test-file prohibition is waived only for the spec-declared regression test files named here.\n`;
+    } else {
+      prompt += `- **Permitted:** only production code files (the target files above, plus new production files required by the assigned criteria). All test files are explicitly excluded.\n`;
+      prompt += `- **Forbidden:** modifying test files matching configured test file patterns (${patternsDisplay}). Test file modifications are strictly prohibited.\n`;
+    }
   } else {
     prompt += `- **Permitted:** the target files above, plus new files required by the assigned criteria.\n`;
   }
@@ -309,7 +319,9 @@ function renderTaskPrompt(options) {
   } else if (role === 'implementation') {
     prompt += renderTemplate('implementation-instructions', {
       IMPL_INSTRUCTIONS: enableTestingFeatures
-        ? 'Satisfy the existing test suite. Modifying test files is strictly prohibited.'
+        ? (declaredTestFiles.length > 0
+          ? `Satisfy the existing test suite. Create or update and run the spec-declared regression test files (${declaredTestsDisplay}); they are mandatory deliverables. Modifying any other test files is strictly prohibited.`
+          : 'Satisfy the existing test suite. Modifying test files is strictly prohibited.')
         : 'Satisfy assigned acceptance criteria directly in accordance with sdw-rules.'
     }) + '\n\n';
   }
@@ -327,7 +339,9 @@ function renderTaskPrompt(options) {
   const roleProhibition = role === 'test_author'
     ? '- Modifying production code files is strictly prohibited. You may only create or modify test files.\n'
     : (role === 'implementation' && enableTestingFeatures
-      ? '- Modifying test files is strictly prohibited. Test suite assertions must not be weakened or altered.\n'
+      ? (declaredTestFiles.length > 0
+        ? `- Modifying test files is strictly prohibited except the spec-declared regression test files: ${declaredTestsBackticked}. Test suite assertions must not be weakened or altered.\n`
+        : '- Modifying test files is strictly prohibited. Test suite assertions must not be weakened or altered.\n')
       : '');
   prompt += renderTemplate('prohibited-actions', {
     ROLE_PROHIBITION: roleProhibition,
@@ -349,6 +363,10 @@ function renderTaskPrompt(options) {
       path: '<project-relative exact-file path intentionally left unchanged>',
       reason: '<non-empty truthful reason it was left unchanged; never a token edit made only to satisfy the gate>'
     }],
+    writeSetDeclarations: [{
+      path: '<project-relative file referenced by the specification but outside the task write set>',
+      reason: '<non-empty truthful reason the file had to change>'
+    }],
     noChange: false,
     noChangeReason: '<non-empty reason; required only when noChange is true>',
     tests: [{
@@ -369,6 +387,9 @@ function renderTaskPrompt(options) {
   }) + '\n\n';
   if (task.turbo === true) {
     prompt += 'Turbo evidence gate: `acEvidence` must map EVERY assigned acceptance criterion to a non-empty pointer naming an existing project-relative file, optionally suffixed with `::testName` or `:line` (for example `skills/example.cjs::my test`). A missing or unresolvable pointer rejects acceptance before the checkpoint commit and names the uncovered criteria.\n\n';
+  }
+  if (declaredTestFiles.length > 0) {
+    prompt += `Declared regression tests gate: \`filesChanged\` must include every spec-declared regression test file (${declaredTestsBackticked}) and \`tests\` must record at least one \`passed\` entry whose \`name\` or \`command\` names each declared file. A missing declared test change or passing entry rejects acceptance before the checkpoint commit.\n\n`;
   }
 
   // Submission ownership follows the dispatch mode (spec 00190): the host

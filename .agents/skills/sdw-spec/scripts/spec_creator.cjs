@@ -107,6 +107,25 @@ function hintLines(value, label) {
     .map((item) => `- ${label}: ${item.trim()}`);
 }
 
+// Spec 00195: shared authoring-clean gate. A prepared scaffold is returned
+// only when its authoring-mode findings are the named pending set; any
+// other finding is a generator defect refused before any caller writes.
+const SCAFFOLD_PENDING_AUTHORING_CODES = ['area2-acceptance-criteria', 'acceptance-criteria'];
+const SCAFFOLD_ALLOWED_WARNINGS = ['invariants-scaffold'];
+
+function assertAuthoringClean(content, { allowedCodes = [], allowedWarnings = [] } = {}) {
+  const result = validate(content, { mode: 'authoring' });
+  const allowedErrorCodes = new Set(allowedCodes);
+  const allowedWarningCodes = new Set(allowedWarnings);
+  const offendingErrors = (result.errors || []).filter((e) => !allowedErrorCodes.has(e.code));
+  const offendingWarnings = (result.warnings || []).filter((w) => !allowedWarningCodes.has(w.code));
+  if (offendingErrors.length || offendingWarnings.length) {
+    const codes = [...offendingErrors, ...offendingWarnings].map((e) => e.code);
+    const messages = [...offendingErrors, ...offendingWarnings].map((e) => e.message);
+    throw new Error(`Generated specification is not authoring-clean [${codes.join(', ')}]: ${messages.join(' ')}`);
+  }
+}
+
 function synthesizeCanonicalSpec(options) {
   const {
     id = null,
@@ -170,7 +189,7 @@ function synthesizeCanonicalSpec(options) {
         `Why: ${pickRemote(['why'], `${remoteTitle} needs a clear specification that a reviewer can decide on quickly.`)}`,
         `User-visible change: ${pickRemote(['userVisibleChange', 'user_visible_change', 'userVisible'], 'Reviewers read the Area 1 prose first; implementers follow Area 2 below.')}`,
         `Scope: ${pickRemote(['scope'], 'The work described in ## Description and the Area 2 steps below.')}`,
-        `Out of scope: ${pickRemote(['outOfScope', 'out_of_scope'], `Unrelated work outside ${remoteSlug} is excluded.`)}`,
+        `Out of scope: ${pickRemote(['outOfScope', 'out_of_scope'], `topics outside ${remoteSlug}`)}`,
         `Human-owned decisions: ${pickRemote(['humanOwnedDecisions', 'humanOwnedDecision', 'human_owned_decisions'], 'Confirm the scope boundaries and any open questions marked for a human decision below.')}`,
       ].join('\n');
     const remoteSteps = normalizeRemoteSteps(options.steps);
@@ -220,9 +239,9 @@ function synthesizeCanonicalSpec(options) {
     if (sourceUrl) remoteSourceLines.push(`sourceUrl: ${sourceUrl}`);
     const remoteInvariantsBody = bulletLines(remoteInvariantsItems).join('\n');
     const remoteNegativeBody = bulletLines(remoteNegativeItems).join('\n');
-    const remoteOutOfScopeText = String(pickRemote(['outOfScope', 'out_of_scope'], `Unrelated work outside ${remoteSlug} is excluded.`)).replace(/\|/g, '/');
+    const remoteOutOfScopeText = String(pickRemote(['outOfScope', 'out_of_scope'], `topics outside ${remoteSlug}`)).replace(/\|/g, '/');
 
-    return `---
+    const structuredBody = `---
 id: ${id !== null ? JSON.stringify(id) : 'null'}
 slug: ${remoteSlug}
 title: ${JSON.stringify(remoteTitle)}
@@ -308,6 +327,8 @@ ${remoteNegativeBody}
 - Fixed by this spec: n/a because this body is a newly authored SCM issue.
 - Not fixed: n/a because no defect is asserted by this issue body.
 `;
+    assertAuthoringClean(structuredBody, { allowedCodes: [], allowedWarnings: [] });
+    return structuredBody;
   }
 
   // Spec 00139 AC1: the tracker list's one canonical home at preparation
@@ -365,7 +386,7 @@ ${retroHintLines.length > 0 ? retroHintLines.join('\n') + '\n' : ''}`
   if (sourceProject) sourceLines.push(`sourceProject: ${sourceProject}`);
   if (sourceUrl) sourceLines.push(`sourceUrl: ${sourceUrl}`);
 
-  return `---
+  const sketchBody = `---
 id: ${id !== null ? JSON.stringify(id) : 'null'}
 slug: ${slug}
 title: ${JSON.stringify(title)}
@@ -381,7 +402,7 @@ Goal: Deliver ${title} as described in this specification.
 Why: ${title} needs a clear specification that a reviewer can decide on quickly.
 User-visible change: Reviewers read the human prose first; implementers follow the Implementation Plan below.
 Scope: The work described in ## Description and the Implementation Plan steps below.
-Out of scope: Unrelated work outside ${slug} is excluded.
+Out of scope: topics outside ${slug}.
 Human-owned decisions: Confirm the scope boundaries and any open questions marked for a human decision below.
 
 ## Description
@@ -455,6 +476,10 @@ ${importNote}- All helper scripts and tooling anchors must use Node.js CommonJS 
 - Fixed by this spec: name each consulted trap this specification fixes and will forget at delivery on run evidence, or state \`n/a because <reason>\` when none applies.
 - Not fixed: name each consulted trap this specification does not fix, or state \`n/a because <reason>\` when none applies.
 `;
+  const allowedCodes = isTracker ? SCAFFOLD_PENDING_AUTHORING_CODES : SCAFFOLD_PENDING_AUTHORING_CODES;
+  const allowedWarnings = isTracker ? SCAFFOLD_ALLOWED_WARNINGS : [];
+  assertAuthoringClean(sketchBody, { allowedCodes, allowedWarnings });
+  return sketchBody;
 }
 
 function createNewSpec(inputText, options = {}) {

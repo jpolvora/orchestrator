@@ -59,13 +59,27 @@ function normalizeWriteSetPath(filePath) {
  * task.
  */
 function validateWriteSet(filesChanged = [], writeSet = [], options = {}) {
-  const { taskRole, testPatterns } = options;
+  const { taskRole, testPatterns, specReferencedFiles, writeSetDeclarations } = options || {};
   const allowed = new Set(
     (Array.isArray(writeSet) ? writeSet : [])
       .map(normalizeWriteSetPath)
       .filter(Boolean)
   );
+  const referenced = new Set(
+    (Array.isArray(specReferencedFiles) ? specReferencedFiles : [])
+      .map(normalizeWriteSetPath)
+      .filter(Boolean)
+  );
+  const declarations = new Map();
+  const declSource = Array.isArray(writeSetDeclarations) ? writeSetDeclarations : [];
+  for (const entry of declSource) {
+    if (!entry || typeof entry !== 'object') continue;
+    const key = normalizeWriteSetPath(entry.path || entry.file);
+    const reason = typeof entry.reason === 'string' ? entry.reason.trim() : '';
+    if (key && reason) declarations.set(key, reason);
+  }
   const violations = [];
+  const extensions = [];
   const files = Array.isArray(filesChanged) ? filesChanged : [];
   for (const file of files) {
     const normalized = normalizeWriteSetPath(file);
@@ -77,11 +91,16 @@ function validateWriteSet(filesChanged = [], writeSet = [], options = {}) {
     }
     if (allowed.has(normalized)) continue;
     if (taskRole !== 'implementation' && testFile) continue;
+    if (referenced.has(normalized) && declarations.has(normalized)) {
+      extensions.push({ path: normalized, reason: declarations.get(normalized) });
+      continue;
+    }
     violations.push(normalized);
   }
   return {
     allowed: violations.length === 0,
-    violations
+    violations,
+    extensions
   };
 }
 
@@ -285,16 +304,32 @@ function validateEvidence(evidence, options = {}) {
     // Spec 00183 AC2: a turbo task whose specification declares a regression
     // test file must change that file. Fail closed and name every declared
     // test file the evidence leaves unchanged.
+    // Spec 00196 AC5-AC7: a changed declared test file also needs a passing
+    // tests[] entry naming it in the entry's name or command.
     if (Array.isArray(declaredTestFiles) && declaredTestFiles.length > 0) {
       const changedSet = new Set(
         (Array.isArray(evidence.filesChanged) ? evidence.filesChanged : [])
           .map(normalizeWriteSetPath)
           .filter(Boolean)
       );
+      const normalizeTestEntryText = (value) => {
+        if (typeof value !== 'string') return '';
+        return value.replace(/\\/g, '/').replace(/(^|[\s`"'(\[])(?:\.\/)+/g, '$1');
+      };
+      const tests = Array.isArray(evidence.tests) ? evidence.tests : [];
       for (const raw of declaredTestFiles) {
         const declared = normalizeWriteSetPath(raw);
-        if (declared && !changedSet.has(declared)) {
+        if (!declared) continue;
+        if (!changedSet.has(declared)) {
           errors.push(`Rejecting turbo evidence: spec-declared regression test file "${declared}" was not changed; add it to "filesChanged" and resubmit.`);
+          continue;
+        }
+        const hasPassingEntry = tests.some((entry) => entry
+          && entry.status === 'passed'
+          && (normalizeTestEntryText(entry.name).includes(declared)
+            || normalizeTestEntryText(entry.command).includes(declared)));
+        if (!hasPassingEntry) {
+          errors.push(`Rejecting turbo evidence: spec-declared regression test file "${declared}" requires at least one passing "tests" entry whose name or command names "${declared}"; add the passing test entry and resubmit.`);
         }
       }
     }

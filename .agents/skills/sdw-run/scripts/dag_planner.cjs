@@ -194,13 +194,101 @@ function resolveDeclaredTargetFiles(specContent, options) {
     resolved.push(normalized);
   };
   if (Array.isArray(opts.targetFiles)) opts.targetFiles.forEach(add);
-  extractSpecNamedTargetFiles(text, targetRoot).forEach(add);
+  extractSpecReferencedTargetFiles(text, targetRoot).forEach(add);
   extractExactFiles(text, { targetRoot }).forEach(add);
   for (const step of parseOrderedSteps(text)) {
     extractOrderedStepFiles(step, { slug, targetRoot }).targetFiles.forEach(add);
   }
   readDeclaredNewFiles(opts, text).forEach(add);
   return resolved;
+}
+
+/**
+ * Normative-section scan (spec 00194 AC1/AC2): every project-relative path the
+ * specification names in a normative section, including endpoint, schema, and
+ * test-file references, enters the resolved target-file union. Acceptance
+ * criteria are scanned first (via extractSpecNamedTargetFiles, which keeps
+ * clause-level prohibition handling), then backticked project paths from every
+ * other normative section are added, reusing specGrilling.extractTargetFiles.
+ * Non-normative sections (Evidence, Why, Description, Out of scope, Negative
+ * scenarios, Memory Reconciliation, Validation commands), fenced examples,
+ * command-like spans, the specification's own path, and `.sdw/state` paths are
+ * excluded. Prohibited clauses ("shall not modify ...") are honored.
+ */
+function extractSpecReferencedTargetFiles(specContent, targetRoot) {
+  const text = String(specContent || '');
+  const root = path.resolve(targetRoot || '.');
+  const files = new Set();
+  for (const f of extractSpecNamedTargetFiles(text, root)) files.add(f);
+
+  const NON_NORMATIVE = new Set([
+    'evidence', 'why', 'description', 'out of scope', 'negative scenarios',
+    'negative scenario', 'memory reconciliation', 'validation commands',
+    'validation command', 'out of scope'
+  ]);
+  const isNonNormativeHeading = (title) => {
+    const normalized = String(title || '').toLowerCase().replace(/[^a-z ]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!normalized) return false;
+    if (normalized === 'ordered steps' || normalized.startsWith('ordered steps ')) return true;
+    if (normalized === 'exact files and symbols' || normalized.startsWith('exact files and symbols')) return true;
+    if (NON_NORMATIVE.has(normalized)) return true;
+    for (const key of NON_NORMATIVE) {
+      if (normalized === key || normalized.startsWith(key + ' ') || normalized.startsWith(key + ':')) return true;
+    }
+    return false;
+  };
+
+  // Split into sections by headings.
+  const lines = text.split(/\r?\n/);
+  const sections = [];
+  let current = { title: '', lines: [] };
+  for (const line of lines) {
+    const heading = line.match(/^\s{0,3}#{1,6}\s+(.+?)\s*$/);
+    if (heading) {
+      sections.push(current);
+      current = { title: heading[1].trim(), lines: [] };
+      continue;
+    }
+    current.lines.push(line);
+  }
+  sections.push(current);
+
+  for (const section of sections) {
+    if (isNonNormativeHeading(section.title)) continue;
+    // Remove fenced code blocks (illustrative examples) before scanning.
+    const cleanedLines = [];
+    let inFence = false;
+    for (const line of section.lines) {
+      if (/^\s*```/.test(line)) { inFence = !inFence; continue; }
+      if (inFence) continue;
+      if (/^\s*(?:[-*]\s*)?Exact files and symbols:/i.test(line)) continue;
+      cleanedLines.push(line);
+    }
+    const sectionText = cleanedLines.join('\n');
+    if (!sectionText.trim()) continue;
+
+    // Scan backticks with clause-level prohibition handling.
+    for (const match of sectionText.matchAll(/\`([^\`\n]+)\`/g)) {
+      if (isProhibitedByClause(sectionText, match.index, match.index + match[0].length)) continue;
+      for (const candidate of specGrilling.extractTargetFiles(match[0])) {
+        if (/^\.sdw\/state\//.test(candidate)) continue;
+        files.add(candidate);
+      }
+      for (const token of match[1].trim().split(/\s+/)) {
+        const candidate = token.replace(/^[("'`\[]+/, '').replace(/[)"'`\],.;:]+$/, '');
+        if (/^[A-Za-z0-9][A-Za-z0-9._-]*\.md$/i.test(candidate)
+          && fs.existsSync(path.join(root, candidate))) files.add(candidate);
+      }
+    }
+  }
+
+  // Filter .sdw/state paths and spec's own path already handled; ensure no state paths.
+  const exactSet = new Set(extractExactFiles(text, { targetRoot: root }));
+  for (const f of [...files]) {
+    if (f.startsWith('.sdw/state/') || f.startsWith('.sdw/state')) files.delete(f);
+    if (exactSet.has(f)) files.delete(f);
+  }
+  return [...files];
 }
 
 function parseAcceptanceCriteria(specContent) {
@@ -429,13 +517,16 @@ function normalizeExactFilePath(raw) {
 
 /**
  * Extracts the specification's declared Exact files in declaration order.
- * Reads both declaration formats: an inline `Exact files and symbols:` line,
- * and an `### Exact files and symbols` heading whose following paragraph names
- * the files in backticks (the canonical format imported specifications use).
+ * Reads three declaration formats: an inline `Exact files and symbols:` line,
+ * an `### Exact files and symbols` heading whose following paragraph names
+ * the files in backticks, and the canonical refined shape of a plain
+ * `Exact files and symbols:` label followed by a bullet or numbered list
+ * (spec 00196).
  * Parenthetical symbol hints are stripped and paths are normalized (forward
- * slashes, no leading `./`). A specification with neither form declares none.
- * A heading section stops at the next heading, so Validation commands and
- * other sections never seed the set.
+ * slashes, no leading `./`). A specification with none of those forms declares
+ * none. A heading section or label list stops at the next heading, and a label
+ * list also stops at the first non-blank non-list line, so Validation commands
+ * and other sections never seed the set.
  */
 function extractExactFiles(specContent, options) {
   const text = String(specContent || '');
@@ -472,17 +563,51 @@ function extractExactFiles(specContent, options) {
       add(bare[1]);
     }
   };
-  for (const match of text.matchAll(/^[ \t]*(?:[-*]\s*)?Exact files and symbols:[ \t]*([^\r\n]*)$/gmi)) {
-    addFromSegment(match[1]);
-  }
+  const HEADING_RE = /^\s{0,3}#{1,6}\s+(.+?)\s*$/;
+  const LABEL_RE = /^[ \t]*(?:[-*]\s*)?Exact files and symbols:[ \t]*([^\r\n]*)$/i;
+  const LIST_ITEM_RE = /^\s*(?:[-*]|\d+[.)])\s+(.*)$/;
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
-    const heading = lines[i].match(/^\s{0,3}#{1,6}\s+(.+?)\s*$/);
-    if (!heading || !/^exact files and symbols\b/i.test(heading[1].trim())) continue;
-    for (let j = i + 1; j < lines.length; j += 1) {
-      if (/^\s{0,3}#{1,6}\s+/.test(lines[j])) break;
-      if (lines[j].trim()) addFromSegment(lines[j], true);
+    const line = lines[i];
+    const heading = line.match(HEADING_RE);
+    if (heading && /^exact files and symbols\b/i.test(heading[1].trim())) {
+      let endedAtNextHeading = false;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (HEADING_RE.test(lines[j])) {
+          i = j - 1;
+          endedAtNextHeading = true;
+          break;
+        }
+        if (lines[j].trim()) addFromSegment(lines[j], true);
+      }
+      if (!endedAtNextHeading) i = lines.length - 1;
+      continue;
     }
+    const label = line.match(LABEL_RE);
+    if (!label) continue;
+    const remainder = (label[1] || '').trim();
+    if (remainder) {
+      addFromSegment(remainder);
+      continue;
+    }
+    // Canonical refined shape (spec 00196): label line, optional blank lines,
+    // then bullet or numbered list items until a heading or non-list block.
+    let j = i + 1;
+    let sawItem = false;
+    while (j < lines.length) {
+      const candidate = lines[j];
+      if (HEADING_RE.test(candidate)) break;
+      if (!candidate.trim()) {
+        j += 1;
+        continue;
+      }
+      const item = candidate.match(LIST_ITEM_RE);
+      if (!item) break;
+      addFromSegment(item[1], true);
+      sawItem = true;
+      j += 1;
+    }
+    if (sawItem) i = j - 1;
   }
   return files;
 }
@@ -606,8 +731,9 @@ function generateDagPlan(specContent, options) {
   // the specification itself names, so an explicitly named production file or
   // a documentation file a doc AC requires is never omitted from the fence.
   const specNamedFiles = extractSpecNamedTargetFiles(specContent || '', targetRoot);
-  if (specNamedFiles.length > 0) {
-    defaultTargetFiles = [...new Set([...defaultTargetFiles, ...specNamedFiles])];
+  const specReferencedFiles = extractSpecReferencedTargetFiles(specContent || '', targetRoot);
+  if (specReferencedFiles.length > 0) {
+    defaultTargetFiles = [...new Set([...defaultTargetFiles, ...specReferencedFiles])];
   }
 
   // A specification that names no path and declares no new file plans no file
@@ -1059,6 +1185,8 @@ module.exports = {
   readDeclaredNewFiles,
   resolveDeclaredTargetFiles,
   extractExactFiles,
+  extractSpecNamedTargetFiles,
+  extractSpecReferencedTargetFiles,
   parseAcceptanceCriteria,
   parseOrderedSteps,
   extractOrderedStepFiles,

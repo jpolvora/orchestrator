@@ -4174,7 +4174,14 @@ function cmdRun(options) {
     // Delegate PR delivery, SCM submission, and review convergence to sdw-ship-pr (AC12, AC13)
     if (hasShipPr) {
       try {
-        console.log(`[sdw-run Step 8] Delegating delivery to sdw-ship-pr...`);
+        const isDryRun = Boolean(options.dryRun || options.sandbox || options._sandbox);
+        const stateDirForLog = stateManager.resolveStateDir(targetRoot);
+        const shipPrLogPath = isDryRun ? null : path.join(stateDirForLog, `ship-pr-${state.runId}.log`);
+        if (shipPrLogPath) {
+          console.log(`[sdw-run Step 8] Delegating delivery to sdw-ship-pr... pollable log: ${shipPrLogPath}`);
+        } else {
+          console.log(`[sdw-run Step 8] Delegating delivery to sdw-ship-pr...`);
+        }
         // argv form: specSlug/runId/paths are never interpreted by a shell.
         // Spec 00071 AC3: when .sdw/config.json enables autonomous delivery
         // (automation.autoShip && automation.autoMerge, both defaulting to
@@ -4203,16 +4210,21 @@ function cmdRun(options) {
           '--json'
         ];
 
+        const shipStartedAt = Date.now();
         const shipProc = spawnSync(process.execPath, shipArgs, {
           cwd: targetRoot,
           encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe']
+          stdio: ['ignore', 'pipe', 'inherit']
         });
         if (shipProc.error) throw shipProc.error;
+        const shipElapsed = Date.now() - shipStartedAt;
+        const shipStatusDesc = shipProc.status === null
+          ? `signal ${shipProc.signal}`
+          : `exit ${shipProc.status}`;
+        console.log(`[sdw-run Step 8] sdw-ship-pr finished after ${shipElapsed}ms (${shipStatusDesc}); progress log: ${shipPrLogPath || 'n/a'}`);
         const shipStdout = shipProc.stdout || '';
         if (!String(shipStdout).trim() && shipProc.status !== 0) {
-          const shipErr = shipProc.stderr ? String(shipProc.stderr).trim() : '';
-          throw new Error(shipErr || `sdw-ship-pr exited with code ${shipProc.status}`);
+          throw new Error(`sdw-ship-pr exited with code ${shipProc.status}`);
         }
 
         let shipResult = null;
@@ -5558,8 +5570,13 @@ function cmdTaskFinish(options) {
     ? taskRecordForWriteSet.targetFiles
     : (Array.isArray(targetTask.targetFiles) ? targetTask.targetFiles : []);
   const writeSet = rawWriteSet.map(normalizeWriteSetEntry).filter(Boolean);
+  let recordedExtensions = [];
   if (writeSet.length > 0 && Array.isArray(evidenceData.filesChanged) && evidenceData.filesChanged.length > 0) {
-    const writeSetCheck = evidenceValidator.validateWriteSet(evidenceData.filesChanged, writeSet, { taskRole, testPatterns });
+    let specReferencedFiles = [];
+    if (specContent) {
+      try { specReferencedFiles = dagPlanner.extractSpecReferencedTargetFiles(specContent, targetRoot); } catch (e) {}
+    }
+    const writeSetCheck = evidenceValidator.validateWriteSet(evidenceData.filesChanged, writeSet, { taskRole, testPatterns, specReferencedFiles, writeSetDeclarations: evidenceData.writeSetDeclarations });
     if (!writeSetCheck.allowed) {
       const existing = state.steps[4].tasks[taskId] || {};
       state.steps[4].tasks[taskId] = {
@@ -5574,6 +5591,7 @@ function cmdTaskFinish(options) {
       console.error(`Error: Task "${taskId}" modified files outside its task write set: ${writeSetCheck.violations.join(', ')}. The task stays dispatched; revert the out-of-set path(s) and resubmit evidence limited to: ${writeSet.join(', ')}.`);
       return 1;
     }
+    recordedExtensions = Array.isArray(writeSetCheck.extensions) ? writeSetCheck.extensions : [];
   }
   if (writeSet.length > 0 && !state.refineMode && evidenceData.noChange !== true && specContent) {
     const writeSetSet = new Set(writeSet);
@@ -5817,6 +5835,7 @@ function cmdTaskFinish(options) {
     acIds: evidenceData.acIds,
     ...(isOrderedStepFinish ? { orderedStepNumber: finishOrderedStepNumber } : {}),
     ...(isTurboRun(state) && evidenceData.acEvidence && typeof evidenceData.acEvidence === 'object' ? { acEvidence: evidenceData.acEvidence } : {}),
+    ...(recordedExtensions.length > 0 ? { writeSetExtensions: recordedExtensions } : {}),
     summary: evidenceData.summary,
     evidenceStatus: 'success',
     ...(noChangeCompletion ? { noChange: true, noChangeReason: evidenceData.noChangeReason } : {}),
