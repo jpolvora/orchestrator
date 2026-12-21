@@ -283,10 +283,22 @@ export function parseSpecDraftEnvelope(raw: string): SpecDraftEnvelope {
 }
 
 export function stripOriginalIdeaSection(specMarkdown: string): string {
-  const text = String(specMarkdown ?? '');
-  return text
-    .replace(/^## Original idea\b[\s\S]*?(?=^## |\Z)/m, '')
-    .trim();
+  const lines = String(specMarkdown ?? '').split(/\r?\n/);
+  const out: string[] = [];
+  let skipping = false;
+  for (const line of lines) {
+    if (/^## Original idea\b/.test(line)) {
+      skipping = true;
+      continue;
+    }
+    if (skipping && /^## /.test(line)) {
+      skipping = false;
+    }
+    if (!skipping) {
+      out.push(line);
+    }
+  }
+  return out.join('\n').trim();
 }
 
 export function ensureOriginalIdea(specMarkdown: string, rawIdea: string): string {
@@ -350,6 +362,11 @@ function normalizeRunArgs(
         }
       : resolveSpecDrafterConfig(process.env));
 
+  if (resolvedConfig && (typeof resolvedConfig.maxRounds !== 'number' || !Number.isInteger(resolvedConfig.maxRounds) || resolvedConfig.maxRounds <= 0)) {
+    resolvedConfig.maxRounds = parsePositiveInt(resolvedConfig.maxRounds, 5);
+    if (resolvedConfig.maxRounds <= 0) resolvedConfig.maxRounds = 5;
+  }
+
   return { db: database, config: resolvedConfig, runnerFactory: factory };
 }
 
@@ -385,8 +402,20 @@ export async function runSpecDrafter(
 
   const runner = resolvedFactory(resolvedConfig.agentType, resolvedConfig.model);
 
-  await runner.checkAvailable();
-
+  try {
+    if (typeof runner.checkAvailable === 'function') {
+      await runner.checkAvailable();
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    safeUpdate(database, `UPDATE spec_drafts SET status = ?, error = ?, updatedAt = ? WHERE id = ?`, [
+      'failed',
+      message,
+      new Date().toISOString(),
+      input.draftId,
+    ]);
+    throw error;
+  }
   const prompt = buildSpecDrafterPrompt({
     ...input,
     maxRounds: resolvedConfig.maxRounds,
@@ -418,14 +447,30 @@ export async function runSpecDrafter(
 
     if (database && input.draftId) {
       const ts = new Date().toISOString();
-      const status = envelope.questions.length > 0 ? 'needs_answers' : 'ready';
+      const round =
+        typeof input.round === 'number'
+          ? input.round
+          : typeof input.currentRound === 'number'
+            ? input.currentRound
+            : 0;
+      const maxRounds =
+        typeof input.maxRounds === 'number' && input.maxRounds > 0
+          ? input.maxRounds
+          : resolvedConfig.maxRounds;
+      const isFinal = maxRounds > 0 && round >= maxRounds;
+      const status = isFinal
+        ? 'ready'
+        : envelope.questions.length > 0
+          ? 'needs_answers'
+          : 'ready';
+      const questionsToStore = status === 'ready' ? [] : envelope.questions;
       safeUpdate(
         database,
         `UPDATE spec_drafts SET title = ?, generatedSpec = ?, questions = ?, status = ?, error = NULL, updatedAt = ? WHERE id = ?`,
         [
           envelope.title,
-          status === 'ready' ? envelope.specMarkdown : null,
-          JSON.stringify(envelope.questions),
+          envelope.specMarkdown,
+          JSON.stringify(questionsToStore),
           status,
           ts,
           input.draftId,
