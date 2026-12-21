@@ -41,46 +41,49 @@ All specifications are prefixed with a 5-digit zero-padded integer (`00001`, `00
 - `index.specs.md` points to the latest revision only (one row per prefix+slug group).
 - `sdw-spec update` writes a new revision by default and only overwrites the latest file in place with an explicit overwrite flag (`--force`).
 
-## 3. Required Section Hierarchy
+## 3. Canonical Specification Format
 
-A valid specification must contain the following section hierarchy in order:
+Every specification uses one title-led format with two implicit areas in one file:
 
-1. `# Specification — <Title>`
-2. `## Description`
-   - High-level architectural context, scope, and technical boundaries.
-3. `### Design Intent`
-   - Architectural motivation, rationale, or greenfield statement.
-4. `### Prior Work Sweep` *(Mandatory only when `source` is `github` or `azure-devops`)*
-   - Cross-references to existing code, previous PRs, or existing modules.
-5. `## Acceptance sketch` *(Preparation output for `new` / `import` drafts, before refine authoring)*
-   - Verbatim source checklist items in source order; refine authoring replaces this section with the EARS criteria under `## Acceptance Criteria`.
-6. `## Acceptance Criteria`
-   - Enumerable bullets formatted strictly as `- AC<number>: <EARS pattern>`.
-   - Sequential 1-based indexing (`AC1`, `AC2`, ..., `ACn`).
-   - Atomic requirements (no composite requirements joining multiple imperatives with 'and'/'or').
-7. `## Invariants & Edge Cases` *(Mandatory in authoring mode for imported specs (`source` is `github` or `azure-devops`) still being authored (`draft`/`awaiting-approval`) whose Description or acceptance criteria signal persisted state, shared files, or cross-skill contracts; compat mode does not hard-fail, local specs are outside this gate, and specs already approved or implemented when the gate landed are frozen authoring history, not retroactively invalidated)*
-   - Covers producers, consumers, ordering keys, legacy data, and multi-attempt/failure-after-success sequences where applicable.
-   - An empty section, a bare `n/a`, or a section naming only some topics fails authoring validation; state `n/a because <reason>` when the section truly does not apply.
-   - `sdw-spec import` scaffolds this section with one prompt per topic for every imported spec.
-   - Retro candidates may carry optional `invariantsTouched` and `knownConsumers` hints; on `sdw-spec import`, import lifts those retro hints verbatim into this section.
-8. `## Notes`
-   - Implementation constraints, schema details, interface signatures.
-9. `## Out of Scope`
-   - Markdown table (`Feature` | `Reason`) with at least one non-placeholder row.
-10. `## Assumptions & Open Questions`
-   - Markdown table (`Assumption` | `Chosen default` | `Rationale` | `Confirmed`) with non-placeholder rationale.
-11. `## Definition of Ready (DoR)`
-   - Markdown table (`Readiness Item` | `Requirement` | `Verification Method`).
-12. `## Validation & Observation Notes`
-    - `### Telemetry & Observable Signals`
-    - `### Negative & Failing Test Scenarios` (at least one failing/error test case).
+```markdown
+---
+id: "42"
+slug: 00042-feature-name
+title: "Full human-readable feature title"
+source: local
+type: feature
+status: draft
+specDate: 2026-12-15
+---
+
+# Full human-readable feature title
+
+Plain human prose covering goal, why, user-visible change, scope, out of scope, and human-owned decisions.
+
+## Implementation Plan
+
+The executor brief: ordered steps with `Done when:` gates, exact files and symbols, EARS acceptance criteria, invariants and edge cases, negative scenarios, and exact validation commands.
+```
+
+- **Title:** the full human-readable title is the first non-empty line after the frontmatter as `# <title>`. The frontmatter `title` and the H1 must match exactly after quote stripping, and SDW imposes no character limit or truncation (`title-missing`, `title-not-first`, `title-mismatch`).
+- **Human area:** all content between the H1 title and `## Implementation Plan`. It is plain human prose and introduces no normative statement of its own.
+- **Agent area (`## Implementation Plan`):** all content after the exact heading `## Implementation Plan`. It is the executor brief and is normative on conflict with the human area.
+- **Area detection:** `validate_spec.cjs` uses one fence-aware canonical parser. Heading-like lines inside fenced code blocks are ignored for format detection. A canonical specification carries exactly one H1 first and exactly one `## Implementation Plan`; a missing title or plan (`title-missing`, `title-not-first`, `title-mismatch`, `plan-missing`), a retired heading (`area-legacy-heading`), or a near-miss plan heading such as `## Implementation plan` or `## Implementation Details` (`area-malformed`) fails closed with no single-layer or legacy fallback. Empty or incomplete areas fail with the per-area codes (`area1-empty`, `area1-content`, `area2-empty`, `area2-steps`, `area2-done-when`, `area2-files`, `area2-acceptance-criteria`, `area2-invariants`, `area2-negative`, `area2-validation`).
+- **Single-source rule:** normative acceptance criteria live once, in the agent area. The human area must not duplicate the EARS list (`single-source` defect).
+- **Precedence:** the agent area is normative on conflict. A conflict surfaces as a specification defect (`area-conflict`) in authoring validation rather than passing silently.
+- **Closure sections:** ordered steps with `Done when:` gates, exact files and symbols, `### Prior Work Sweep` for tracker sources (`github` or `azure-devops`), EARS criteria, `## Invariants & Edge Cases` covering producers, consumers, ordering keys, legacy data, and multi-attempt sequences, `### Negative scenarios`, `### Validation commands`, and the final `## Memory Reconciliation` (Consulted / Fixed by this spec / Not fixed, each allowing `n/a because <reason>`) all live inside the agent area.
+- **Scaffolding:** `sdw-spec new` / `import` scaffolds (`spec_creator.cjs` `synthesizeCanonicalSpec()`) emit the canonical shape, ready for refine authoring. On `sdw-spec import`, optional retro candidate `invariantsTouched` and `knownConsumers` hints from `--candidate`, the repeated hint flags, or the fetched item are lifted verbatim into the `## Invariants & Edge Cases` section; untouched scaffold prompts are flagged as `invariants-scaffold`.
+
+### Rewriting a pre-change specification
+
+Pre-change specifications are invalid until rewritten; there is no automatic script migration and no legacy fallback. When the user orders `rewrite the spec using the dual-layer spec format`, `sdw-spec` dispatches a fresh authoring subagent using the `refine` role pointed at the entire existing specification and this standard. The author reads every section and rewrites the whole document in the canonical format while preserving intent, decisions, and acceptance criteria. The host writes the rewritten document through its normal file tools and runs `sdw-spec sync`; the validator is the pass/fail gate.
 
 ### Preparation and refine authoring (`new` / `import`)
 
 Preparation (deterministic plumbing in `spec_creator.cjs`) and authoring (LLM work) are separate steps:
 
 - `sdw-spec new` and `sdw-spec import` prepare the specification file and register it as `draft` with validation `FAIL`. Preparation preserves each source checklist item verbatim in the `## Acceptance sketch` section, in source order, and fabricates no acceptance criteria; an item without a checklist gets an empty sketch, never a default criterion.
-- When a host agent executes the `sdw-spec` import or new skill step, it shall dispatch a fresh authoring subagent using the model and effort configured for the `refine` role in `llmConfig`. Point the authoring subagent at `references/spec_standard.md` (this file), the prepared specification file, and the fetched source. The author writes Description, Evidence, Impact, and EARS acceptance criteria in checklist order, replacing the Acceptance sketch, and invents no scope beyond the source.
+- When a host agent executes the `sdw-spec` import or new skill step, it shall dispatch a fresh authoring subagent using the model and effort configured for the `refine` role in `llmConfig`. Point the authoring subagent at `references/spec_standard.md` (this file), the prepared specification file, and the fetched source. The author writes the title-led human prose and the `## Implementation Plan` agent area (ordered steps with `Done when:` gates, exact files and symbols, EARS acceptance criteria in checklist order, invariants, negative scenarios, validation commands), replacing the Acceptance sketch, and invents no scope beyond the source.
 - The host then runs `validate_spec.cjs --mode=authoring`. Failures go back to the authoring step for correction; the registry records `PASS` only after authoring validation passes (for example through `sdw-spec sync`). Until refine authoring completes, the verbatim Acceptance sketch is the fallback content and no criterion is fabricated.
 
 ## 4. EARS Syntax Patterns

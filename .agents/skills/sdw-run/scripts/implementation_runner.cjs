@@ -6,7 +6,7 @@ const crypto = require('crypto');
 const { spawnSync, execSync } = require('child_process');
 const stateManager = require('./state_manager.cjs');
 const { WORKER_ENVIRONMENT_BLOCK } = require('./worker_environment.cjs');
-const { renderTemplate } = require('./prompt_templates.cjs');
+const { renderTemplate, resolveDispatchIdentity, prependRoleBrief } = require('./prompt_templates.cjs');
 
 function normalizePath(p) {
   return p.replace(/\\/g, '/');
@@ -78,13 +78,56 @@ function normalizePromptPaths(text, checkoutRoot) {
   return normalizedText;
 }
 
+function resolveTaskBriefRole(task, refineMode) {
+  if (refineMode) return 'refiner';
+  const declared = task && (task.role || task.type);
+  if (typeof declared === 'string' && declared.trim()) return declared.trim();
+  // Turbo's synthetic task carries no planner-declared role; its catalog role
+  // is implementation so the brief and config-resolved identity render.
+  if (task && task.turbo === true) return 'implementation';
+  const taskId = task && typeof task.id === 'string' ? task.id : '';
+  if (taskId.endsWith('-test')) return 'test_author';
+  if (taskId.endsWith('-impl')) return 'implementation';
+  return null;
+}
+
+/**
+ * Rewrites the shared report contract for command-mode workers (Spec 00191).
+ *
+ * Both parent-addressed anchors must be present. A missing anchor fails closed:
+ * String.replace silently no-ops on an absent pattern, which would emit a
+ * parent-worded contract to a command-mode worker while the terminal section
+ * names the CLI as submitter.
+ */
+function applyCommandModeReportContract(reportContract) {
+  if (typeof reportContract !== 'string') {
+    throw new Error('applyCommandModeReportContract: report contract text must be a string');
+  }
+  const anchors = [
+    { from: 'Reply to the parent agent', to: 'Reply to the CLI' },
+    { from: 'the parent will abandon', to: 'the CLI will abandon' }
+  ];
+  const missing = anchors
+    .filter(anchor => !reportContract.includes(anchor.from))
+    .map(anchor => anchor.from);
+  if (missing.length > 0) {
+    throw new Error(`applyCommandModeReportContract: missing command-mode anchor(s): ${missing.join(', ')}`);
+  }
+  let rewritten = reportContract;
+  for (const anchor of anchors) {
+    rewritten = rewritten.replace(anchor.from, anchor.to);
+  }
+  return rewritten;
+}
+
 /**
  * Renders the dispatch prompt for a DAG task (Spec 028).
  *
  * The prompt is a complete brief: assigned criteria verbatim, the criteria it
  * must not regress, its target files, a scope fence, dependency context,
  * partial progress inherited from an abandoned dispatch, explicit prohibitions,
- * an honest evidence template, a report contract, and the finish command.
+ * an honest evidence template, a report contract, and a mode-aware terminal
+ * submission section naming the owner of `task finish`.
  */
 function renderTaskPrompt(options) {
   const {
@@ -166,6 +209,10 @@ function renderTaskPrompt(options) {
   prompt += `## Description\n`;
   prompt += `${task.description || 'Implement the assigned requirements in accordance with the specification.'}\n\n`;
 
+  if (options.projectContext) {
+    prompt += `${String(options.projectContext).trim()}\n\n`;
+  }
+
   prompt += `## Assigned Acceptance Criteria\n`;
   if (assignedAcs.length > 0) {
     assignedAcs.forEach(ac => { prompt += `- ${ac.id}: ${ac.text || '(see specification)'}\n`; });
@@ -193,6 +240,7 @@ function renderTaskPrompt(options) {
   prompt += `\n`;
 
   prompt += `## Scope Fence\n`;
+  prompt += `- **Write fence:** read any project file (the specification's Exact files first as primary context); write only files in the task write set below. Role segregation still governs which files each role may write.\n`;
   if (role === 'test_author') {
     prompt += `- **Permitted:** only test files matching configured test file patterns (${patternsDisplay}).\n`;
     prompt += `- **Forbidden:** modifying production code files. All non-test files are strictly prohibited.\n`;
@@ -289,11 +337,20 @@ function renderTaskPrompt(options) {
   prompt += `## Evidence Schema (\`${evidenceDisplay}\`)\n`;
   prompt += `Write this file when the work is done. Fill every field honestly; no field is pre-filled:\n`;
   prompt += `\`\`\`json\n`;
-  prompt += JSON.stringify({
+  const evidenceExample = {
     taskId: task.id,
     status: '',
     acIds: [],
     filesChanged: [],
+    ...(task.turbo === true ? {
+      acEvidence: Object.fromEntries(assignedAcs.map((ac) => [ac.id, '<existing project-relative file>::<test name or line>']))
+    } : {}),
+    exactFileWaivers: [{
+      path: '<project-relative exact-file path intentionally left unchanged>',
+      reason: '<non-empty truthful reason it was left unchanged; never a token edit made only to satisfy the gate>'
+    }],
+    noChange: false,
+    noChangeReason: '<non-empty reason; required only when noChange is true>',
     tests: [{
       name: '<short test name>',
       status: '',
@@ -301,7 +358,8 @@ function renderTaskPrompt(options) {
       result: '<exit code and summary>'
     }],
     summary: ''
-  }, null, 2) + `\n`;
+  };
+  prompt += JSON.stringify(evidenceExample, null, 2) + `\n`;
   prompt += `\`\`\`\n`;
   prompt += renderTemplate('evidence-notes', {
     FILES_CHANGED_SUFFIX: refineMode ? '; `[]` is required when the refinement changed nothing' : '',
@@ -309,14 +367,57 @@ function renderTaskPrompt(options) {
       ? '- `summary`: one or two sentences describing what changed; the summary must also list invariants considered and sibling writers checked (and the differential diff count when applicable).'
       : '- `summary`: one or two sentences describing what changed.'
   }) + '\n\n';
+  if (task.turbo === true) {
+    prompt += 'Turbo evidence gate: `acEvidence` must map EVERY assigned acceptance criterion to a non-empty pointer naming an existing project-relative file, optionally suffixed with `::testName` or `:line` (for example `skills/example.cjs::my test`). A missing or unresolvable pointer rejects acceptance before the checkpoint commit and names the uncovered criteria.\n\n';
+  }
 
-  prompt += `${renderTemplate('report-contract')}\n\n`;
+  // Submission ownership follows the dispatch mode (spec 00190): the host
+  // submits in subagent mode, the CLI accepts the evidence file in command
+  // mode. With no explicit mode the legacy command-shaped section is kept for
+  // renderers that are not part of a dispatch run.
+  const dispatchMode = options.dispatchMode;
+  let reportContract = renderTemplate('report-contract');
+  let submissionNextAction = '';
+  if (dispatchMode === 'subagent') {
+    submissionNextAction = 'The parent submits `task finish` from the evidence file path after the worker reports; do not run it yourself.';
+  } else if (dispatchMode === 'command') {
+    reportContract = applyCommandModeReportContract(reportContract);
+    submissionNextAction = 'The CLI accepts the evidence file and submits the task after the subprocess exits; do not run `task finish` from the subprocess.';
+  }
+  prompt += `${reportContract}\n`;
+  if (submissionNextAction) prompt += `${submissionNextAction}\n`;
+  prompt += `\n`;
 
   prompt += `## Finish Command\n`;
-  prompt += `Run this once the evidence file exists:\n`;
-  prompt += `\`\`\`bash\n`;
-  prompt += `node "${normalizePath(path.join(__dirname, 'sdw_run.cjs'))}" task finish --run-id ${runId} --task ${task.id} --evidence ${absolutePaths ? `"${evidenceDisplay}"` : evidenceFileRel}${absolutePaths ? ` --root "${normalizePath(root)}"` : ''}\n`;
-  prompt += `\`\`\`\n`;
+  if (dispatchMode === 'subagent') {
+    prompt += `Do not run \`task finish\` yourself. After the worker reports, the parent submits \`task finish\` from the evidence file path; the parent owns submission and the worker must not run it.\n`;
+  } else if (dispatchMode === 'command') {
+    prompt += `Do not run \`task finish\` from the subprocess. After the subprocess exits, the CLI accepts the evidence file and submits the task; the CLI owns submission and the subprocess must not run \`task finish\`.\n`;
+  } else {
+    prompt += `Run this once the evidence file exists:\n`;
+    prompt += `\`\`\`bash\n`;
+    prompt += `node "${normalizePath(path.join(__dirname, 'sdw_run.cjs'))}" task finish --run-id ${runId} --task ${task.id} --evidence ${absolutePaths ? `"${evidenceDisplay}"` : evidenceFileRel}${absolutePaths ? ` --root "${normalizePath(root)}"` : ''}\n`;
+    prompt += `\`\`\`\n`;
+  }
+
+  const briefRole = resolveTaskBriefRole(task, refineMode);
+  const taskModel = (task && task.model) || options.model;
+  const taskEffort = (task && task.effort) || options.effort;
+  const requestedEffort = options.requestedEffort !== undefined
+    ? options.requestedEffort
+    : ((task && task.effort) || undefined);
+  const identity = resolveDispatchIdentity(briefRole, {
+    config: options.config,
+    llmConfig: options.llmConfig,
+    model: taskModel,
+    effort: taskEffort,
+    requestedEffort,
+    effectiveEffort: options.effectiveEffort,
+    provider: options.provider,
+    harness: options.harness || options.harnessAdapter,
+    env: options.env
+  });
+  prompt = prependRoleBrief(prompt, identity);
 
   fs.writeFileSync(promptFileAbs, prompt, 'utf8');
 
@@ -769,6 +870,7 @@ function executeTaskCommand(options) {
 
 module.exports = {
   normalizePromptPaths,
+  applyCommandModeReportContract,
   renderTaskPrompt,
   collectModifiedPaths,
   captureDispatchBaseline,

@@ -29,14 +29,23 @@ Always-autoloaded entrypoint and traffic controller routing agent tasks across a
 | Spec authoring, bugfix specs, grilling, EARS formatting, PRD index, validation, sync, archiving | `sdw-spec` | Specification lifecycle, bugfix/feature authoring, and quality gates |
 | Installation health, missing skill, hybrid/global install check, workspace doctor | `sdw-doctor` | Read-only installation and workspace audit |
 | Spec implementation, orchestration, DAG tasks, scoring, review, PR | `sdw-run` | End-to-end implementation and delivery pipeline for one specification |
+| Explicit turbo wording (`--turbo`, turbo run, short path) | `sdw-run` | Same pipeline on the explicit turbo short path (Steps 3, 5, 7 skipped); urgency wording alone never selects turbo |
 | Multiple specifications, spec queue, batch, sequential delivery | `sdw-batch` | Loops a specification list through single `sdw-run` runs |
 | Behavioral rules, simplicity, YAGNI, anti-overengineering, trap log | `sdw-rules` | Shared engineering principles, simplicity, and traps |
-| Product constitution, current-state document, project rollup, constitution check | `sdw-project` | Optional auto-maintained current-state rollup: update, bootstrap, and drift check |
+| Product constitution, current-state document, project rollup, constitution check, experimental reverse-specs | `sdw-project` | Optional auto-maintained current-state rollup: update, bootstrap, drift check, and experimental bundle-only reverse-specs generation |
+| Project creation, new project, create a new project | `sdw-project` | Guided new-project init: `sdw-project init` scaffolds the skeleton from a one-line idea (init subcommand) |
 | Secret scanning, credentials leak check, pre-commit leak gate | `sdw-security-checks` | Pre-commit secrets and credentials leak scanner |
 | Deep working-tree code review, review fix planning, code-review | `sdw-code-review` | Standalone review, executable fix plans, and `sdw-run` Step 7 delegation |
 | Unrecognized or general coding / conversation | *(Pass-through)* | Allows standard agent execution without intercepting |
 
 **Rules:** apply [`sdw-rules`](../sdw-rules/SKILL.md) — planning, authorization, and scope — before routing or dispatching anything.
+
+## SCM Routing Contract
+
+- **Inactive (no active sdw-run or sdw-batch):** routing is unchanged. Spec wording routes to the local sdw-spec specification path; issue wording keeps the shared two-layer issue body format when it reaches SCM, and the router applies no active-run default, creates no remote issue, and starts no login.
+- **Active sdw-run or sdw-batch with SCM configured and authenticated:** new spec/issue authoring defaults to the remote SCM issue with the two-layer issue body; the route reports the issue URL and writes no local specification, registry row, or branch change (git status stays byte-identical).
+- **Active sdw-run or sdw-batch with SCM unavailable:** when the provider is unconfigured/disabled (`none`), unsupported, CLI-missing, or unauthenticated, authoring falls back to a local sdw-spec specification and carries a one-line `notice` naming the reason (for example `SCM provider is disabled (none); falling back to local sdw-spec.`). Capability probing is non-interactive: no login flow starts mid-run.
+- **Remote create failure with available SCM:** surfaces the provider error and writes no local specification; fallback applies only to the unavailable-SCM cases above.
 
 ## Steps
 

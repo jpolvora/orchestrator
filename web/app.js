@@ -628,7 +628,8 @@
       api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/workspace'),
       api('GET', '/api/v1/workers'),
       api('GET', '/api/v1/projects'),
-      api('GET', '/api/v1/dispatches')
+      api('GET', '/api/v1/dispatches'),
+      api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/spec-drafts')
     ]).then(function (results) {
       if (viewState.name !== 'project') return;
       var projectRes = results[0];
@@ -651,6 +652,11 @@
       var approvedWorkers = allWorkers.filter(function (w) { return w.status === 'approved'; });
       var sidebarProjects = results[5] && results[5].status === 200 && Array.isArray(results[5].body)
         ? results[5].body : [];
+      var drafts = results[7] && results[7].status === 200 && Array.isArray(results[7].body)
+        ? results[7].body : [];
+      var openDraft = drafts.find(function (d) {
+        return d.status === 'generating' || d.status === 'needs_answers' || d.status === 'ready';
+      }) || null;
       renderSidebar(sidebarProjects, allWorkers, 'project', projectId);
       var latestDispatchRecordByTask = {};
       var allDispatches = results[6] && results[6].status === 200 && Array.isArray(results[6].body)
@@ -678,6 +684,7 @@
         '<div class="preview" id="task-preview"></div>' +
         '<p><button type="submit">Create task</button></p></form>' +
         '<p id="task-error" class="error" role="alert"></p></section>';
+      html += '<section class="card" aria-label="Spec draft"><h2>Draft spec from idea</h2><div id="spec-draft-body"></div></section>';
       html += '<section aria-label="Task board">' + boardHtml(tasks, latestDispatchByTask) + '</section>';
       html += '</div><aside class="project-rail" aria-label="Project setup">';
       html += '<section class="card"><h2>Prepare</h2>';
@@ -701,6 +708,168 @@
         '<p id="workspace-error" class="error" role="alert"></p></section>';
       html += '</aside></div>';
       app.innerHTML = html;
+
+      var currentDraftId = openDraft ? openDraft.id : null;
+      var lastRenderedUpdatedAt = openDraft ? openDraft.updatedAt : null;
+      var draftStatus = openDraft ? openDraft.status : null;
+      viewState.draftId = currentDraftId;
+
+      function refreshDraft() {
+        if (!currentDraftId) return Promise.resolve(null);
+        return api('GET', '/api/v1/spec-drafts/' + encodeURIComponent(currentDraftId))
+          .then(function (result) {
+            if (viewState.name !== 'project' || viewState.draftId !== currentDraftId) return;
+            if (result.status === 200 && result.body) {
+              if (result.body.updatedAt !== lastRenderedUpdatedAt) {
+                lastRenderedUpdatedAt = result.body.updatedAt;
+                renderDraftPanel(projectId, result.body);
+              }
+            }
+            return null;
+          });
+      }
+
+      function renderDraftPanel(pid, draft) {
+        var body = document.getElementById('spec-draft-body');
+        if (!body) return;
+        if (draft) {
+          lastRenderedUpdatedAt = draft.updatedAt;
+          draftStatus = draft.status;
+        }
+        if (!draft) {
+          body.innerHTML =
+            '<form id="spec-draft-form"><label>Raw idea <textarea id="spec-draft-idea" aria-label="Raw idea" required></textarea></label>' +
+            '<label>Working title (optional) <input id="spec-draft-title" type="text" aria-label="Working title" /></label>' +
+            '<p><button type="submit">Draft spec</button></p></form>' +
+            '<p id="spec-draft-error" class="error" role="alert"></p>';
+          var form = document.getElementById('spec-draft-form');
+          if (form) {
+            form.addEventListener('submit', function (event) {
+              event.preventDefault();
+              var idea = document.getElementById('spec-draft-idea').value.trim();
+              var title = document.getElementById('spec-draft-title').value.trim();
+              if (!idea) return;
+              api('POST', '/api/v1/projects/' + encodeURIComponent(pid) + '/spec-drafts', {
+                rawIdea: idea, title: title || undefined
+              }).then(function (result) {
+                if (viewState.name !== 'project') return;
+                if (result.status === 201 && result.body) {
+                  currentDraftId = result.body.id;
+                  viewState.draftId = currentDraftId;
+                  renderDraftPanel(pid, result.body);
+                  refreshDraft();
+                } else {
+                  var err = document.getElementById('spec-draft-error');
+                  if (err) err.textContent = (result.body && result.body.message) || 'Draft failed.';
+                }
+              });
+            });
+          }
+          return;
+        }
+        // Render draft
+        var status = draft.status;
+        var rawIdea = draft.rawIdea || '';
+        var spec = draft.generatedSpec || '';
+        var titleVal = draft.title || '';
+        var questions = Array.isArray(draft.questions) ? draft.questions : [];
+        var html2 = '<p>Status: <strong id="spec-draft-status">' + escapeHtml(status) + '</strong></p>';
+        html2 += '<div class="grid2">';
+        html2 += '<div><h3>Original idea</h3><pre class="spec-draft-raw">' + escapeHtml(rawIdea) + '</pre></div>';
+        html2 += '<div><h3>Generated spec</h3><textarea id="spec-draft-spec" aria-label="Generated spec">' + escapeHtml(spec) + '</textarea>' +
+          '<div class="preview" id="spec-draft-preview">' + renderMarkdown(spec) + '</div></div>';
+        html2 += '</div>';
+        // questions answer fields
+        if (status === 'needs_answers' && questions.length) {
+          html2 += '<section aria-label="Grilling questions"><h3>Questions</h3><form id="spec-draft-answers-form">';
+          questions.forEach(function (q) {
+            html2 += '<label>' + escapeHtml(q.text) +
+              '<textarea data-question-id="' + escapeHtml(q.id) + '" aria-label="Answer ' + escapeHtml(q.id) + '"></textarea></label>';
+          });
+          html2 += '<p><button type="submit">Submit answers</button></p></form>' +
+            '<p id="spec-draft-answers-error" class="error" role="alert"></p></section>';
+        }
+        // accept
+        if (status === 'needs_answers' || status === 'ready') {
+          html2 += '<section aria-label="Accept draft"><h3>Accept</h3>' +
+            '<form id="spec-draft-accept-form">' +
+            '<label>Title <input id="spec-draft-accept-title" type="text" aria-label="Title" value="' + escapeHtml(titleVal) + '" required /></label>' +
+            '<p><button type="submit">Accept as task</button></p></form>' +
+            '<p id="spec-draft-accept-error" class="error" role="alert"></p></section>';
+        }
+        body.innerHTML = html2;
+
+        // preview update
+        var specTa = document.getElementById('spec-draft-spec');
+        var preview = document.getElementById('spec-draft-preview');
+        if (specTa && preview) {
+          specTa.addEventListener('input', function () {
+            preview.innerHTML = renderMarkdown(specTa.value);
+          });
+        }
+
+        // answers submit
+        var answersForm = document.getElementById('spec-draft-answers-form');
+        if (answersForm) {
+          answersForm.addEventListener('submit', function (event) {
+            event.preventDefault();
+            var ans = [];
+            answersForm.querySelectorAll('textarea[data-question-id]').forEach(function (ta) {
+              var qid = ta.getAttribute('data-question-id');
+              var text = ta.value.trim();
+              if (qid && text) ans.push({ questionId: qid, text: text });
+            });
+            api('POST', '/api/v1/spec-drafts/' + encodeURIComponent(draft.id) + '/answers', { answers: ans })
+              .then(function (result) {
+                if (viewState.name !== 'project') return;
+                if (result.status === 202 && result.body) {
+                  currentDraftId = result.body.id;
+                  viewState.draftId = currentDraftId;
+                  renderDraftPanel(pid, result.body);
+                } else {
+                  var err = document.getElementById('spec-draft-answers-error');
+                  if (err) err.textContent = (result.body && result.body.message) || 'Answer failed.';
+                }
+              });
+          });
+        }
+
+        // accept submit
+        var acceptForm = document.getElementById('spec-draft-accept-form');
+        if (acceptForm) {
+          acceptForm.addEventListener('submit', function (event) {
+            event.preventDefault();
+            var title = document.getElementById('spec-draft-accept-title').value.trim();
+            var specMarkdown = document.getElementById('spec-draft-spec').value;
+            if (!title) return;
+            api('POST', '/api/v1/spec-drafts/' + encodeURIComponent(draft.id) + '/accept', {
+              title: title, specMarkdown: specMarkdown
+            }).then(function (result) {
+              if (viewState.name !== 'project') return;
+              if (result.status === 201 && result.body) {
+                // reset draft to allow new
+                currentDraftId = null;
+                viewState.draftId = null;
+                // reload project to show new task
+                renderProject(projectId);
+              } else {
+                var err = document.getElementById('spec-draft-accept-error');
+                if (err) err.textContent = (result.body && result.body.message) || 'Accept failed.';
+              }
+            });
+          });
+        }
+      }
+
+      // initial render
+      renderDraftPanel(projectId, openDraft);
+
+      // polling while generating
+      timers.push(setInterval(function () {
+        if (viewState.name === 'project' && currentDraftId && draftStatus === 'generating') {
+          refreshDraft().catch(function () {});
+        }
+      }, 5000));
 
       function refreshAssignments() {
         return api('GET', '/api/v1/projects/' + encodeURIComponent(projectId) + '/assignments')

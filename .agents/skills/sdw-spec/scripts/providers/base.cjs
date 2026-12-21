@@ -34,12 +34,21 @@ class ScmProvider {
     throw new Error('queryWorkItems must be implemented by provider.');
   }
 
+  async createWorkItem(options = {}) {
+    throw new Error('createWorkItem must be implemented by provider.');
+  }
+
   async createPullRequest(options = {}) {
     throw new Error('createPullRequest must be implemented by provider.');
   }
 
   async findActivePullRequest(options = {}) {
     throw new Error('findActivePullRequest must be implemented by provider.');
+  }
+
+  // All-states lookup used by ship-pr before its pre-PR gates (spec 00180).
+  async findMergedPullRequest(options = {}) {
+    throw new Error('findMergedPullRequest must be implemented by provider.');
   }
 
   // Native watch capability: providers that can block until pull-request checks

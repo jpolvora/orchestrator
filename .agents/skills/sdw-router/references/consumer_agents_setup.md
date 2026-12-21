@@ -17,23 +17,9 @@ By autoloading only `sdw-router`, consumer projects gain intelligent routing acr
 
 ---
 
-## 2. Copy-Paste Setup for Consumer `AGENTS.md`
+## 2. Setup for Consumer `AGENTS.md`
 
-Add the following section to your repository's root `AGENTS.md` (or `.agents/AGENTS.md`):
-
-```markdown
-## Spec-Driven Workflow (SDW) Autoload
-
-This repository uses Spec-Driven Workflow for spec management, configuration, and implementation.
-
-- **Autoload SDW Router:** At the start of every session or when receiving task instructions, inspect and apply `@.agents/skills/sdw-router/SKILL.md` for vendored installs, or `@~/.agents/skills/sdw-router/SKILL.md` for hybrid/global installs. Replace the path with the resolved skills root for your topology.
-- **Routing Protocol:**
-  - Route configuration and environment inquiries to `sdw-config`.
-  - Route specification authoring, formatting, validation, and indexing to `sdw-spec`.
-  - Route specification implementation, orchestration, and delivery commits to `sdw-run`.
-  - Route deep working-tree code review, fix planning, and slash commands (`/sdw-code-review`) to `sdw-code-review`.
-  - Pass through general conversational or non-SDW code editing tasks without interception.
-```
+Add the canonical autoload block from [`skills/sdw-config/templates/autoload-block.md`](../../sdw-config/templates/autoload-block.md) to your repository's root `AGENTS.md` (or `.agents/AGENTS.md`), rendered for your installation topology. That file under `skills/sdw-config/` is the single snippet store; this guide links to it instead of carrying a second copy. For dispatch rules, see [`sdw-router/SKILL.md`](../../sdw-router/SKILL.md).
 
 ### Installation Topology & `{skillsRoot}` Resolution
 

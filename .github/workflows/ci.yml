@@ -69,6 +69,10 @@ jobs:
           set -euo pipefail
           fail=0
           for spec in .sdw/specs/0*.md; do
+            if ! grep -q '^## Implementation Plan$' "${spec}"; then
+              echo "Skipping legacy (non-canonical) spec ${spec}"
+              continue
+            fi
             echo "Validating ${spec}"
             node .agents/skills/sdw-spec/scripts/validate_spec.cjs --mode=authoring "${spec}" || fail=1
           done

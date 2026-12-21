@@ -33,7 +33,7 @@ Single remediation authority for Spec-Driven Workflow. Scores one finding batch 
    - Done when: `[sdw-fixer] Scoring N findings` names every finding with its score.
 
 3. **Gather Context via sdw-memory**
-   Grep the repo for defect-class siblings (cap 50 hits) first, then query knowledge per finding through the central `sdw-memory` wrapper (traps table, memory files, ws-memo vault in backend order); record `sourcesConsulted` per finding, `consult-skipped` when a backend is unavailable. Results are cached per defect class within the batch.
+   Grep the repo for defect-class siblings (cap 50 hits) first, then query knowledge per finding through the central `sdw-memory` wrapper (traps table, memory files, ws-memo vault in backend order), plus constitution and history by finding file and rule; record `sourcesConsulted` per finding (`constitution:<n> hints` / `history:<n> hints`, or exact `constitution:consult-skipped` / `history:consult-skipped`), `consult-skipped` when a backend is unavailable. Results are cached per defect class and file within the batch.
    - Done when: Each finding lists sibling hits plus memory hints or explicit skips.
 
 4. **Apply Surgical Edits**

@@ -164,6 +164,35 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
       "description": "Enable per-task isolated git worktrees for dispatched subagents under .sdw/worktrees/{runId}/.",
       "default": false
     },
+    "enableParallelDAG": {
+      "type": "boolean",
+      "description": "Enable parallel DAG dispatch of co-dispatchable tasks in a wave. When absent or false, Step 4 dispatches one task at a time with execMode sequential.",
+      "default": false
+    },
+    "parallelDagMinAcs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Minimum acceptance-criteria count for parallel DAG planning. Below this threshold the planner skips parallel calculation and plans sequentially with reason small-work. Absent resolves to 6.",
+      "default": 6
+    },
+    "turboBatch": {
+      "type": "string",
+      "enum": ["auto", "on", "off"],
+      "description": "sdw-batch turbo selection (spec 00142): auto runs small items on the sdw-run turbo short path, on forces turbo for every item, off (default when absent) keeps every item on the full path. A batch --turbo switch overrides this value for that batch.",
+      "default": "off"
+    },
+    "turboGuardrailMaxAcs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Turbo size guardrail: maximum acceptance criteria for the sdw-run turbo short path, enforced by batch auto selection (sdw-batch) and the unforced single-run --turbo refusal (sdw-run). Absent or null resolves to 15; 0 is allowed and means no positive-AC specification fits.",
+      "default": 15
+    },
+    "turboGuardrailMaxTargetFiles": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Turbo size guardrail: maximum resolved target files for the sdw-run turbo short path, enforced by batch auto selection (sdw-batch) and the unforced single-run --turbo refusal (sdw-run). Absent or null resolves to 6; 0 is allowed and means no specification with a target file fits.",
+      "default": 6
+    },
     "useFeatureBranches": {
       "type": "boolean",
       "description": "Automatically create and activate an isolated feature branch derived from specification slug.",
@@ -218,6 +247,31 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
       "default": "none",
       "description": "Configured SCM provider for issues, work items, and pull requests. Allowed: none, ado, github."
     },
+    "dag": {
+      "type": "object",
+      "description": "DAG decomposition thresholds for sdw-run Step 3 (spec 00162): maximum execution units for a complex specification and the maximum acceptance criteria and production files chunked into each unit. Absent keys resolve to the defaults (5 / 5 / 3).",
+      "properties": {
+        "maxUnits": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "Maximum number of execution units a complex specification may decompose into before sdw-run refuses with split-required (default 5, the historical cap)."
+        },
+        "maxAcsPerUnit": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "Maximum acceptance criteria chunked into one complex execution unit (default 5)."
+        },
+        "maxFilesPerUnit": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 3,
+          "description": "Maximum production files chunked into one complex execution unit (default 3)."
+        }
+      },
+      "additionalProperties": false
+    },
     "requiredBuild": {
       "type": "boolean",
       "description": "Enforce successful build verification in Step 8 before creating delivery commit or PR.",
@@ -225,7 +279,7 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
     },
     "runAllTests": {
       "type": "boolean",
-      "description": "Enforce passing all test suites in Step 8 before creating delivery commit or PR.",
+      "description": "Master switch for test gates. When true, test gates run: during-run gates use verification.testScope (affected selection when configured), and the Step 8 ship gate always runs the full suite once.",
       "default": false
     },
     "prePrCommand": {
@@ -271,6 +325,16 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
               "type": "boolean",
               "description": "Search local MEMORY.md and memory/*.md files (read-only).",
               "default": true
+            },
+            "constitution": {
+              "type": "boolean",
+              "description": "Use the Product Constitution current-state bundle as a read-only sdw-memory backend (also requires constitution.enabled).",
+              "default": true
+            },
+            "history": {
+              "type": "boolean",
+              "description": "Use .sdw/state execution-history artifacts as a read-only sdw-memory backend.",
+              "default": true
             }
           },
           "additionalProperties": false
@@ -315,10 +379,16 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
 | `sandboxDir` | `string` | `"{projectRoot}/.sdw/sandbox"` | Root directory for `sdw-run --sandbox` clones; each run creates `{sandboxDir}/{runId}/repo`. Supports `{projectRoot}`, `{skillsRoot}`, and `{temp}` (OS temp directory). A custom value must resolve **outside** the project root; only the default may live inside it |
 | `skillsRoot` | `string` | — | Path to the active skills directory (supports `{projectRoot}` and `{skillsRoot}`) |
 | `availableModels` | `string[]` | `[]` | Canonical model IDs used as the catalog for `sdw-config check` when `--models` is absent. Entries match `llmConfig` roles and the ID-valued legacy keys exactly; `harness.subagent.defaultModel` stays a shape-only tier alias |
-| `llmConfig.<role>.effort` | `string` | — | Per-role reasoning effort for every `llmConfig` role (`orch`, `implement`, `test`, `judge`, `reviewer`, `fixer`, `ship`, `retro`, `refine`): `low`, `medium`, `high`, `xhigh`, `max`, or `default`; carried verbatim into dispatch envelopes. `harness.subagent.defaultEffort` accepts the same effort set |
+| `llmConfig.<role>.effort` | `string` | — | Per-role reasoning effort for every `llmConfig` role (`orch`, `implement`, `test`, `judge`, `reviewer`, `fixer`, `ship`, `retro`, `refine`): `low`, `medium`, `high`, `xhigh`, `max`, or `default`; carried into dispatch envelopes unless `harness.effortVariants` says the resolved model cannot honor it (then clamped and reported as a deviation). `harness.subagent.defaultEffort` accepts the same effort set |
+| `harness.effortVariants` | `object` | `{}` | Map of canonical model ID to the non-empty unique array of effort values the model or harness supports (`low`, `medium`, `high`, `xhigh`, `max`, `default`). When a requested effort other than `default` is absent, dispatch clamps to the highest supported effort ranked below it (`low` < `medium` < `high` < `xhigh` < `max`), or the lowest listed when none is below. `default` is never clamped; unknown models, absent maps, and empty lists leave the effort unchanged. Prompts render the effective effort and the deviation line when requested and effective differ |
 | `autoResolveGaps` | `boolean` | `true` | Whether to auto-apply recommended grilling defaults when non-interactive |
 | `securityChecksEnabled` | `boolean` | `false` | Enable pre-commit secrets and credentials leak scanning |
 | `useWorktrees` | `boolean` | `false` | Enable per-task isolated git worktrees for dispatched subagents under `.sdw/worktrees/{runId}/` |
+| `enableParallelDAG` | `boolean` | `false` | Enable parallel DAG dispatch of co-dispatchable tasks in a wave; absent or `false` keeps one-at-a-time sequential dispatch |
+| `parallelDagMinAcs` | `integer` (non-negative) | `6` | Minimum acceptance-criteria count for parallel DAG planning; below it the planner skips parallel calculation and plans sequentially with reason `small-work`, absent resolves to 6, `0` disables the small-work gate |
+| `turboBatch` | `string` (`auto` \| `on` \| `off`) | `"off"` | sdw-batch turbo selection (spec 00142): `auto` runs small items (within the `turboGuardrailMaxAcs` / `turboGuardrailMaxTargetFiles` limits, default 15 ACs and 6 declared target files, counted from acceptance-criterion targets, Exact-file declarations, ordered-step deliverables, and declared new files) on the sdw-run turbo short path, `on` forces turbo for every item, `off` (and an absent key) keeps every item on the full path; a batch `--turbo` switch overrides this value |
+| `turboGuardrailMaxAcs` | `integer` (non-negative) | `15` | Turbo size guardrail AC limit, enforced by batch `auto` selection and unforced single-run `--turbo`; absent or `null` resolves to 15, `0` allows no positive-AC spec |
+| `turboGuardrailMaxTargetFiles` | `integer` (non-negative) | `6` | Turbo size guardrail target-file limit, enforced by batch `auto` selection and unforced single-run `--turbo`; absent or `null` resolves to 6, `0` allows no spec with a target file |
 | `useFeatureBranches` | `boolean` | `false` | Automatically create and activate an isolated feature branch derived from specification slug |
 | `branching.strategy` | `string` | `"trunk"` | Branch preset: `trunk`, `github`, `develop`, `gitflow`, or `gitlab` (see §2.4) |
 | `branching.featurePrefix` | `string` | `"feature/"` | Prefix for the feature branch name: `{branching.featurePrefix}{specSlug}` |
@@ -331,8 +401,13 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
 | `requiredBuild` | `boolean` | `false` | Enforce successful build verification in Step 8 before creating delivery commit or PR |
 | `verification.buildCommand` | `string \| null` | `null` | Command to execute for build verification; the only build command source. `null` keeps the gate disabled until `requiredBuild` or an explicit command is configured |
 | `verification.testCommand` | `string \| null` | `null` | Command to execute for test verification pass; the only test command source. `null` keeps the gate disabled until `runAllTests` or an explicit command is configured |
+| `verification.testScope` | `string` | `"affected"` | Scope of during-run test gates: `"affected"` runs only tests selected for the changed delta, `"full"` runs the whole suite. Absent `verification.testScope` resolves to `"affected"` and the resolution is announced at the gate, in `--dry-run` output, and in the run banner; explicit `"full"` reproduces full-suite behavior at every during-run gate. `sdw-run --full-tests` forces full at Step 4 for one run and locks into `state.verification` (a mismatched flag on resume refuses). The Step 8 ship gate always runs the full suite regardless of this setting |
+| `verification.affectedTestCommand` | `string \| null` | `null` | Command for affected-scope during-run test gates; `{files}` is replaced with the quotePath-quoted selected test files. Required when `runAllTests` is true, testing features are on, and `testScope` resolves to `"affected"` |
 | `verification.timeoutMs` | `integer` | `600000` | Execution timeout for both verification gates |
-| `runAllTests` | `boolean` | `false` | Enforce passing all test suites in Step 8 before creating delivery commit or PR |
+| `dag.maxUnits` | `integer` | `5` | Maximum execution units a complex specification may decompose into in sdw-run Step 3 before it refuses with a split proposal (minimum 1; validation names the offending key, e.g. `dag.maxUnits`). Resolved thresholds are snapshotted into `state.dag` at run creation; resume reuses the snapshot, a mid-run config edit applies to the next run, and legacy states without `state.dag` (like configs without `dag`) read the 5 / 5 / 3 defaults |
+| `dag.maxAcsPerUnit` | `integer` | `5` | Maximum acceptance criteria chunked into one complex execution unit in sdw-run Step 3 (minimum 1; validation names the offending key, e.g. `dag.maxAcsPerUnit`) |
+| `dag.maxFilesPerUnit` | `integer` | `3` | Maximum production files chunked into one complex execution unit in sdw-run Step 3 (minimum 1; validation names the offending key, e.g. `dag.maxFilesPerUnit`) |
+| `runAllTests` | `boolean` | `false` | Master switch for test gates. When true, test gates run: during-run gates use `verification.testScope` (affected selection when configured), and the Step 8 ship gate always runs the full suite once |
 | `prePrCommand` | `string` | `""` | Optional project-specific shell command to execute before PR preparation |
 | `prePrInstructions` | `string` | `""` | Optional project-specific instructions or checklist for agents to verify prior to PR |
 | `reviewFixCommand` | `string` | `""` | Optional command that applies review-thread fixes. When unset, sdw-ship-pr never resolves active threads automatically |
@@ -340,6 +415,8 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
 | `memory.backends.wsMemo` | `boolean` | `true` | Use the ws-memo vault (memo CLI) as the default sdw-memory knowledge store |
 | `memory.backends.traps` | `boolean` | `true` | Use the local .sdw/memory/traps.md table backend |
 | `memory.backends.files` | `boolean` | `true` | Search local MEMORY.md and memory/*.md files (read-only) |
+| `memory.backends.constitution` | `boolean` | `true` | Use the Product Constitution current-state bundle as a read-only sdw-memory backend (also requires constitution.enabled) |
+| `memory.backends.history` | `boolean` | `true` | Use .sdw/state execution-history artifacts as a read-only sdw-memory backend |
 
 ### 2.2 Supported Path Tokens
 
@@ -371,6 +448,11 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
   "autoResolveGaps": true,
   "securityChecksEnabled": false,
   "useWorktrees": false,
+  "enableParallelDAG": false,
+  "parallelDagMinAcs": 6,
+  "turboBatch": "off",
+  "turboGuardrailMaxAcs": 15,
+  "turboGuardrailMaxTargetFiles": 6,
   "useFeatureBranches": false,
   "branching": {
     "strategy": "trunk",
@@ -382,6 +464,18 @@ The configuration file `.sdw/config.json` conforms to `config.schema.json`:
     "pushSyncedWorkBranch": false
   },
   "scmProvider": "none",
+  "verification": {
+    "buildCommand": null,
+    "testCommand": null,
+    "testScope": "affected",
+    "affectedTestCommand": null,
+    "timeoutMs": 600000
+  },
+  "dag": {
+    "maxUnits": 5,
+    "maxAcsPerUnit": 5,
+    "maxFilesPerUnit": 3
+  },
   "requiredBuild": false,
   "runAllTests": false,
   "reviewFixCommand": "",

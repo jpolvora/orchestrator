@@ -80,6 +80,28 @@ class TrapsBackend extends MemoryBackend {
     return { slug, recorded: true, backend: 'traps' };
   }
 
+  forget(slug) {
+    const target = String(slug || '').trim();
+    const { trapsPath, exists } = readTrapRows(this.root);
+    if (!exists || !target) return { forgotten: false, reason: `no record found for slug "${target}"` };
+    const lines = fs.readFileSync(trapsPath, 'utf8').split('\n');
+    let removed = 0;
+    const kept = lines.filter((rawLine) => {
+      const line = rawLine.trim();
+      if (!line.startsWith('|')) return true;
+      const cells = line.split('|').map(c => c.trim());
+      const rowSlug = cells.length > 1 ? cells[1] : '';
+      if (rowSlug === target && !/^slugs?$/i.test(rowSlug) && !/^-+$/.test(rowSlug)) {
+        removed += 1;
+        return false;
+      }
+      return true;
+    });
+    if (removed === 0) return { forgotten: false, reason: `no record found for slug "${target}"` };
+    fs.writeFileSync(trapsPath, kept.join('\n'), 'utf8');
+    return { forgotten: true, slug: target };
+  }
+
   consolidate(dryRun) {
     const { trapsPath, rows, exists } = readTrapRows(this.root);
     if (!exists) return { removed: 0, kept: 0, note: 'no traps file present' };

@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { isTestFile } = require('./evidence_validator.cjs');
+const { splitCanonical } = require('../../sdw-spec/scripts/validate_spec.cjs');
 
 const DECISION_DIMENSIONS = [
   {
@@ -62,17 +63,47 @@ function looksLikeProjectPath(rawToken) {
   return normalized;
 }
 
-function extractTargetFiles(specContent) {
+// Command-like spans name paths to execute, not to edit (spec 00176 AC5).
+// The starter set mirrors the DAG planner's ordered-step command starters so
+// both classifiers agree on what a command span is.
+const COMMAND_SPAN_STARTERS = new Set(['node', 'npm', 'npx', 'yarn', 'pnpm', 'bash', 'sh', 'git', 'gh', 'az', 'curl', 'jq']);
+
+function isCommandLikeSpan(span) {
+  const trimmed = String(span || '').trim();
+  if (!trimmed) return false;
+  const firstToken = trimmed.split(/\s+/)[0].toLowerCase().replace(/^[("'`\[]+/, '');
+  return COMMAND_SPAN_STARTERS.has(firstToken) || /(^|\s)--/.test(trimmed);
+}
+
+// A specification file is read-only input, so the generic scan never seeds
+// `.sdw/specs/*.md` as a target. It counts only when an Exact-files
+// declaration names it, which the planner resolves separately.
+function isSpecFilePath(candidate) {
+  return /^\.sdw\/specs\/[^/]+\.md$/i.test(candidate);
+}
+
+/**
+ * Extracts project-relative file paths named in backticked spans or fenced
+ * blocks. Command-like spans are skipped by default (spec 00176 AC5: their
+ * arguments are executed, not edited), so declared-target consumers count
+ * only the paths a specification declares. Planning surfaces that resolve the
+ * files a step or blueprint names pass includeCommandSpans: true.
+ */
+function extractTargetFiles(specContent, options = {}) {
   if (!specContent) return [];
+  const includeCommandSpans = Boolean(options.includeCommandSpans);
   const files = new Set();
   const push = (raw) => {
     const candidate = looksLikeProjectPath(raw);
-    if (candidate) files.add(candidate);
+    if (candidate && !isSpecFilePath(candidate)) files.add(candidate);
   };
 
   // Backticked spans hold either one path or a command line that names paths.
+  // Command-like spans are skipped whole unless the planning scan asks for
+  // them: their arguments are validation or regeneration inputs.
   for (const match of specContent.matchAll(/`([^`\n]+)`/g)) {
     const span = match[1].trim();
+    if (!includeCommandSpans && isCommandLikeSpan(span)) continue;
     push(span);
     for (const token of span.split(/\s+/)) push(token);
   }
@@ -128,24 +159,53 @@ function extractDeclaredNewFiles(specContent) {
   return [...files];
 }
 
+// Spec 00166 canonical format: the human area is between the H1 title and
+// `## Implementation Plan`, and the agent area is everything after that
+// heading. The canonical parser is the single format authority.
+function dualLayerAreas(content) {
+  const split = splitCanonical(content);
+  if (!split.h1 || split.planOffset < 0 || split.planCount !== 1) return null;
+  if (split.legacyHeadings.length > 0 || split.malformedHeadings.length > 0) return null;
+  return {
+    area1: split.humanBody,
+    area2: split.planBody
+  };
+}
+
+function firstProseLine(text) {
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const trimmed = line.trim().replace(/^[-*+]\s+/, '').trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('|')) continue;
+    return trimmed;
+  }
+  return null;
+}
+
 function extractArchitecturalApproach(specContent) {
   if (!specContent) return 'Implement canonical architecture conforming strictly to specification acceptance criteria.';
-  const designIntentMatch = specContent.match(/### Design Intent\s*\r?\n([\s\S]*?)(?=\r?\n## |\r?\n$)/);
-  if (designIntentMatch && designIntentMatch[1].trim()) {
-    return designIntentMatch[1].trim().split('\n')[0].trim();
-  }
-  const descMatch = specContent.match(/## Description\s*\r?\n([\s\S]*?)(?=\r?\n### |\r?\n## |\r?\n$)/);
-  if (descMatch && descMatch[1].trim()) {
-    return descMatch[1].trim().split('\n')[0].trim();
+  const dual = dualLayerAreas(specContent);
+  if (dual) {
+    const goalLine = dual.area1.split(/\r?\n/).map((line) => line.trim().replace(/^[-*+]\s+/, '').trim())
+      .find((line) => /^goal\s*:/i.test(line));
+    const approach = goalLine || firstProseLine(dual.area1);
+    if (approach) return approach;
   }
   return 'Implement canonical architecture conforming strictly to specification acceptance criteria.';
 }
 
 function extractTestPlan(specContent) {
   if (!specContent) return 'Execute native automated test suite verifying all acceptance criteria and negative failure scenarios.';
-  const negMatch = specContent.match(/### Negative & Failing Test Scenarios\s*\r?\n([\s\S]*?)(?=\r?\n## |\r?\n$)/);
-  if (negMatch && negMatch[1].trim()) {
-    return negMatch[1].trim().split('\n')[0].replace(/^[-*+]\s+/, '').trim();
+  const dual = dualLayerAreas(specContent);
+  if (dual) {
+    const lines = dual.area2.split(/\r?\n/);
+    const headingIndex = lines.findIndex((line) => /^\s*#{2,6}\s+Negative\b/i.test(line));
+    if (headingIndex >= 0) {
+      for (let i = headingIndex + 1; i < lines.length; i++) {
+        if (/^\s*#{1,6}\s+/.test(lines[i])) break;
+        const text = lines[i].trim().replace(/^[-*+]\s+/, '').trim();
+        if (text) return text;
+      }
+    }
   }
   return 'Execute native automated test suite verifying all acceptance criteria and negative failure scenarios.';
 }
@@ -167,7 +227,7 @@ function generateRefinementBlueprint(specContent, options = {}) {
   // pathless specification resolves no target file here: the planner falls back
   // to a verified bucket or refuses, and never synthesizes `skills/<slug>/...`
   // from the slug.
-  let targetFiles = options.targetFiles || extractTargetFiles(specContent);
+  let targetFiles = options.targetFiles || extractTargetFiles(specContent, { includeCommandSpans: true });
   if (!targetFiles || targetFiles.length === 0) {
     targetFiles = extractDeclaredNewFiles(specContent);
   }
@@ -255,5 +315,6 @@ module.exports = {
   generateRefinementBlueprint,
   extractDeclaredNewFiles,
   extractTargetFiles,
-  loadProjectInstructions
+  loadProjectInstructions,
+  looksLikeProjectPath
 };

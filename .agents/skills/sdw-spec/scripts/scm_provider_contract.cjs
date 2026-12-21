@@ -31,6 +31,9 @@ function createScmProvider(providerName, options = {}) {
   if (norm === 'azure-devops' || norm === 'ado' || norm === 'azure_devops' || norm === 'az') {
     return new AzureDevOpsProvider(options);
   }
+  if (norm === 'none') {
+    throw new Error('Unsupported SCM provider: "none" - SCM provider is disabled (none); set scmProvider to "github" or "ado" to create work items.');
+  }
   throw new Error(`Unsupported SCM provider: "${providerName}". Supported providers are 'github' and 'azure-devops'.`);
 }
 

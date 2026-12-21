@@ -19,9 +19,10 @@ Options:
   --continue-on-error     Continue the queue when a specification fails
   --auto-merge            Await pull-request merge between specs (default: automation.autoMerge)
   --no-auto-merge         Advance on run completion even with an open pull request
+  --turbo                 Force every item onto the sdw-run turbo short path (overrides turboBatch config)
   --no-sync               Skip sdw-spec sync after a completed specification
   --dry-run               Validate the specification list and print the plan only
-  --json                  Print the manifest as JSON
+  --json                  Print the raw manifest file unchanged as JSON
   -h, --help              Show this help`;
 
 function parseArgs(argv) {
@@ -31,7 +32,8 @@ function parseArgs(argv) {
     batchId: null,
     root: null,
     json: false,
-    dryRun: false
+    dryRun: false,
+    turbo: false
   };
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
@@ -41,6 +43,7 @@ function parseArgs(argv) {
     else if (arg === '--auto-merge') options.autoMerge = true;
     else if (arg === '--no-auto-merge') options.autoMerge = false;
     else if (arg === '--no-sync') options.noSync = true;
+    else if (arg === '--turbo') options.turbo = true;
     else if (arg === '--dry-run') options.dryRun = true;
     else if (arg === '--root') options.root = argv[++i];
     else if (arg.startsWith('--root=')) options.root = arg.slice(7);
@@ -82,12 +85,32 @@ function main(argv) {
         return queue.resumeBatch(options.batchId, options);
       case 'status': {
         const config = queue.loadConfig(options.root);
+        if (options.json) {
+          const raw = queue.loadManifestRaw(config, options.batchId);
+          if (raw === null) {
+            if (options.batchId) {
+              console.error(`Error: No batch manifest found for batch "${options.batchId}".`);
+              return 1;
+            }
+            console.log('No batch running');
+            console.log('Start one with: sdw-batch run <specPath...>');
+            return 0;
+          }
+          JSON.parse(raw);
+          console.log(raw.endsWith('\n') ? raw.slice(0, -1) : raw);
+          return 0;
+        }
         const manifest = queue.loadManifest(config, options.batchId);
         if (!manifest) {
-          console.error('No batch manifest found.');
-          return 1;
+          if (options.batchId) {
+            console.error(`Error: No batch manifest found for batch "${options.batchId}".`);
+            return 1;
+          }
+          console.log('No batch running');
+          console.log('Start one with: sdw-batch run <specPath...>');
+          return 0;
         }
-        console.log(options.json ? JSON.stringify(manifest, null, 2) : queue.formatStatus(manifest));
+        console.log(queue.formatStatus(manifest, { config }));
         return 0;
       }
       default:

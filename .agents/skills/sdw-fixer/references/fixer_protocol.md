@@ -56,9 +56,14 @@ Per finding, consult backends in this order and record `sourcesConsulted`:
    `traps.md` / `MEMORY.md` / `memo` calls from this skill. Keep the top 5
    as `{ slug, title, action }` traps hints plus top 5 `{ source, snippet }`
    memory-file hits plus top 5 `{ id, title, snippet }` vault hints (snippets
-   treated as untrusted hints only). Missing or unreadable backends record
-   `<backend>:consult-skipped` (`SDW_FIXER_NO_MEMO=1` skips the vault).
-   Knowledge lookups run once per distinct rule per batch (cached).
+   treated as untrusted hints only). Per finding, also consult the
+   constitution and history backends by finding file and rule; `sourcesConsulted`
+   lists `constitution:<n> hints` / `history:<n> hints`, or the exact
+   `constitution:consult-skipped` / `history:consult-skipped` when unavailable
+   (the per-finding detail also carries `constitutionHints` / `historyHints`).
+   Missing or unreadable backends record `<backend>:consult-skipped`
+   (`SDW_FIXER_NO_MEMO=1` skips the vault only). Knowledge lookups run once
+   per distinct rule+file per batch (cached).
 3. **Same-PR context third.** Reserved for orchestrator/ship callers that pass
    thread context; the helper records `pr-context:consult-skipped` unless the
    caller appends it.

@@ -1,44 +1,46 @@
 # Product Constitution — orchestrator
 <!-- sdw-constitution:managed -->
-- Updated: 2026-12-15 · Specs folded: 12 · Areas: 4
+- Updated: 2026-12-21 · Specs folded: 13 · Areas: 5
 
 ## Project summary
 
-The product is currently delivered by 12 implemented specification(s) across 4 area(s): orchestrator-core, worker-agents, web-dashboard, development-workflow.
+The product is currently delivered by 13 implemented specification(s) across 5 area(s): orchestrator-core, worker-agents, web-dashboard, development-workflow, general.
+
+## Project architecture
+
+- Keep the single-binary, single-package shape as the binding contract: the same build runs as orchestrator or worker selected by role, and the systemd units pass the role explicitly.
+- Keep REST JSON under `/api/v1/*`, the WebSocket hub at `/ws`, and the SQLite database at `ORCH_DB_PATH` as binding observable contracts; the wire shapes and status enums are the interface.
+- Treat Node.js with TypeScript, `better-sqlite3` as the synchronous SQLite driver, the native `ws` WebSocket server, and the plain `node:http` server as the current replaceable stack; an equivalent stack must preserve the same REST, WS, and SQLite behavior.
+- Keep the orchestrator as the single writer of dispatch and run state, with workers holding no dispatch state.
+- Serve the dependency-free static dashboard from `web/` on the same listener as the API.
+- Keep systemd deployment with `StateDirectory` for SQLite data, so `ORCH_DB_PATH` must stay under the state directory.
+- Keep the pull protocol as the binding contract: the worker initiates every connection to `ORCHESTRATOR_URL` and opens no inbound port for orchestration.
+- Keep the `AgentRunner.run(prompt, workdir)` abstraction and the `opencode|agy|cursor|custom` adapter registry as the binding execution interface.
+- Keep the canonical clone plus per-run worktree layout under `WORKER_DATA_DIR` as the binding on-disk contract; the canonical clone is never an adapter working directory.
+- Keep the journal JSONL at `{WORKER_DATA_DIR}/job-history.jsonl` and the local read-only UI API as the binding monitoring contract.
+- Treat Node.js, TypeScript, the `ws` client, and `node:http` for the UI as the current replaceable stack; any equivalent runtime must preserve the dispatch protocol and file layout.
+- Run every repository git operation through the external `git` CLI with `GIT_TERMINAL_PROMPT=0`, keeping credentials worker-local.
+- Keep the coordinator orchestrator-side, reusing the adapter registry without executing project tasks.
+- Keep the hash routes `#/`, `#/projects/:id`, `#/runs/:dispatchId`, the same-origin REST calls with the session cookie, and WS `run:log` plus the 5s polling fallback as the binding interface.
+- Keep the existing DOM anchors (`#worker-list`, `#project-list`, `#issued-worker-key`, `#queued-count`, `#worker-action-error`, task form ids) and `data-action` hooks as the binding markup contract so behaviors survive restyling.
+- Treat vanilla HTML/CSS/JS with no build step and no external fonts or images as the current replaceable stack; the CSS custom properties in `web/styles.css` are the design-token layer.
+- Change presentation only: no route, API, auth, pairing, lifecycle, or WS event changes.
+- Share design tokens with the worker monitoring UI while keeping the two surfaces separately hosted.
+- Keep the `.sdw/` workspace layout, the `` registry, `.sdw/config.schema.json`, and the constitution bundle as the binding workspace contract.
+- Keep the CI gates as the binding delivery contract: spec validation, `sdw-doctor`, `sdw-config check` with `GH_TOKEN`, build, tests, smoke, and agentic review with unresolved-thread blocking.
+- Keep gitflow as the binding branching model: work branches from develop, promotion-only pull requests into master, and merge commits only.
+- Treat GitHub Actions, the agentic-code-reviewers tooling, and the Node-based SDW skill scripts as the current replaceable stack.
+- Treat the vendored `.agents/skills/` tree as deployment artifacts updated from upstream and never hand-edited.
 
 ## Areas
 
-### orchestrator-core
-
-<!-- sdw-constitution:agent-state area:orchestrator-core -->
-<!-- synthesized-through: 4 -->
-Single-package Node/TypeScript service running in exactly one role per process (`--role`/`ORCH_ROLE`, default orchestrator). The orchestrator owns all state in SQLite (WAL) — projects, tasks, dispatches, runs, workers, handoffs — and exposes REST `/api/v1/*` (session-cookie maintainer auth, bearer worker keys) plus WS `/ws`, serving the web dashboard from the same process. It enforces single-flight claim (a second claim on a claimed dispatch is rejected) and worker slot capacity (`WORKER_SLOTS`, default 2): matching dispatches stay queued while every worker is full and release oldest-first as slots free. Cancelling a queued dispatch dequeues it forever; cancelling a claimed/running one signals the owning worker over WS, marks dispatch/task/run `cancelled`, and frees the slot. Worker pairing is subscribe → maintainer approve/deny → issued key (hash-only server-side); unapproved workers receive 401. Deployment is the same binary under two systemd units (orchestrator and worker), and SQLite state survives restarts.
-<!-- /sdw-constitution:agent-state -->
-
-
-### worker-agents
-
-<!-- sdw-constitution:agent-state area:worker-agents -->
-<!-- synthesized-through: 10 -->
-Each worker is one daemon (`role=worker`) that subscribes once, persists its identity and key locally, prepares the projects the maintainer has assigned to it, and loops: poll `dispatches/next` (5s, only with a free slot, matching capabilities, and a `ready` assignment for the dispatch's project) → resolve the adapter and verify it before claim → claim → execute via `AgentRunner.run(prompt, workdir)` → heartbeat (15s, with slot counts) and `run:log` streaming → finish with evidence plus a structured handoff. Project provisioning is explicit and durable: `POST /api/v1/projects/:id/prepare {workerId}` upserts a `worker_projects` assignment (`pending|preparing|ready|failed`, with `headSha` and `error`), broadcasts WS `project:configure`, and each worker also pulls `GET /api/v1/workers/me/project-assignments` every tick, reconciling asynchronously (single-flight per project, never occupying a dispatch slot) by cloning or syncing the project's `repoUrl` (with its optional `branch`) into `$WORKER_DATA_DIR/projects/{projectId}/clone` via the external `git` CLI with `GIT_TERMINAL_PROMPT=0` and worker-local credentials the orchestrator never sees, then reporting `preparing` and finally `ready` or `failed`; dispatches are offered and claimable only when that assignment is `ready`. Before each run the worker re-syncs the canonical clone, reports the resulting `headSha` as `ready`, and creates a detached git worktree at `projects/{projectId}/worktrees/{runId}` at `HEAD` as the adapter working directory, so concurrent runs of the same project are isolated; on a successful dirty run it commits the worktree changes to `orchestrator/{dispatchId}` and pushes that branch to origin (a clean tree reports `pushed: false`), captures `filesChanged` from `git status --porcelain -z` in the worktree (runner self-report ignored), and removes the worktree on every outcome, while git or prepare failures finish the run `failed` without running the adapter and the orchestrator pulls pushed delivery branches into its per-project tracking clone at `$ORCH_WORKSPACE_DIR/{projectId}/clone`. Adapters are thin wrappers around external CLIs selected by `Dispatch.agentType`: `opencode`, `agy`, `cursor`, and `custom` command templates; an unknown adapter, a missing CLI binary, or missing SDW skills fails fast before claim so work never leaves the queue for an unrunnable adapter. When `WORKER_CAPABILITIES` is unset, worker startup instead auto-detects the installed `opencode`/`agy`/`cursor` CLIs (honoring `*_BIN`), advertises only detected adapters, and claims nothing when none pass detection; explicit capabilities override verbatim without probing. A non-success handoff auto-creates a linked follow-up task (`originHandoffId`) whose dispatch carries the prior handoff and evidence to the next agent. Workers own agent execution only — no SQLite, no dispatch state — while the optional orchestrator-side coordinator reuses the same adapter registry to summarize handoffs and author follow-ups, never executing project tasks. Each worker also optionally serves a strictly read-only monitoring UI from its own host (loopback `127.0.0.1:3100` by default, port `0` disables, optional Bearer token, and a non-loopback bind without a token refuses to listen) with Overview/Jobs/History/Job-detail/Schedules/Config views fed by a daemon snapshot and a capped local job journal (`{WORKER_DATA_DIR}/job-history.jsonl`, appended best-effort on every terminal outcome); it exposes no control actions, and UI or journal failures degrade to no UI without delaying or altering any job. SDW skills (`sdw-rules`, `sdw-router`, `sdw-spec`) are required on every worker host and apply identically to every adapter.
-<!-- /sdw-constitution:agent-state -->
-
-
-### web-dashboard
-
-<!-- sdw-constitution:agent-state area:web-dashboard -->
-<!-- synthesized-through: 11 -->
-A dependency-free static SPA served by the orchestrator at `GET /`, with hash routes `#/` for the projects list and creation, `#/projects/:id` for backlog CRUD with spec-markdown preview and dispatch, and `#/runs/:dispatchId` for the run view. All reads are API-gated by the session cookie. The maintainer flow is completable from the UI without curl: the dashboard lists pending workers with Approve and Deny actions and shows the one-time issued key exactly once after approval (with the instruction to store it as `WORKER_KEY` on the worker host, never re-rendered on refresh), the project creation form collects name, `repoUrl` (required in the UI), and optional `branch` (both shown on the project detail view), and the project detail view offers a Prepare control selecting an approved worker, lists the project's `worker_projects` assignments with status/`headSha`/error (backed by `GET /api/v1/projects/:id/assignments`), and shows the orchestrator tracking workspace status with a Pull tracking action. The run view tails logs live over WS `run:log` with a 5-second polling fallback, and surfaces the run's evidence/handoff so a failed run can be retried as a follow-up dispatch. Presentation is the 00010 issue-tracker redesign: a persistent left-sidebar app shell (brand, Dashboard, Projects and Workers lists with slot usage, WS indicator) using token-driven dense styling, the project page as a read-only `backlog|dispatched|running|done|failed|cancelled` board (cards never drag; status follows server lifecycle only) with Prepare/assignments/tracking-workspace in a side rail and task creation behind a New task toggle — with routes, APIs, auth, pairing, lifecycle, and WS events unchanged. Approve/Deny buttons re-enable with an error shown when the post-action worker-list refresh fails (non-200), matching the POST-failure path; a successful refresh replaces the list as before.
-<!-- /sdw-constitution:agent-state -->
-
-
-### development-workflow
-
-<!-- sdw-constitution:agent-state area:development-workflow -->
-<!-- synthesized-through: 12 -->
-The repository develops itself through SDW: specifications live in `.sdw/specs/` (features, `bugfix` defect specs, and imported tracker issues carrying provider coordinates so the delivered PR closes the source issue), validate before approval, and reach `ready-to-implement` only by explicit maintainer order. CI validates every spec, runs `sdw-doctor` and `sdw-config check` (with `GH_TOKEN` so canonical model, schema, sandbox, and SCM checks run on every pull request), then build and tests; a separate agentic code-review job blocks merge while any review thread is unresolved. `.sdw/config.json` enables automatic retrospectives (`retro.enabled` with `followUp: record`), and its schema is kept in sync with the canonical SDW reference in the same delivery that changes configuration. The Product Constitution (this document) is maintained from implemented specs alone through a ledger whose `Area` column assigns each spec to its coarse area; area prose is refreshed by supersession (with `synthesized-through` markers recording the highest folded order per area) as specs fold in, keeping this document the current-state reading surface.
-<!-- /sdw-constitution:agent-state -->
-
+| Area | Summary | Specs | Details |
+|---|---|---|---|
+| orchestrator-core | Single-package Node/TypeScript service running in exactly one role per process (`--role`/`ORCH_ROLE`, default orchestrator). The orchestrator owns all state ... | 2 | [area-orchestrator-core.md](constitution/area-orchestrator-core.md) |
+| worker-agents | Each worker is one daemon (`role=worker`) that subscribes once, persists its identity and key locally, prepares the projects the maintainer has assigned to i... | 4 | [area-worker-agents.md](constitution/area-worker-agents.md) |
+| web-dashboard | A dependency-free static SPA served by the orchestrator at `GET /`, with hash routes `#/` for the projects list and creation, `#/projects/:id` for backlog CR... | 4 | [area-web-dashboard.md](constitution/area-web-dashboard.md) |
+| development-workflow | The repository develops itself through SDW: specifications live in `.sdw/specs/` (features, `bugfix` defect specs, and imported tracker issues carrying provi... | 2 | [area-development-workflow.md](constitution/area-development-workflow.md) |
+| general |  | 1 | [area-general.md](constitution/area-general.md) |
 
 ## Implemented specs
 
@@ -56,4 +58,23 @@ The repository develops itself through SDW: specifications live in `.sdw/specs/`
 | 10 | 00011 | 00011-worker-monitoring-ui-v0-0-1-the-worker-r | Worker monitoring UI v0.0.1: local read-only dashboard on a configurable port | worker-agents |
 | 11 | 00012 | 00012-us-10-approve-deny-buttons-stay-disable | Approve/Deny buttons stay disabled when post-action worker-list refresh fails | web-dashboard |
 | 12 | 00013 | 00013-us-11-constitution-ledger-reassign-0000 | Constitution ledger: reassign 00007/00008 areas and refresh synthesized prose | development-workflow |
+| 13 | 00009 | 00009-ai-assisted-task-authoring-v0-0-1-mainta | AI-assisted task authoring v0.0.1: raw idea in, well-formed spec out | general |
+
+## Delivered features
+
+| Slug | Prefix | Feature |
+|---|---|---|
+| 00001-orchestrator-core-api-v0-0-1-node-js-typ | 00001 | Orchestrator core API v0.0.1: Node.js TypeScript REST /api/v1 plus WebSocket /ws, SQLite schema Project Task Dispatch Run Worker, login session for web plus bearer token for workers, single-flight claim reject second claim, WS events run:status run:log worker:heartbeat dispatch:created |
+| 00002-worker-pull-agent-v0-0-1-poll-get-dispat | 00002 | Worker pull agent v0.0.1: poll GET dispatches next every 5s, claim, run generic opencode command template, heartbeat 15s, stream logs via WS run:log, finish with evidence summary filesChanged exitCode, systemd unit |
+| 00003-web-dashboard-v0-0-1-projects-list-creat | 00003 | Web dashboard v0.0.1: projects list create, backlog CRUD with spec markdown preview, dispatch button, run view with live WS log tail and evidence summary and retry |
+| 00004-parallel-coordination-and-systemd-deploy | 00004 | Parallel coordination and systemd deploy v0.0.1: multiple workers concurrent runs, single-flight per run reject double claim, systemd units orchestrator and worker, SQLite persistence across restart, E2E verify build test dispatch claim logs finish |
+| 00005-handoffs-follow-ups-and-agent-adapters-v | 00005 | Handoffs, follow-ups and agent adapters v0.0.1: structured handoff, linked follow-up tasks, orchestrator coordinator agent, configurable AgentRunner adapters opencode agy cursor custom |
+| 00006-adopt-sdw-v0-6-0-configuration-and-revie | 00006 | Adopt SDW v0.6.0 Configuration and Review-Loop Features |
+| 00007-worker-project-provisioning-v0-0-1-maint | 00007 | Worker project provisioning v0.0.1: maintainer assigns a project to a worker (POST /api/v1/projects/:id/prepare with workerId), durable worker_projects assignment pending/preparing/ready/failed with headSha and error, targeted WS project:configure wake-up plus worker pull GET /api/v1/workers/me/project-assignments reconciled each tick, worker clones/syncs the project repo (repoUrl plus optional branch) into WORKER_DATA_DIR/projects/{projectId}/clone via external git CLI with credentials kept worker-local, reports status ready/failed, dispatches offered only when assignment ready, before each run worker re-syncs canonical clone and creates isolated git worktree projects/{projectId}/worktrees/{runId} detached at HEAD for the AgentRunner adapter, filesChanged captured from git status porcelain in the worktree (runner self-report ignored), worktree removed after capture on success/failure/cancel, git/prepare failures finish the run failed without running the adapter, no backward/legacy compatibility: runs/{runId} empty workdir removed, pre-release DB schema defined directly with no migration shims |
+| 00008-mvp-first-functional-working-version-v0- | 00008 | MVP first functional working version v0.0.1: make a real two-host homelab run execute its first tasks end to end. Web dashboard completes the maintainer flow without curl: pending workers show Approve/Deny with the one-time issued key displayed once plus storage instruction, project creation collects name repoUrl and optional branch, project detail gains Prepare control (approved-worker select) showing worker_projects assignments and orchestrator tracking workspace status with Pull tracking action, backed by new maintainer GET /api/v1/projects/:id/assignments. Worker startup auto-detects installed adapter CLIs (opencode agy cursor) when WORKER_CAPABILITIES is unset and advertises only detected adapters, explicit env overrides, none detected means no claiming. Add scripts/smoke-first-task.mjs plus npm run smoke: real HTTP server and worker daemon over a tmp local git origin with a stub custom adapter by default, optional SMOKE_REAL_CLI mode using an installed provider CLI, asserting prepare-ready dispatch delivery branch pushed to origin and orchestrator tracking HEAD equals delivery sha. Document the homelab install and first-task runbook with troubleshooting in README, update PRD/AGENTS, run smoke in CI. |
+| 00010-dashboard-redesign-v0-0-1-restyle-the-we | 00010 | Dashboard redesign v0.0.1: issue-tracker shell, sidebar and task board |
+| 00011-worker-monitoring-ui-v0-0-1-the-worker-r | 00011 | Worker monitoring UI v0.0.1: local read-only dashboard on a configurable port |
+| 00012-us-10-approve-deny-buttons-stay-disable | 00012 | Approve/Deny buttons stay disabled when post-action worker-list refresh fails |
+| 00013-us-11-constitution-ledger-reassign-0000 | 00013 | Constitution ledger: reassign 00007/00008 areas and refresh synthesized prose |
+| 00009-ai-assisted-task-authoring-v0-0-1-mainta | 00009 | AI-assisted task authoring v0.0.1: raw idea in, well-formed spec out |
 <!-- /sdw-constitution:managed -->

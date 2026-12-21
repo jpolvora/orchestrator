@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 
 const { initIndex, listIndex, archiveSpec, resolvePaths, latestGroupFile } = require('./spec_index.cjs');
-const { createNewSpec, createSpecRevision, importRemoteSpec } = require('./spec_creator.cjs');
+const { createNewSpec, createSpecRevision, importRemoteSpec, createRemoteIssue } = require('./spec_creator.cjs');
 const { syncIndex } = require('./spec_sync.cjs');
 const { validateFile, SPEC_STATUSES, normalizePriority, SPEC_TYPES, DEFAULT_TYPE, normalizeType } = require('./validate_spec.cjs');
 
@@ -35,6 +35,8 @@ function parseArgs(args) {
     mode: 'authoring',
     candidatePath: null,
     candidate: null,
+    inputPath: null,
+    bodyPath: null,
     invariantsTouched: [],
     knownConsumers: []
   };
@@ -65,6 +67,10 @@ function parseArgs(args) {
     else if (arg.startsWith('--mode=')) result.mode = arg.slice(7);
     else if (arg === '--candidate') result.candidatePath = args[++i];
     else if (arg.startsWith('--candidate=')) result.candidatePath = arg.slice('--candidate='.length);
+    else if (arg === '--input') result.inputPath = args[++i];
+    else if (arg.startsWith('--input=')) result.inputPath = arg.slice('--input='.length);
+    else if (arg === '--body-file') result.bodyPath = args[++i];
+    else if (arg.startsWith('--body-file=')) result.bodyPath = arg.slice('--body-file='.length);
     else if (arg === '--invariants-touched') result.invariantsTouched.push(args[++i]);
     else if (arg.startsWith('--invariants-touched=')) result.invariantsTouched.push(arg.slice('--invariants-touched='.length));
     else if (arg === '--known-consumers') result.knownConsumers.push(args[++i]);
@@ -85,6 +91,7 @@ Subcommands:
   list                     Display registered specifications with status and validation health
   new <requirements>      Synthesize canonical specification with autoincremented numerical prefix
   import                   Import remote tracker item from GitHub or Azure DevOps
+  issue create             Create a remote SCM issue through the shared two-layer path (--input <structured.json> or --body-file <body.md>)
   update <slug>            Write a new versioned revision (000NN-vNN-slug.md); original untouched
   sync                     Reconcile index.specs.md against on-disk files and orchestrator run states
   validate <specPath>      Validate frontmatter, section hierarchy, and strict EARS syntax
@@ -288,6 +295,49 @@ async function cmdImport(options) {
       console.log(JSON.stringify({ status: 'error', error: err.message }, null, 2));
     } else {
       console.error(`[sdw-spec import] ${err.message}`);
+    }
+    return 1;
+  }
+}
+
+// Spec 00172 AC1/AC5: remote-only SCM issue creation. Structured input
+// (JSON: title, Part 1 fields, steps, acceptance criteria, invariants,
+// negative scenarios, validation commands) or a verbatim --body-file is
+// rendered/validated by createRemoteIssue() before any provider call;
+// nothing is written locally. This is the single create surface the
+// sdw-router delegates to during active runs.
+async function cmdIssue(options) {
+  try {
+    if (options.target && options.target !== 'create') {
+      throw new Error('Usage: sdw_spec.cjs issue create [--input <structured.json>] [--body-file <body.md>] [--provider <github|ado>] [--root <dir>] [--json]');
+    }
+    let input = {};
+    if (options.inputPath) {
+      input = JSON.parse(fs.readFileSync(path.resolve(options.inputPath), 'utf8'));
+    }
+    const body = options.bodyPath
+      ? fs.readFileSync(path.resolve(options.bodyPath), 'utf8')
+      : input.body;
+    const created = await createRemoteIssue({
+      ...input,
+      ...(body ? { body } : {}),
+      root: options.root || input.root,
+      provider: options.provider || input.provider,
+      scmProvider: options.scmProvider || input.scmProvider,
+      title: options.title || input.title,
+      type: options.type || input.type,
+    });
+    if (options.json) {
+      console.log(JSON.stringify({ status: 'ok', ...created }, null, 2));
+    } else {
+      console.log(`[sdw-spec issue] Created remote issue #${created.id} (${created.title}): ${created.url}`);
+    }
+    return 0;
+  } catch (err) {
+    if (options.json) {
+      console.log(JSON.stringify({ status: 'error', error: err.message }, null, 2));
+    } else {
+      console.error(`[sdw-spec issue] ${err.message}`);
     }
     return 1;
   }
@@ -508,6 +558,9 @@ async function main() {
     case 'import':
       code = await cmdImport(options);
       break;
+    case 'issue':
+      code = await cmdIssue(options);
+      break;
     case 'update':
       code = cmdUpdate(options);
       break;
@@ -542,6 +595,7 @@ module.exports = {
   cmdList,
   cmdNew,
   cmdImport,
+  cmdIssue,
   cmdUpdate,
   cmdSync,
   cmdValidate,
